@@ -1,0 +1,5 @@
+# Shared bash libraries: single source in plugins/harness, vendored byte-identically into the target plugins.
+# One file per line, relative to the plugin directory. Edit the source, then run tools/sync-shared.sh.
+targets: harness-testing
+lib/portable.sh
+lib/lock.sh
