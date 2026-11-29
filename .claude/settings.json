@@ -1,0 +1,53 @@
+{
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1,
+    "DISABLE_TELEMETRY": 1,
+    "DISABLE_ERROR_REPORTING": 1
+  },
+  "cleanupPeriodDays": 1,
+  "permissions": {
+    "deny": [
+      "Read(**/.env)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/.keys/**)",
+      "Read(**/*id_rsa*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.kube/**)",
+      "Read(~/.gnupg/**)",
+      "Bash(git push --force:*)",
+      "Read(**/*.key)",
+      "Read(**/*.jks)",
+      "Read(~/.config/gh/**)",
+      "Bash(git push -f:*)",
+      "Bash(git push --force-with-lease:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean -f:*)"
+    ],
+    "allow": [],
+    "ask": []
+  },
+  "includeCoAuthoredBy": false,
+  "gitAttribution": false,
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "autoUpdatesChannel": "latest",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.agents/bin/sudo-guard.sh\" || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

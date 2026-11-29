@@ -1,0 +1,31 @@
+# OS noise
+.DS_Store
+
+# Per-device state
+.claude/settings.local.json
+HOST-CAPABILITIES.json
+
+# Task artifacts and worktrees (large, per-device)
+.tasks/
+.worktrees/
+bundles/
+
+# Project payloads and build outputs, not part of the harness
+resources/*.zip
+resources/user-agent/output.txt
+resources/conjugasion/
+resources/aynamaas/
+resources/pers-004-results/
+
+# Secrets, never committed
+.env*
+secrets/
+.keys/
+*.pem
+*.key
+*.jks
+id_rsa*
+
+# Python bytecode
+__pycache__/
+*.pyc
