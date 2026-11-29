@@ -1,0 +1,6 @@
+{
+  "hosts": ["api.example.test"],
+  "attempts_allowed": 3,
+  "attempts_used": 1,
+  "source": "research/answers.md LIVE-CLAUDE-CALLS"
+}
