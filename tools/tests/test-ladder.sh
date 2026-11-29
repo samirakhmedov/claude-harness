@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Tests for plugins/harness/bin/harness-ladder. Uses only fixtures and temporary copies: precedence,
+# skip refusal, drift check, step ledger audit and the generated README. Never reads a task directory.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+P="$root/plugins/harness"
+L="$P/bin/harness-ladder"
+FX="$here/fixtures/ladder"
+FP="$FX/plugin-root"
+CAPS="$FX/caps-none.json"
+work="$(t_tmpdir)"
+
+run() { # run <cmd...>: sets RC and OUT (stdout and stderr merged)
+  RC=0
+  OUT="$("$@" 2>&1)" || RC=$?
+}
+
+# ---- resolve: flag > config > default
+td="$work/task"
+mkdir -p "$td"
+run bash "$L" resolve --plugin-root "$P"
+t_assert_eq 0 "$RC" "resolve defaults exit"
+t_assert_eq 2 "$(printf '%s' "$OUT" | jq -r '.critic_cap')" "default critic_cap"
+t_assert_eq full "$(printf '%s' "$OUT" | jq -r '.mode')" "default mode"
+printf '{"critic_cap":3,"mode":"lean"}\n' >"$td/flow-config.json"
+run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+t_assert_eq 3 "$(printf '%s' "$OUT" | jq -r '.critic_cap')" "config over default"
+t_assert_eq lean "$(printf '%s' "$OUT" | jq -r '.mode')" "config mode"
+t_assert_eq true "$(printf '%s' "$OUT" | jq -r '.mode_skip | index("spec.design") != null')" "lean mode skip list"
+run bash "$L" resolve --task-dir "$td" --set critic_cap=4 --plugin-root "$P"
+t_assert_eq 4 "$(printf '%s' "$OUT" | jq -r '.critic_cap')" "flag over config"
+run bash "$L" resolve --task-dir "$td" --mode full --plugin-root "$P"
+t_assert_eq full "$(printf '%s' "$OUT" | jq -r '.mode')" "mode flag over config"
+run bash "$L" resolve --set bogus=1 --plugin-root "$P"
+t_assert_eq 2 "$RC" "unknown key rejected"
+run bash "$L" resolve --set critic_cap=0 --plugin-root "$P"
+t_assert_eq 2 "$RC" "invalid value rejected"
+printf '{"nonsense":1}\n' >"$td/flow-config.json"
+run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+t_assert_eq 2 "$RC" "unknown config key rejected"
+printf '{"skip":["plan.planner"]}\n' >"$td/flow-config.json"
+run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+t_assert_eq 4 "$RC" "config skip of a never-skip id refused"
+t_assert_contains "$OUT" "plan.planner" "refusal names the id"
+rm -f "$td/flow-config.json"
+
+# ---- skip-check
+run bash "$L" skip-check plan.planner --plugin-root "$P"
+t_assert_eq 4 "$RC" "never-skip refused"
+t_assert_contains "$OUT" "plan.planner" "skip refusal names the id"
+run bash "$L" skip-check research.topic.stack --plugin-root "$P"
+t_assert_eq 4 "$RC" "no row refused"
+run bash "$L" skip-check release.uat --plugin-root "$P"
+t_assert_eq 4 "$RC" "defer row refused"
+run bash "$L" skip-check preflight --plugin-root "$P"
+t_assert_eq 4 "$RC" "always-on rule refused"
+run bash "$L" skip-check spec.design,build.critic --reason "owner choice" --plugin-root "$P"
+t_assert_eq 0 "$RC" "skippable rows accepted"
+t_assert_contains "$OUT" "Skipped: spec.design (owner choice)" "accepted skip line"
+run bash "$L" skip-check not.a.step --plugin-root "$P"
+t_assert_eq 2 "$RC" "unknown id is a usage error"
+
+# ---- model
+run bash "$L" model plan.critique --plugin-root "$P"
+t_assert_eq opus "$OUT" "model of the critique step"
+
+# ---- steps
+run bash "$L" steps --stage plan --plugin-root "$P"
+t_assert_eq "plan.planner
+plan.critique" "$OUT" "light plan steps in order"
+run bash "$L" steps --stage research --plugin-root "$P"
+t_assert_eq research.researcher "$OUT" "light research stage lists the light-only step"
+run bash "$L" steps --stage research --profile full --plugin-root "$P"
+t_assert_not_contains "$OUT" "research.researcher" "full profile has no light-only step"
+t_assert_contains "$OUT" "research.topic.stack" "full profile research topics"
+run bash "$L" steps --stage research --profile full --mode lean --plugin-root "$P"
+t_assert_not_contains "$OUT" "research.critic" "lean drops the skipped step"
+run bash "$L" steps --stage prepare --profile full --plugin-root "$P"
+t_assert_contains "$OUT" "init.scope" "runs_in step counts for prepare"
+t_assert_not_contains "$OUT" "init.harness" "retired step never listed"
+run bash "$L" steps --stage build --task-dir "$FX/audit-worktree-no-snapshots" --capabilities "$CAPS" --plugin-root "$FP"
+t_assert_not_contains "$OUT" "build.snapshots" "snapshots dropped under worktree isolation"
+t_assert_not_contains "$OUT" "build.device-test" "device step dropped without a usable driver"
+run bash "$L" steps --stage build --task-dir "$FX/audit-inplace-no-snapshots" --capabilities "$CAPS" --plugin-root "$FP"
+t_assert_contains "$OUT" "build.snapshots" "snapshots kept under in-place isolation"
+printf '{"drivers":{"fake":{"usable":true}}}\n' >"$work/caps-usable.json"
+run bash "$L" steps --stage build --task-dir "$FX/audit-inplace-no-snapshots" --capabilities "$work/caps-usable.json" --plugin-root "$FP"
+t_assert_contains "$OUT" "build.device-test" "device step kept with a usable driver"
+
+# ---- check --files
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$P"
+t_assert_eq 0 "$RC" "good command passes (golden diff, assumptions, preflight mode included)"
+run bash "$L" check --files "$FX/bad-unknown-id.md" --plugin-root "$P"
+t_assert_eq 1 "$RC" "unknown id fails"
+t_assert_contains "$OUT" "build.nonexistent-step" "unknown id named"
+t_assert_contains "$OUT" "DRIFT-UNKNOWN" "unknown id label"
+run bash "$L" check --files "$FX/bad-table.md" --plugin-root "$P"
+t_assert_eq 1 "$RC" "prose step table fails"
+t_assert_contains "$OUT" "DRIFT-TABLE" "table label"
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$P"
+t_assert_not_contains "$OUT" "fake-example-id" "ignore fence honoured"
+
+# ---- check on a temporary plugin tree (whole-tree scan, strict, golden and data checks)
+tree="$work/tree"
+mkdir -p "$tree/plugins/harness/ladder" "$tree/plugins/harness/commands" "$tree/plugins/harness/agents" "$tree/plugins/harness/docs"
+cp "$P/ladder/ladder.json" "$P/ladder/legacy-step-table.tsv" "$tree/plugins/harness/ladder/"
+TP="$tree/plugins/harness"
+jq -r '.steps[] | select(.retired | not) | "- " + .id' "$TP/ladder/ladder.json" >"$TP/commands/all.md"
+run bash "$L" check --strict --plugin-root "$TP"
+t_assert_eq 0 "$RC" "strict passes when every live id is cited and retired ids are not"
+grep -v 'plan.critique$' "$TP/commands/all.md" >"$TP/commands/all.md.new"
+mv "$TP/commands/all.md.new" "$TP/commands/all.md"
+run bash "$L" check --strict --plugin-root "$TP"
+t_assert_eq 1 "$RC" "strict fails on an uncited live id"
+t_assert_contains "$OUT" "DRIFT-UNCITED plan.critique" "uncited id named"
+run bash "$L" check --strict --files "$FX/good-command.md" --plugin-root "$TP"
+t_assert_eq 0 "$RC" "--files disables the reverse check"
+printf 'Unknown: build.bogus-id here.\n' >"$TP/commands/other.md"
+run bash "$L" check --plugin-root "$TP"
+t_assert_eq 1 "$RC" "whole-tree scan finds a violation"
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$TP"
+t_assert_eq 0 "$RC" "violation in an unlisted file is ignored"
+rm -f "$TP/commands/other.md"
+jq '.steps[0].assumption = ""' "$P/ladder/ladder.json" >"$TP/ladder/ladder.json"
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$TP"
+t_assert_eq 1 "$RC" "empty assumption fails"
+t_assert_contains "$OUT" "DRIFT-NO-ASSUMPTION" "assumption label"
+jq '.preflight_mode = "bogus"' "$P/ladder/ladder.json" >"$TP/ladder/ladder.json"
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$TP"
+t_assert_eq 1 "$RC" "bad preflight mode fails"
+cp "$P/ladder/ladder.json" "$TP/ladder/ladder.json"
+jq '(.steps[] | select(.id == "spec.design") | .skippable) = "no"' "$P/ladder/ladder.json" >"$TP/ladder/ladder.json"
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$TP"
+t_assert_eq 1 "$RC" "golden table mismatch fails"
+t_assert_contains "$OUT" "DRIFT-LEGACY spec.design" "golden label"
+
+# ---- audit
+run bash "$L" audit --task-dir "$FX/audit-clean" --stage plan --plugin-root "$P"
+t_assert_eq 0 "$RC" "clean ledger passes"
+run bash "$L" audit --task-dir "$FX/audit-missing-step" --stage plan --plugin-root "$P"
+t_assert_eq 1 "$RC" "missing record fails"
+t_assert_contains "$OUT" "AUDIT-MISSING plan.critique" "missing id named"
+run bash "$L" audit --task-dir "$FX/audit-never-skip" --stage plan --plugin-root "$FP"
+t_assert_eq 1 "$RC" "skipped never-skip fails"
+t_assert_contains "$OUT" "AUDIT-NEVER-SKIP plan.planner" "never-skip named"
+run bash "$L" audit --task-dir "$FX/audit-legacy" --stage plan --plugin-root "$P"
+t_assert_eq 0 "$RC" "legacy task passes"
+t_assert_contains "$OUT" "AUDIT-NA" "legacy label"
+run bash "$L" audit --task-dir "$FX/audit-no-steps-new" --stage plan --plugin-root "$FP"
+t_assert_eq 1 "$RC" "counters without a ledger fails"
+t_assert_contains "$OUT" "AUDIT-NO-LEDGER" "no-ledger label"
+run bash "$L" audit --task-dir "$FX/audit-inplace-no-snapshots" --stage build --plugin-root "$FP" --capabilities "$CAPS"
+t_assert_eq 1 "$RC" "in-place without a snapshot record fails"
+t_assert_contains "$OUT" "AUDIT-MISSING build.snapshots" "snapshots named"
+run bash "$L" audit --task-dir "$FX/audit-worktree-no-snapshots" --stage build --plugin-root "$FP" --capabilities "$CAPS"
+t_assert_eq 0 "$RC" "worktree without a snapshot record passes"
+t_assert_contains "$OUT" "AUDIT-NOT-APPLICABLE build.snapshots" "not-applicable line"
+run bash "$L" audit --task-dir "$FX/audit-deferred-ok" --stage release --plugin-root "$FP" --capabilities "$CAPS"
+t_assert_eq 0 "$RC" "deferred defer row passes"
+run bash "$L" audit --task-dir "$FX/audit-bad-deferred" --stage release --plugin-root "$FP" --capabilities "$CAPS"
+t_assert_eq 1 "$RC" "bad deferred fails"
+t_assert_contains "$OUT" "AUDIT-BAD-DEFERRED release.uat" "skipped defer row named"
+t_assert_contains "$OUT" "AUDIT-BAD-DEFERRED release.retro" "deferred yes row named"
+run bash "$L" audit --task-dir "$FX/audit-cumulative-missing-research" --stage plan --plugin-root "$FP" --profile full
+t_assert_eq 0 "$RC" "--stage audits that stage only"
+run bash "$L" audit --task-dir "$FX/audit-cumulative-missing-research" --through plan --plugin-root "$FP" --profile full
+t_assert_eq 1 "$RC" "--through audits earlier stages"
+t_assert_contains "$OUT" "AUDIT-MISSING research.topic.stack" "earlier stage gap named"
+run bash "$L" audit --task-dir "$FX/audit-cumulative-missing-research" --stage plan --plugin-root "$FP" --through plan
+t_assert_eq 2 "$RC" "--stage and --through together is a usage error"
+
+# empty reason and unknown applies_when key
+mkdir -p "$work/noreason"
+jq '.steps["release.uat"].reason = ""' "$FX/audit-deferred-ok/state.json" >"$work/noreason/state.json"
+run bash "$L" audit --task-dir "$work/noreason" --stage release --plugin-root "$FP" --capabilities "$CAPS"
+t_assert_eq 1 "$RC" "empty reason fails"
+t_assert_contains "$OUT" "AUDIT-NO-REASON release.uat" "no-reason named"
+mkdir -p "$work/badcond/ladder"
+jq '(.steps[] | select(.id == "build.snapshots") | .applies_when) = {"bogus": 1}' "$FP/ladder/ladder.json" >"$work/badcond/ladder/ladder.json"
+run bash "$L" audit --task-dir "$FX/audit-inplace-no-snapshots" --stage build --plugin-root "$work/badcond" --capabilities "$CAPS"
+t_assert_eq 2 "$RC" "unknown applies_when key exits 2"
+t_assert_contains "$OUT" "AUDIT-BAD-CONDITION build.snapshots" "bad condition named"
+
+# ---- readme: idempotent, no legacy-retirement words
+rd="$work/rd"
+mkdir -p "$rd/ladder"
+cp "$P/ladder/ladder.json" "$rd/ladder/"
+run bash "$L" readme --plugin-root "$rd"
+t_assert_eq 0 "$RC" "readme exit"
+first="$(cat "$rd/ladder/README.md")"
+run bash "$L" readme --plugin-root "$rd"
+t_assert_eq "$first" "$(cat "$rd/ladder/README.md")" "readme idempotent"
+t_assert_contains "$first" "generated" "readme header"
+w1=flow
+v13="${w1}-init|agent-sandbox|IMPORT-REFRESH|${w1}-bundle"
+if printf '%s\n' "$first" | grep -qE "$v13"; then
+  t__fail "legacy-retirement word in the generated README"
+else
+  t__pass
+fi
+
+t_summary

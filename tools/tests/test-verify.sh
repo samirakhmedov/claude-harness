@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Tests for plugins/harness/bin/harness-verify: records, owner-checks, budget, budget-take, deferred-lint,
+# vocab, features check and gate-lint. Each check is driven by a fixture of its real failure shape and
+# is also shown to pass on the clean shape. Absent optional artefacts never fail a close-path call.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+repo_root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+BIN="$repo_root/plugins/harness/bin/harness-verify"
+FX="$here/fixtures/verify"
+work="$(t_tmpdir)"
+
+OUT=""
+RC=0
+# v <args...>: runs harness-verify, stores stdout in OUT and the exit code in RC.
+v() {
+  RC=0
+  OUT="$(bash "$BIN" "$@" 2>/dev/null)" || RC=$?
+}
+
+# expect <rc> <code-or-empty> <args...>
+expect() {
+  local want="$1" code="$2"
+  shift 2
+  v "$@"
+  t_assert_eq "$want" "$RC" "exit of: $*"
+  if [ -n "$code" ]; then t_assert_contains "$OUT" "$code" "code in output of: $*"; fi
+}
+
+# ---- records
+expect 0 "PASS records" records "$FX/good"
+expect 1 "REC-DECISION-GAP" records "$FX/bad-decisions"
+t_assert_contains "$OUT" "D-2 is missing" "gap names D-2"
+t_assert_contains "$OUT" "REC-MARKER" "stale marker found"
+expect 1 "REC-HANDOFF" records "$FX/bad-handoff"
+t_assert_contains "$OUT" "verdict PASS but verification.md says PASS-WITH-DEFERRED" "verdict mismatch"
+t_assert_contains "$OUT" "issues 2" "issue count mismatch"
+t_assert_contains "$OUT" "coverage met=3" "coverage count mismatch"
+
+dup="$work/dup"
+mkdir -p "$dup/execution"
+printf '## D-1 - a\n\n## D-1 - b\n' >"$dup/execution/decisions.md"
+expect 1 "REC-DECISION-DUP" records "$dup"
+
+big="$work/big"
+mkdir -p "$big/execution/scratch"
+head -c 4096 /dev/zero >"$big/execution/scratch/blob.bin"
+RC=0
+OUT="$(HARNESS_VERIFY_SCRATCH_MAX=1024 bash "$BIN" records "$big" 2>/dev/null)" || RC=$?
+t_assert_eq 1 "$RC" "scratch over the limit"
+t_assert_contains "$OUT" "REC-SCRATCH" "scratch finding"
+RC=0
+OUT="$(HARNESS_VERIFY_SCRATCH_MAX=100000 bash "$BIN" records "$big" 2>/dev/null)" || RC=$?
+t_assert_eq 0 "$RC" "scratch under the limit"
+
+# a verification.md without a handoff and a handoff without verification.md are not compared
+nohand="$work/nohand"
+mkdir -p "$nohand/verification"
+cp "$FX/good/verification/verification.md" "$nohand/verification/"
+expect 0 "" records "$nohand"
+noverif="$work/noverif"
+mkdir -p "$noverif/handoff"
+cp "$FX/bad-handoff/handoff/build.md" "$noverif/handoff/"
+expect 0 "" records "$noverif"
+
+# ---- absent optional artefacts (bare task, empty task dir)
+empty="$work/empty"
+mkdir -p "$empty"
+for d in "$FX/bare-task" "$empty"; do
+  expect 0 "" owner-checks "$d"
+  expect 0 "" budget "$d"
+  expect 0 "" records "$d"
+done
+expect 0 "none recorded" owner-checks "$FX/bare-task"
+expect 0 "no live calls" budget "$FX/bare-task"
+expect 1 "BUD-MISSING" budget "$FX/live-no-budget"
+expect 1 "BUD-MISSING" budget "$FX/shadow-calls"
+# an empty counter file is not a live call
+emptycalls="$work/emptycalls"
+mkdir -p "$emptycalls/execution/shadow"
+: >"$emptycalls/execution/shadow/calls.txt"
+expect 0 "no live calls" budget "$emptycalls"
+# a missing task dir is a usage error, not a finding
+v owner-checks "$work/does-not-exist"
+t_assert_eq 2 "$RC" "missing task dir"
+
+# ---- owner-checks
+expect 0 "PASS owner-checks" owner-checks "$FX/good"
+expect 1 "OWN-OPEN" owner-checks "$FX/bad-owner"
+t_assert_contains "$OUT" "OWN-DEFERRED" "non-canonical DEFERRED"
+t_assert_contains "$OUT" "OWN-REPORT" "missing report"
+oempty="$work/oempty"
+mkdir -p "$oempty/execution"
+: >"$oempty/execution/owner-checks.md"
+expect 1 "OWN-EMPTY" owner-checks "$oempty"
+onoentries="$work/onoentries"
+mkdir -p "$onoentries/execution"
+printf '# Owner checks\n\nnothing yet\n' >"$onoentries/execution/owner-checks.md"
+expect 1 "OWN-EMPTY" owner-checks "$onoentries"
+otable="$work/otable"
+mkdir -p "$otable/execution"
+printf '| check | status |\n|---|---|\n| review-diff | ran |\n| smoke | DEFERRED (hardware): bash smoke.sh |\n' >"$otable/execution/owner-checks.md"
+expect 0 "PASS owner-checks" owner-checks "$otable"
+printf '| check | status |\n|---|---|\n| review-diff | not ran |\n' >"$otable/execution/owner-checks.md"
+expect 1 "OWN-OPEN" owner-checks "$otable"
+
+# ---- budget
+expect 0 "PASS budget" budget "$FX/good"
+expect 1 "BUD-OVER" budget "$FX/bad-budget"
+expect 1 "BUD-HOSTS" budget "$FX/bad-budget-hosts-array"
+bmal="$work/bmal"
+mkdir -p "$bmal/execution"
+printf '{ not json' >"$bmal/execution/live-budget.json"
+expect 1 "BUD-MALFORMED" budget "$bmal"
+: >"$bmal/execution/live-budget.json"
+expect 1 "BUD-MALFORMED" budget "$bmal"
+printf '{"hosts":{"h":1},"attempts_allowed":3,"attempts_used":1,"source":"x"}\n' >"$bmal/execution/live-budget.json"
+expect 1 "BUD-SUM" budget "$bmal"
+printf '{"hosts":{"h":-1},"attempts_allowed":0,"attempts_used":1,"source":"x"}\n' >"$bmal/execution/live-budget.json"
+expect 1 "BUD-NEG" budget "$bmal"
+printf '{"hosts":{"h":2},"attempts_allowed":3,"attempts_used":1,"source":""}\n' >"$bmal/execution/live-budget.json"
+expect 1 "BUD-SOURCE" budget "$bmal"
+printf '{"hosts":{"h":2},"attempts_allowed":3,"attempts_used":1,"source":"x"}\n' >"$bmal/execution/live-budget.json"
+expect 0 "PASS budget" budget "$bmal"
+printf 'l1\nl2\nl3\n' >"$bmal/execution/calls.txt"
+expect 1 "BUD-CALLS" budget "$bmal"
+
+# ---- budget-take
+bt="$work/bt"
+mkdir -p "$bt"
+cp -R "$FX/good/." "$bt/"
+printf '{\n  "hosts": {\n    "api.example.test": 2\n  },\n  "attempts_allowed": 3,\n  "attempts_used": 1,\n  "source": "research/answers.md LIVE-CLAUDE-CALLS"\n}\n' >"$bt/execution/live-budget.json"
+rm "$bt/execution/calls.txt"
+cf="$bt/execution/p40-calls.txt"
+expect 0 "PASS budget-take" budget-take "$bt" --key p40 --file "$cf"
+t_assert_eq 1 "$(wc -l <"$cf" | tr -d ' ')" "counter file has one line"
+t_assert_eq 2 "$(jq -r '.attempts_used' "$bt/execution/live-budget.json")" "attempts_used incremented"
+t_assert_eq 1 "$(jq -r '.hosts["api.example.test"]' "$bt/execution/live-budget.json")" "host counter decremented"
+expect 0 "" budget "$bt"
+before="$(cat "$bt/execution/live-budget.json")"
+expect 1 "BUD-REFUSED" budget-take "$bt" --key p40 --file "$cf"
+t_assert_contains "$OUT" "over its cap" "per-part cap refusal"
+t_assert_eq "$before" "$(cat "$bt/execution/live-budget.json")" "no budget write on refusal"
+t_assert_eq 1 "$(wc -l <"$cf" | tr -d ' ')" "no counter write on refusal"
+expect 0 "PASS budget-take" budget-take "$bt" --key p44 --file "$bt/execution/p44-calls.txt"
+t_assert_eq 3 "$(jq -r '.attempts_used' "$bt/execution/live-budget.json")" "attempts_used at the cap"
+t_assert_eq 0 "$(jq -r '.hosts["api.example.test"]' "$bt/execution/live-budget.json")" "host counter at zero"
+before="$(cat "$bt/execution/live-budget.json")"
+expect 1 "attempts_allowed" budget-take "$bt" --key p01 --file "$bt/execution/p01-calls.txt"
+t_assert_eq "$before" "$(cat "$bt/execution/live-budget.json")" "no write at attempts_allowed"
+if [ -e "$bt/execution/p01-calls.txt" ]; then t_assert_eq absent present "counter created on refusal"; else t_assert_eq ok ok "no counter on refusal"; fi
+
+# host counter below zero is refused even when attempts remain
+bh="$work/bh"
+mkdir -p "$bh"
+cp -R "$FX/good/." "$bh/"
+printf '{"hosts":{"h":0},"attempts_allowed":1,"attempts_used":0,"source":"x"}\n' >"$bh/execution/live-budget.json"
+printf '{"hosts":{"h":0},"attempts_allowed":1,"attempts_used":0,"source":"x"}\n' >"$bh/before.json"
+RC=0
+OUT="$(bash "$BIN" budget-take "$bh" --key p01 --file "$bh/execution/c.txt" 2>/dev/null)" || RC=$?
+t_assert_eq 1 "$RC" "host counter 0 and sum mismatch refused"
+t_assert_eq "$(cat "$bh/before.json")" "$(cat "$bh/execution/live-budget.json")" "budget untouched"
+# several hosts need --host
+bm="$work/bm"
+mkdir -p "$bm"
+cp -R "$FX/good/." "$bm/"
+printf '{"hosts":{"a":1,"b":1},"attempts_allowed":3,"attempts_used":1,"source":"x"}\n' >"$bm/execution/live-budget.json"
+expect 1 "name one with --host" budget-take "$bm" --key p01 --file "$bm/execution/c.txt"
+expect 0 "PASS budget-take" budget-take "$bm" --key p01 --file "$bm/execution/c.txt" --host b
+t_assert_eq 0 "$(jq -r '.hosts.b' "$bm/execution/live-budget.json")" "named host decremented"
+# the owner answer 'none' refuses every key
+bn="$work/bn"
+mkdir -p "$bn"
+cp -R "$FX/good/." "$bn/"
+printf 'LIVE-CLAUDE-CALLS: none\n' >"$bn/research/answers.md"
+expect 1 "BUD-REFUSED" budget-take "$bn" --key p40 --file "$bn/execution/c.txt"
+rm "$bn/research/answers.md"
+expect 1 "BUD-REFUSED" budget-take "$bn" --key p40 --file "$bn/execution/c.txt"
+# fail-closed without a budget file; nothing is written
+bb="$work/bb"
+mkdir -p "$bb"
+cp "$FX/bare-task/state.json" "$bb/"
+expect 1 "BUD-MISSING" budget-take "$bb" --key p40 --file "$bb/execution/calls.txt"
+if [ -e "$bb/execution/calls.txt" ] || [ -e "$bb/execution" ]; then t_assert_eq "nothing" "something" "budget-take wrote without a budget file"; else t_assert_eq ok ok "no write without a budget file"; fi
+v budget-take "$bt" --key p99 --file "$bt/x"
+t_assert_eq 2 "$RC" "bad key is a usage error"
+
+# ---- deferred-lint
+expect 1 "DEF-FORMAT" deferred-lint "$FX/bad-deferred.md"
+t_assert_contains "$OUT" "DEF-PRESENT" "present tool detected"
+t_assert_contains "$OUT" "tool 'bash' is present" "names the tool"
+t_assert_contains "$OUT" ":8: not of the form" "bare DEFERRED sentence is a format finding"
+expect 0 "PASS deferred-lint" deferred-lint "$FX/good/verification/verification.md"
+dl="$work/dl.md"
+printf -- '- DEFERRED (tool-absent:harness-fixture-only-tool): harness-fixture-only-tool --x\n' >"$dl"
+expect 0 "" deferred-lint "$dl"
+printf '| row | tool | available | source |\n|---|---|---|---|\n| x | `harness-fixture-only-tool` | yes | probe |\n' >"$work/caps.md"
+expect 1 "DEF-PRESENT" deferred-lint "$dl" --caps "$work/caps.md"
+printf '{"tools":{"harness-fixture-only-tool":{"present":true}}}\n' >"$work/caps.json"
+expect 1 "DEF-PRESENT" deferred-lint "$dl" --caps "$work/caps.json"
+printf '| row | tool | available | source |\n|---|---|---|---|\n| x | `harness-fixture-only-tool` | no | probe |\n' >"$work/caps-no.md"
+expect 0 "" deferred-lint "$dl" --caps "$work/caps-no.md"
+printf -- '- DEFERRED (owner-consent): bash boot.sh\n- DEFERRED (hardware): bash cable.sh\n- DEFERRED (sbx-vm): bash vm.sh\n- DEFERRED (owner-install): brew install x\n- DEFERRED (login:harness-fixture-only-tool): harness-fixture-only-tool login\n' >"$dl"
+expect 0 "5 DEFERRED" deferred-lint "$dl"
+printf -- '- DEFERRED (made-up-class): bash x.sh\n' >"$dl"
+expect 1 "unknown class" deferred-lint "$dl"
+printf -- '- DEFERRED (owner-consent):\n' >"$dl"
+expect 1 "DEF-FORMAT" deferred-lint "$dl"
+printf 'Verdict: PASS-WITH-DEFERRED\n' >"$dl"
+expect 0 "0 DEFERRED" deferred-lint "$dl"
+# daemon-down:docker fails only when the daemon answers (stub binaries on PATH)
+stub="$work/stub"
+mkdir -p "$stub"
+printf '#!/bin/sh\nexit 0\n' >"$stub/docker"
+chmod +x "$stub/docker"
+printf -- '- DEFERRED (daemon-down:docker): docker build -t x .\n' >"$dl"
+RC=0
+OUT="$(PATH="$stub:$PATH" bash "$BIN" deferred-lint "$dl" 2>/dev/null)" || RC=$?
+t_assert_eq 1 "$RC" "daemon answers"
+t_assert_contains "$OUT" "DEF-PRESENT" "daemon-down finding"
+printf '#!/bin/sh\nexit 1\n' >"$stub/docker"
+RC=0
+OUT="$(PATH="$stub:$PATH" bash "$BIN" deferred-lint "$dl" 2>/dev/null)" || RC=$?
+t_assert_eq 0 "$RC" "daemon down"
+v deferred-lint "$work/missing.md"
+t_assert_eq 2 "$RC" "missing file"
+
+# ---- vocab
+expect 0 "PASS vocab" vocab "$FX/good/verification/verification.md"
+expect 1 "VOC-WORD" vocab "$FX/bad-vocab.md"
+t_assert_contains "$OUT" "VOC-CARRY" "carry note on met"
+t_assert_contains "$OUT" "'covered'" "names the bad word"
+expect 0 "no requirement coverage" vocab "$FX/bad-deferred.md"
+
+# ---- features check
+expect 0 "PASS features" features check --old "$FX/features-old.json" --new "$FX/features-old.json" --actor executor
+expect 0 "PASS features" features check --old "$FX/features-old.json" --new "$FX/features-flip.json" --actor verifier
+expect 1 "FEA-PASSES" features check --old "$FX/features-old.json" --new "$FX/features-flip.json" --actor executor
+expect 1 "FEA-STEPS" features check --old "$FX/features-old.json" --new "$FX/features-edit.json" --actor verifier
+t_assert_contains "$OUT" "FEA-EDIT" "reworded description"
+expect 1 "FEA-REMOVED" features check --old "$FX/features-old.json" --new "$FX/features-drop.json" --actor verifier
+expect 1 "FEA-ADDED" features check --old "$FX/features-drop.json" --new "$FX/features-old.json" --actor verifier
+printf '[{"id":"F-1","description":"x","steps":[],"passes":"yes"}]\n' >"$work/f-bad.json"
+expect 1 "FEA-SHAPE" features check --old "$work/f-bad.json" --new "$work/f-bad.json" --actor verifier
+v features check --old "$FX/features-old.json" --new "$FX/features-old.json" --actor tester
+t_assert_eq 2 "$RC" "bad actor"
+
+# ---- gate-lint
+expect 0 "PASS gate-lint" gate-lint "$FX/good-plan"
+expect 1 "GAT-BANG" gate-lint "$FX/bad-plan"
+for c in GAT-BANG GAT-AND GAT-PIPE GAT-OR GAT-OPTIN GAT-DEFERRED GAT-SYNTAX; do
+  t_assert_contains "$OUT" "$c" "bad-plan seeds $c"
+done
+t_assert_contains "$OUT" "01-demo.md:7:" "finding names file and line"
+mkplan() { # mkplan <dir> <gate lines...>
+  local d="$1"
+  shift
+  mkdir -p "$d"
+  {
+    printf '# 01 - t\n\n## Quality gate\n```bash\nset -euo pipefail\n'
+    printf '%s\n' "$@"
+    printf '```\n'
+  } >"$d/01-t.md"
+}
+# each legal form passes
+legal() {
+  mkplan "$work/p-legal" "$1"
+  expect 0 "PASS gate-lint" gate-lint "$work/p-legal"
+}
+legal 'out=$(cmd_a || true)'
+legal 'cmd_a || { echo "failed"; exit 1; }'
+legal 'if ! a_cmd && ! b_cmd; then echo x; exit 1; fi'
+legal 'echo "a && b || echo c | grep -q d"'
+legal 'if [[ -n "$x" && -n "$y" ]]; then echo ok; fi'
+legal 'x=$(cmd_a && cmd_b)'
+legal 'if command -v tool_x >/dev/null; then tool_x --check; else echo "DEFERRED (tool-absent:tool_x): tool_x --check"; fi'
+legal 'echo "DEFERRED (owner-consent): bash boot.sh"'
+legal 'echo "DEFERRED line outside the canonical form: $bad"'
+legal 'n=$(printf "x\n" | grep -c x || true)'
+# each illegal form is reported with its code
+illegal() { # illegal <code> <line>
+  mkplan "$work/p-illegal" "$2"
+  expect 1 "$1" gate-lint "$work/p-illegal"
+}
+illegal GAT-BANG '! grep -q x f'
+illegal GAT-AND 'a_cmd && b_cmd'
+illegal GAT-PIPE 'cat f | grep -qE "x"'
+illegal GAT-PIPE 'cat f | grep -iq x'
+illegal GAT-OR 'a_cmd || echo skipped'
+illegal GAT-OR 'a_cmd || true'
+illegal GAT-OR 'a_cmd || :'
+illegal GAT-OR 'a_cmd || printf "x\n"'
+illegal GAT-OPTIN 'RUN_GRADLE=1 gradle test'
+illegal GAT-OPTIN 'if [ -n "${RUN_E2E:-}" ]; then e2e; fi'
+illegal GAT-DEFERRED 'echo "DEFERRED (daemon-down:docker): docker info"'
+illegal GAT-DEFERRED 'echo "DEFERRED (login:claude): claude -p x"'
+illegal GAT-DEFERRED 'echo "DEFERRED (made-up): x"'
+illegal GAT-DEFERRED 'if true; then echo "DEFERRED: no class"; fi'
+illegal GAT-AND 'if true; then
+  a_cmd && b_cmd
+fi'
+illegal GAT-BANG 'for f in a b; do
+  ! grep -q x "$f"
+done'
+illegal GAT-SYNTAX 'if true; then echo x'
+# a heredoc body and a multi-line string are data, not statements
+mkplan "$work/p-here" 'cat <<EOF2' 'a && b' '! c' 'EOF2' 'echo "line one' 'a || echo x' 'line three"'
+expect 0 "PASS gate-lint" gate-lint "$work/p-here"
+# a part without a gate block is reported, the overview is not
+mkdir -p "$work/p-nogate"
+printf '# 02 - none\n\nno gate here\n' >"$work/p-nogate/02-none.md"
+printf '# 00 - overview\n' >"$work/p-nogate/00-overview.md"
+expect 1 "GAT-NOGATE" gate-lint "$work/p-nogate"
+v gate-lint "$work/missing-plan"
+t_assert_eq 2 "$RC" "missing plan dir"
+
+t_summary

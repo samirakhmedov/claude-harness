@@ -1,0 +1,561 @@
+#!/usr/bin/env bash
+# Tests for plugins/harness/bin/harness-merge, plugins/harness/lib/run-cards.sh (the card loop of
+# harness-run --cards) and plugins/harness/commands/run-card.md. Every merge happens inside scratch git
+# repositories created here; `claude`, `sleep`, the desktop notifiers and the plugin's preflight are stubs
+# from fixtures/cards, so no test makes a model call, waits for real time, shows a notification or touches
+# a real repository. A fake HOME keeps git and the harness away from the real home directory.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+FX="$here/fixtures/cards"
+PLUG="$root/plugins/harness"
+PBIN="$PLUG/bin"
+MERGE="$PBIN/harness-merge"
+RUNCARDS="$PLUG/lib/run-cards.sh"
+RUNCARD_MD="$PLUG/commands/run-card.md"
+work="$(t_tmpdir)"
+
+unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNESS_FAKE_NOW HARNESS_SMOKE_CMD HARNESS_PUSH || true
+unset HARNESS_CARDS_LANE HARNESS_NIGHT_PID NIGHT_RUN HARNESS_MERGE_INNER HARNESS_PRE_VERIFY_CMD HARNESS_MAIN_BRANCH HARNESS_BOARD_DIR || true
+export HOME="$work/home"
+export HARNESS_HOME="$work/hh"
+mkdir -p "$HOME" "$HARNESS_HOME"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME=Tester GIT_AUTHOR_EMAIL=tester@example.invalid GIT_COMMITTER_NAME=Tester GIT_COMMITTER_EMAIL=tester@example.invalid
+export HARNESS_LOCK_WARN=0 HARNESS_LOCK_POLL=0.1
+
+C1=ABC-001-first
+C2=ABC-002-second
+C3=ABC-003-third
+C4=ABC-004-fourth
+
+# ---------------------------------------------------------------- scratch repositories
+
+P=""
+# mkrepo <name> [remote]: a scratch project with one commit on main
+mkrepo() {
+  P="$work/$1"
+  mkdir -p "$P"
+  git -C "$P" init -q
+  git -C "$P" symbolic-ref HEAD refs/heads/main
+  printf 'base\n' >"$P/shared.txt"
+  git -C "$P" add shared.txt
+  git -C "$P" commit -q -m "initial"
+  printf '.tasks/\n.worktrees/\n.night/\nboard/\n.harness/\n' >>"$P/.git/info/exclude"
+  if [ "${2:-}" = remote ]; then
+    git init -q --bare "$work/$1-remote.git"
+    git -C "$P" remote add origin "$work/$1-remote.git"
+    git -C "$P" push -q origin main
+  fi
+}
+
+# mktask <id>: task directory, branch and worktree of project $P
+mktask() {
+  mkdir -p "$P/.tasks/$1"
+  git -C "$P" worktree add -q -b "$1" "$P/.worktrees/$1"
+  "$PBIN/harness-state" init "$P/.tasks/$1" --task-id "$1" --isolation worktree --branch "$1" --worktree "$P/.worktrees/$1" >/dev/null
+}
+# commit_in <dir> <file> <text> <message>
+commit_in() {
+  printf '%s\n' "$3" >"$1/$2"
+  git -C "$1" add "$2"
+  git -C "$1" commit -q -m "$4"
+}
+head_of() { git -C "$P" rev-parse "$1"; }
+sget() { "$PBIN/harness-state" get "$P/.tasks/$1" "$2" 2>/dev/null || true; }
+
+MRC=0
+MOUT=""
+# domerge <id> [args]: harness-merge on a task of $P
+domerge() {
+  local id="$1"
+  shift
+  MRC=0
+  MOUT="$(env -u NIGHT_RUN -u HARNESS_NIGHT_PID "$MERGE" "$P/.tasks/$id" "$@" 2>&1)" || MRC=$?
+}
+
+# ---------------------------------------------------------------- harness-merge
+
+t_assert_exit 2 "$MERGE"
+t_assert_exit 2 "$MERGE" "$work/does-not-exist"
+t_assert_exit 2 "$MERGE" --unlock
+mkrepo m0
+mkdir -p "$P/not-a-task"
+t_assert_exit 2 "$MERGE" "$P/not-a-task"
+
+# merged: exit 0, a merge commit with two parents, merge.from and merge.to recorded, nothing pushed
+mkrepo m1 remote
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" feature.txt one "$C1: work"
+before="$(head_of main)"
+remote_before="$(git -C "$work/m1-remote.git" rev-parse main)"
+domerge "$C1"
+t_assert_eq 0 "$MRC" "merge exit: $MOUT"
+after="$(head_of main)"
+t_assert_eq "$before" "$(sget "$C1" merge.from)" "merge.from is the old main"
+t_assert_eq "$after" "$(sget "$C1" merge.to)" "merge.to is the new main"
+t_assert_eq "$before" "$(git -C "$P" rev-parse "$after^1")" "first parent of the merge commit is the old main"
+t_assert_eq "$(head_of "$C1")" "$(git -C "$P" rev-parse "$after^2")" "second parent of the merge commit is the task branch"
+t_assert_eq main "$(sget "$C1" merge.main)"
+t_assert_eq "$remote_before" "$(git -C "$work/m1-remote.git" rev-parse main)" "no push without --push"
+t_assert_eq yes "$([ -f "$P/feature.txt" ] && echo yes || echo no)" "the feature file is on main"
+
+# the same task again has nothing left to merge
+domerge "$C1"
+t_assert_eq 2 "$MRC" "nothing to merge is a precondition failure"
+
+# --push pushes main and nothing else; --push-only pushes too
+mktask "$C2"
+commit_in "$P/.worktrees/$C2" two.txt two "$C2: work"
+domerge "$C2" --push
+t_assert_eq 0 "$MRC" "merge with --push: $MOUT"
+t_assert_eq "$(head_of main)" "$(git -C "$work/m1-remote.git" rev-parse main)" "--push pushed main"
+mktask "$C3"
+commit_in "$P/.worktrees/$C3" three.txt three "$C3: work"
+domerge "$C3"
+t_assert_eq 0 "$MRC"
+t_assert_eq 0 "$(env -u NIGHT_RUN "$MERGE" --push-only --root "$P" >/dev/null 2>&1 && echo 0 || echo 1)" "push-only exits 0"
+t_assert_eq "$(head_of main)" "$(git -C "$work/m1-remote.git" rev-parse main)" "--push-only pushed main"
+
+# rebase conflict: exit 3, main untouched, the rebase is aborted and the branch intact
+mkrepo m2
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" shared.txt branch "$C1: work"
+commit_in "$P" shared.txt mainside "main moves"
+before="$(head_of main)"
+branch_before="$(head_of "$C1")"
+domerge "$C1"
+t_assert_eq 3 "$MRC" "rebase conflict exit: $MOUT"
+t_assert_eq "$before" "$(head_of main)" "main untouched after a conflict"
+t_assert_eq "$branch_before" "$(head_of "$C1")" "task branch untouched after a conflict"
+t_assert_eq "$C1" "$(git -C "$P/.worktrees/$C1" symbolic-ref --short HEAD)" "worktree still on its branch"
+t_assert_eq no "$([ -d "$(git -C "$P/.worktrees/$C1" rev-parse --absolute-git-dir)/rebase-merge" ] && echo yes || echo no)" "rebase aborted"
+
+# gates red after the rebase: exit 1, nothing merged
+mkrepo m3
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" f.txt f "$C1: work"
+before="$(head_of main)"
+domerge "$C1" --pre-verify 'exit 7'
+t_assert_eq 1 "$MRC" "pre-verify red exit"
+t_assert_eq "$before" "$(head_of main)" "main untouched when the gates are red"
+# and green gates through the same option
+domerge "$C1" --pre-verify 'test -f f.txt'
+t_assert_eq 0 "$MRC" "pre-verify green exit: $MOUT"
+
+# main moved while the gates ran: exit 4, nothing merged
+mkrepo m4
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" f.txt f "$C1: work"
+domerge "$C1" --pre-verify "git -C '$P' commit -q --allow-empty -m moved"
+t_assert_eq 4 "$MRC" "main moved exit: $MOUT"
+t_assert_eq no "$([ -f "$P/f.txt" ] && echo yes || echo no)" "nothing merged when main moved"
+
+# the main checkout must be on main and clean
+mkrepo m5
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" f.txt f "$C1: work"
+printf 'dirty\n' >>"$P/shared.txt"
+domerge "$C1"
+t_assert_eq 4 "$MRC" "dirty main checkout exit"
+git -C "$P" checkout -q -- shared.txt
+
+# lock timeout: another holder of the merge lock, exit 11
+mkrepo m6
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" f.txt f "$C1: work"
+(cd "$P" && "$PBIN/harness-lock" merge --scope repo --timeout 5 -- /bin/sleep 6 >/dev/null 2>&1) &
+holder=$!
+n=0
+while [ ! -d "$P/.git/harness/locks/merge.lock" ] && [ "$n" -lt 50 ]; do
+  /bin/sleep 0.1
+  n=$((n + 1))
+done
+domerge "$C1" --lock-timeout 1
+t_assert_eq 11 "$MRC" "lock timeout exit: $MOUT"
+wait "$holder" || true
+domerge "$C1"
+t_assert_eq 0 "$MRC" "merge after the lock was released: $MOUT"
+
+# NIGHT_RUN=1 keeps the lock for the runner; --unlock needs the same pid
+mkrepo m7
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" f.txt f "$C1: work"
+/bin/sleep 20 &
+npid=$!
+rc=0
+env NIGHT_RUN=1 HARNESS_NIGHT_PID="$npid" "$MERGE" "$P/.tasks/$C1" >/dev/null 2>&1 || rc=$?
+t_assert_eq 0 "$rc" "night merge exit"
+t_assert_eq yes "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "the lock is kept after a night merge"
+t_assert_eq "$npid" "$(cat "$P/.git/harness/locks/merge.lock/pid")" "the lock is handed to the runner pid"
+env HARNESS_NIGHT_PID=999999 "$MERGE" --unlock --root "$P" >/dev/null 2>&1
+t_assert_eq yes "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "unlock by another pid is a no-op"
+env HARNESS_NIGHT_PID="$npid" "$MERGE" --unlock --root "$P" >/dev/null 2>&1
+t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "unlock by the runner pid releases the lock"
+kill "$npid" 2>/dev/null || true
+wait "$npid" 2>/dev/null || true
+
+# ---------------------------------------------------------------- the card loop
+
+PLUGROOT_FX="$FX/plugin"
+RC=0
+OUT=""
+XENV=()
+# newproj <name> [remote]: scratch project with an initialised board and the stub directories
+newproj() {
+  mkrepo "$1" "${2:-}"
+  mkdir -p "$P/scen" "$P/pf"
+  HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" init >/dev/null
+  XENV=()
+}
+addcard() { # id [scenario words]
+  HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$1" "Card $1" >/dev/null
+  if [ $# -ge 2 ]; then printf '%s\n' "$2" >"$P/scen/$1"; fi
+}
+# loop <args>: runs the card loop in project $P
+loop() {
+  RC=0
+  OUT="$(cd "$P" && env HARNESS_PROJECT_ROOT="$P" PATH="$FX/bin:$PATH" STUB_ROOT="$P" STUB_LOG="$P/stub.log" STUB_SCEN="$P/scen" \
+    STUB_PBIN="$PBIN" STUB_PF_LOG="$P/pf.log" STUB_PF_DIR="$P/pf" STUB_NOTIFY_LOG="$P/notify.log" TZ=UTC \
+    HARNESS_RUN_POLL_S=1 HARNESS_RUN_KILL_GRACE_S=2 HARNESS_RUN_RESULT_GRACE_S=1 \
+    ${XENV[@]+"${XENV[@]}"} bash "$RUNCARDS" --cards --plugin-root "$PLUGROOT_FX" "$@" 2>&1)" || RC=$?
+}
+launches() { if [ -f "$P/stub.log" ]; then grep -c '^launch ' "$P/stub.log" || true; else echo 0; fi; }
+launched() { # id
+  if [ -f "$P/stub.log" ] && grep -q "^launch $1 " "$P/stub.log"; then echo yes; else echo no; fi
+}
+report() { cat "$P"/.night/*/report.md 2>/dev/null || true; }
+cstatus() { HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" show "$1" | awk -F': *' '/^status:/ { print $2; exit }'; }
+rundir() { ls -d "$P"/.night/*/ | head -n 1; }
+
+# fail closed: no cap, no launch, nothing created
+newproj l0
+addcard "$C1"
+loop
+t_assert_eq 2 "$RC" "start without a cap is refused: $OUT"
+t_assert_contains "$OUT" "spending cap"
+t_assert_eq no "$([ -d "$P/.night" ] && echo yes || echo no)" "nothing is created by a refused start"
+t_assert_eq 0 "$(launches)"
+loop --max-usd 0
+t_assert_eq 2 "$RC" "a zero cap is refused"
+loop --lanes 9 --max-usd 1
+t_assert_eq 2 "$RC" "too many lanes are refused"
+loop --until 25:00 --max-usd 1
+t_assert_eq 2 "$RC" "a bad window is refused"
+XENV=(HARNESS_MAX_USD_PER_RUN=5)
+loop
+t_assert_eq 0 "$RC" "the environment cap is accepted: $OUT"
+t_assert_eq 1 "$(launches)" "one card ran with the environment cap"
+
+# two ready cards in order, tag, report, no push, lock released
+newproj l1 remote
+addcard "$C1"
+addcard "$C2"
+remote_before="$(git -C "$work/l1-remote.git" rev-parse main)"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "two cards exit: $OUT"
+t_assert_eq "launch $C1 night=1 pid=$(sed -n 's/^launch .* pid=//p' "$P/stub.log" | head -n 1)" "$(sed -n 1p "$P/stub.log")"
+t_assert_eq "$C1" "$(sed -n 1p "$P"/.night/*/done.txt)" "first card done first"
+t_assert_eq "$C2" "$(sed -n 2p "$P"/.night/*/done.txt)" "second card done second"
+t_assert_eq "$C1 $C2" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "launch order"
+t_assert_eq done "$(cstatus "$C1")" "board card 1 is done"
+t_assert_eq done "$(cstatus "$C2")" "board card 2 is done"
+t_assert_contains "$(report)" "no ready cards"
+t_assert_contains "$(report)" "SMOKE $C1: skipped"
+t_assert_contains "$(report)" "TAG night-start-"
+t_assert_eq yes "$(git -C "$P" rev-parse --verify -q "refs/tags/night-start-$(TZ=UTC date +%Y%m%d)" >/dev/null && echo yes || echo no)" "rollback tag exists"
+t_assert_eq 2 "$(git -C "$P" log --merges --format=%s | grep -c "^Merge branch")" "two merge commits on main"
+t_assert_eq "$remote_before" "$(git -C "$work/l1-remote.git" rev-parse main)" "the loop never pushes by default"
+t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released at the end"
+t_assert_eq no "$([ -d "$P/.git/harness/locks/lane-1.lock" ] && echo yes || echo no)" "lane lock released at the end"
+t_assert_eq yes "$([ -s "$(rundir)spent.tsv" ] && echo yes || echo no)" "costs are recorded"
+
+# HARNESS_PUSH=1 pushes main after a green smoke run, never before
+newproj l1p remote
+addcard "$C1"
+XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "push run exit: $OUT"
+t_assert_eq "$(head_of main)" "$(git -C "$work/l1p-remote.git" rev-parse main)" "main pushed after the green smoke run"
+t_assert_contains "$(report)" "PUSH $C1"
+newproj l1q remote
+addcard "$C1"
+XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=exit 3")
+remote_before="$(git -C "$work/l1q-remote.git" rev-parse main)"
+loop --max-usd 5
+t_assert_eq 1 "$RC" "red smoke with push enabled exit"
+t_assert_eq "$remote_before" "$(git -C "$work/l1q-remote.git" rev-parse main)" "nothing pushed after a red smoke run"
+
+# red smoke: exactly that merge is reverted, the earlier merge stays, the run stops
+newproj l2
+addcard "$C1"
+addcard "$C2" "merge bad"
+addcard "$C3"
+XENV=("HARNESS_SMOKE_CMD=test ! -e bad.txt")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "red smoke exit: $OUT"
+t_assert_eq yes "$([ -f "$P/card-$C1.txt" ] && echo yes || echo no)" "the first merge stays"
+t_assert_eq no "$([ -e "$P/bad.txt" ] && echo yes || echo no)" "the red merge is reverted (bad.txt gone)"
+t_assert_eq no "$([ -f "$P/card-$C2.txt" ] && echo yes || echo no)" "the reverted card's file is gone too"
+t_assert_eq "no" "$(launched "$C3")" "no further card after a red smoke run"
+t_assert_contains "$(git -C "$P" log -1 --format=%s)" "Revert"
+t_assert_eq "$(sget "$C2" merge.to)" "$(git -C "$P" log -1 --format=%b | sed -n 's/^This reverts commit \([0-9a-f]*\), reversing.*/\1/p;s/^This reverts commit \([0-9a-f]*\)\.$/\1/p' | head -n 1)" "the revert names exactly the recorded merge"
+t_assert_eq "$(git -C "$P" rev-parse "$(sget "$C2" merge.from)^{tree}" | cut -c1-6)" "$(git -C "$P" rev-parse HEAD^{tree} | cut -c1-6)" "the tree after the revert equals the tree before the red merge"
+t_assert_contains "$(report)" "SMOKE $C2: RED"
+t_assert_contains "$(report)" "REVERT $C2: done"
+t_assert_eq blocked "$(cstatus "$C2")" "the red card is blocked"
+t_assert_eq done "$(cstatus "$C1")"
+t_assert_eq yes "$([ -s "$(rundir)smoke-$C2.log" ] || [ -f "$(rundir)smoke-$C2.log" ] && echo yes || echo no)" "smoke log kept"
+t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released after the revert"
+
+# two consecutive failed cards stop the lane; a success in between resets the counter
+newproj l3
+addcard "$C1" fail
+addcard "$C2" fail
+addcard "$C3"
+loop --max-usd 5
+t_assert_eq 1 "$RC" "two failures exit: $OUT"
+t_assert_eq no "$(launched "$C3")" "third card not launched after two failures"
+t_assert_contains "$(report)" "2 consecutive failed cards"
+t_assert_eq blocked "$(cstatus "$C1")" "a failed card is blocked"
+t_assert_eq 2 "$(launches)"
+newproj l3b
+addcard "$C1" fail
+addcard "$C2"
+addcard "$C3" fail
+addcard "$C4"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "fail, merge, fail, merge exit: $OUT"
+t_assert_eq 4 "$(launches)" "a success resets the failed-card counter"
+
+# --max-cards
+newproj l4
+addcard "$C1"
+addcard "$C2"
+loop --max-usd 5 --max-cards 1
+t_assert_eq 0 "$RC" "max cards exit: $OUT"
+t_assert_eq 1 "$(launches)" "only one card ran"
+t_assert_contains "$(report)" "max cards (1) reached"
+t_assert_eq no "$(launched "$C2")"
+
+# USD cap: stops once the spent total reaches the cap
+newproj l5
+addcard "$C1" "merge cost=0.6"
+addcard "$C2" "merge cost=0.6"
+addcard "$C3"
+loop --max-usd 1
+t_assert_eq 1 "$RC" "usd cap exit: $OUT"
+t_assert_eq 2 "$(launches)" "the card after the cap was not launched"
+t_assert_contains "$(report)" "USD cap reached"
+t_assert_eq no "$(launched "$C3")"
+# --allow-unbudgeted starts without a cap
+newproj l5b
+loop --allow-unbudgeted
+t_assert_eq 0 "$RC" "unbudgeted run on an empty board: $OUT"
+t_assert_contains "$(report)" "no ready cards"
+
+# usage limit and authentication expiry stop the run with their own exit codes
+newproj l6
+addcard "$C1" limit
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 20 "$RC" "usage limit exit: $OUT"
+t_assert_contains "$(report)" "usage limit"
+t_assert_eq no "$(launched "$C2")"
+newproj l6b
+addcard "$C1" auth
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 21 "$RC" "auth expiry exit: $OUT"
+t_assert_eq no "$(launched "$C2")"
+
+# a card with a blocking question becomes blocked and the run goes on without counting a failure
+newproj l7
+addcard "$C1" parked
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "parked card exit: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "a parked card is blocked"
+t_assert_eq done "$(cstatus "$C2")" "the run went on"
+t_assert_contains "$(report)" "BLOCKED $C1"
+
+# a card that ends without closing its task or merging is a failed card
+newproj l8
+addcard "$C1" nodone
+loop --max-usd 5
+t_assert_eq 0 "$RC"
+t_assert_contains "$(report)" "FAILED $C1: the card ended without closing the task or recording a merge"
+
+# --lanes 2 takes disjoint cards
+newproj l9
+addcard "$C1"
+addcard "$C2"
+addcard "$C3"
+addcard "$C4"
+loop --max-usd 10 --lanes 2
+t_assert_eq 0 "$RC" "two lanes exit: $OUT"
+t_assert_eq 4 "$(launches)" "four launches for four cards"
+t_assert_eq 4 "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | sort -u | wc -l | tr -d ' ')" "every card ran exactly once"
+t_assert_eq 4 "$(sort -u "$(rundir)done.txt" | wc -l | tr -d ' ')" "four distinct done cards"
+t_assert_eq 4 "$(git -C "$P" log --merges --format=%s | grep -c "^Merge branch")" "four merge commits"
+t_assert_contains "$(report)" "LANE 1 started"
+t_assert_contains "$(report)" "LANE 2 started"
+t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released"
+
+# --lane filters by board lane
+newproj l9b
+HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add other "$C1" "Other lane card" >/dev/null
+addcard "$C2"
+loop --max-usd 5 --lane shell
+t_assert_eq 1 "$(launches)" "only the card of the requested lane ran"
+t_assert_eq "yes" "$(launched "$C2")"
+t_assert_eq "no" "$(launched "$C1")"
+
+# a lane that is already running is not started twice
+newproj l10
+addcard "$C1"
+(cd "$P" && "$PBIN/harness-lock" lane-1 --scope repo --timeout 5 -- /bin/sleep 4 >/dev/null 2>&1) &
+holder=$!
+n=0
+while [ ! -d "$P/.git/harness/locks/lane-1.lock" ] && [ "$n" -lt 50 ]; do
+  /bin/sleep 0.1
+  n=$((n + 1))
+done
+loop --max-usd 5
+t_assert_eq 1 "$RC" "busy lane exit: $OUT"
+t_assert_eq 0 "$(launches)" "nothing launched on a busy lane"
+wait "$holder" || true
+
+# window: --until with a fake clock; the first card moves the clock past the window
+newproj l11
+addcard "$C1" "merge advance=2400"
+addcard "$C2"
+python3 -I -c 'import calendar, time; print(calendar.timegm(time.strptime("2026-11-29 10:00:00", "%Y-%m-%d %H:%M:%S")))' >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock")
+loop --max-usd 5 --until 10:30
+t_assert_eq 0 "$RC" "window exit: $OUT"
+t_assert_eq 1 "$(launches)" "the second card was not launched after the window closed"
+t_assert_contains "$(report)" "window over"
+t_assert_eq yes "$([ -f "$P/.night/2026-11-29/report.md" ] && echo yes || echo no)" "run directory named after the clock date"
+t_assert_eq yes "$(git -C "$P" rev-parse --verify -q refs/tags/night-start-20261129 >/dev/null && echo yes || echo no)" "tag named after the clock date"
+
+# a STOP file ends the run before any card
+newproj l12
+addcard "$C1"
+mkdir -p "$P/.night/$(TZ=UTC date +%Y-%m-%d)"
+: >"$P/.night/$(TZ=UTC date +%Y-%m-%d)/STOP"
+loop --max-usd 5
+t_assert_eq 0 "$RC"
+t_assert_eq 0 "$(launches)" "a STOP file prevents any launch"
+
+# ---------------------------------------------------------------- preflight before every launch
+
+# exit 0 launches; exit 12 launches nothing, blocks the card, reports the line and leaves the counter alone
+newproj p1
+addcard "$C1"
+addcard "$C2"
+printf '12\n' >"$P/pf/$C1.rc"
+printf '12\n' >"$P/pf/$C2.rc"
+addcard "ABC-005-failing" fail
+addcard "ABC-006-fine"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "preflight refusal exit: $OUT"
+t_assert_eq no "$(launched "$C1")" "a refused preflight launches nothing (1)"
+t_assert_eq no "$(launched "$C2")" "a refused preflight launches nothing (2)"
+t_assert_eq yes "$(launched ABC-006-fine)" "the lane went on after two refusals and one failure: refusals do not count"
+t_assert_eq blocked "$(cstatus "$C1")" "a refused card is blocked"
+t_assert_contains "$(report)" "BLOCKED $C1: preflight refused stage prepare (exit 12): AUDIT-MISSING plan.critique"
+t_assert_contains "$(cat "$P/pf.log")" "--stage prepare --task $C1 --plugin-root $PLUGROOT_FX"
+t_assert_eq 4 "$(grep -c -- '--stage prepare' "$P/pf.log")" "every card was preflighted before its launch"
+t_assert_not_contains "$(report)" "2 consecutive failed cards"
+
+# a card whose recorded state is planned is preflighted with --stage build
+newproj p2
+addcard "$C1" fail
+mkdir -p "$P/.tasks/$C1"
+"$PBIN/harness-state" init "$P/.tasks/$C1" --task-id "$C1" --isolation in-place >/dev/null
+jq '.status = "planned"' "$P/.tasks/$C1/state.json" >"$P/.tasks/$C1/state.json.tmp"
+mv "$P/.tasks/$C1/state.json.tmp" "$P/.tasks/$C1/state.json"
+loop --max-usd 5
+t_assert_contains "$(cat "$P/pf.log")" "--stage build --task $C1"
+t_assert_not_contains "$(cat "$P/pf.log")" "--stage prepare"
+
+# the preflight receives only a validated id: a hostile card file name is rejected and nothing is created
+newproj p3
+addcard "$C1"
+hostile='x$(touch SHOULD-NOT-EXIST)'
+printf -- '---\nid: %s\ntitle: hostile\ntype: task\nmodule: \nstatus: testing\nprev: \ndeps: \nlane: shell\n---\n\n## Goal\n' "$hostile" >"$P/board/cards/$hostile.md"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "hostile id exit: $OUT"
+t_assert_contains "$(report)" "REJECTED card"
+t_assert_not_contains "$(cat "$P/pf.log")" "SHOULD"
+t_assert_not_contains "$(cat "$P/stub.log")" "SHOULD"
+t_assert_eq no "$([ -e "$P/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "no file created in the project"
+t_assert_eq no "$([ -e "$P/.night/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "no file created in the run dir"
+t_assert_eq yes "$(launched "$C1")" "the valid card still ran"
+
+# ---------------------------------------------------------------- dry run: prints a plan, creates nothing
+
+newproj d1
+addcard "$C1"
+addcard "$C2"
+snap() { find "$P" -type f -not -path '*/.git/*' -exec shasum {} + | sort | shasum; find "$P" | sort | shasum; }
+tree_before="$(snap)"
+git_before="$(git -C "$P" for-each-ref | shasum)"
+loop --max-cards 2 --max-usd 1 --dry-run
+t_assert_eq 0 "$RC" "dry run exit: $OUT"
+t_assert_contains "$OUT" "PLAN card-loop"
+t_assert_contains "$OUT" "PLAN card $C1: preflight (not run now)"
+t_assert_contains "$OUT" "--stage prepare --task $C1"
+t_assert_contains "$OUT" "PLAN card $C2: launch (not run now)"
+t_assert_eq "$tree_before" "$(snap)" "dry run changed the tree"
+t_assert_eq "$git_before" "$(git -C "$P" for-each-ref | shasum)" "dry run changed the refs (no tag)"
+t_assert_eq 0 "$(launches)" "dry run called no claude"
+t_assert_eq no "$([ -f "$P/pf.log" ] && echo yes || echo no)" "dry run ran no preflight"
+loop --dry-run
+t_assert_eq 0 "$RC" "dry run needs no cap: $OUT"
+# harness-run dispatches --cards to the card loop for the options it knows itself
+RC=0
+OUT="$(cd "$P" && env HARNESS_PROJECT_ROOT="$P" bash "$PBIN/harness-run" --cards --dry-run 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "harness-run --cards --dry-run: $OUT"
+t_assert_contains "$OUT" "PLAN card-loop"
+
+# ---------------------------------------------------------------- the command file and the sources
+
+has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }
+has_close_order "$RUNCARD_MD" && t_assert_eq ok ok || t_assert_eq ok missing "run-card close order"
+t_assert_eq 1 "$(grep -cE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$RUNCARD_MD")" "the close sequence is on one line"
+t_assert_eq yes "$(grep -qF -- 'a task without those files passes' "$RUNCARD_MD" && echo yes || echo no)" "N14 sentence present"
+t_assert_eq yes "$(grep -qF -- 'phases.flow_release.status=in_progress' "$RUNCARD_MD" && echo yes || echo no)" "the release phase is started before the close"
+# mutants must fail the same check: the audit first, or only a release.close: label
+mut="$work/mut-audit-first.md"
+printf '%s\n' 'harness-verify owner-checks "$TASK_DIR" && harness-ladder audit --task-dir "$TASK_DIR" --stage release && harness-state step "$TASK_DIR" release.close done --reason close --stage release && harness-state set "$TASK_DIR" status=done --stage release' >"$mut"
+if has_close_order "$mut"; then t_assert_eq rejected accepted "audit-first mutant"; else t_assert_eq ok ok; fi
+mut="$work/mut-label.md"
+printf '%s\n' 'release.close: harness-ladder audit --task-dir "$TASK_DIR" --stage release && harness-state set "$TASK_DIR" status=done --stage release' >"$mut"
+if has_close_order "$mut"; then t_assert_eq rejected accepted "label-only mutant"; else t_assert_eq ok ok; fi
+# the injection line carries no user text
+t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "exactly one injection line"
+t_assert_eq 0 "$(grep -E '^!`.*(\$ARGUMENTS|\$[0-9]|--task)' "$RUNCARD_MD" | wc -l | tr -d ' ')" "no user text in the injection"
+t_assert_eq yes "$(grep -qF -- '--stage prepare --task' "$RUNCARD_MD" && grep -qF -- '--stage build --task' "$RUNCARD_MD" && grep -qF -- '--stage release --task' "$RUNCARD_MD" && echo yes || echo no)" "stage preflights present"
+
+# the real owner-checks and budget exit 0 on a card task that has neither file
+newproj v1
+mkdir -p "$P/.tasks/$C1"
+"$PBIN/harness-state" init "$P/.tasks/$C1" --task-id "$C1" --isolation in-place >/dev/null
+t_assert_eq no "$([ -e "$P/.tasks/$C1/execution/owner-checks.md" ] || [ -e "$P/.tasks/$C1/execution/live-budget.json" ] && echo yes || echo no)" "fixture has neither file"
+t_assert_exit 0 "$PBIN/harness-verify" owner-checks "$P/.tasks/$C1"
+t_assert_exit 0 "$PBIN/harness-verify" budget "$P/.tasks/$C1"
+
+# the sources carry no history-rewriting or hook-skipping git flag
+bad="$(grep -nE -- '--force|--no-verify|push -f|reset --hard|clean -f' "$RUNCARDS" "$MERGE" || true)"
+t_assert_eq "" "$bad" "forbidden git flags in the sources"
+t_assert_eq yes "$(grep -qF -- 'night-start-' "$RUNCARDS" && echo yes || echo no)" "rollback tag in the loop"
+
+t_summary
