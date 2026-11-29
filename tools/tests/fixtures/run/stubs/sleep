@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake sleep for tools/tests/test-run.sh: every wait becomes a short real pause, so the driver's slices and
+# back-off waits finish at once while its clock arithmetic stays untouched.
+exec /bin/sleep 0.05

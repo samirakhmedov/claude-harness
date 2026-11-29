@@ -1,0 +1,31 @@
+{
+  "task_id": "ABC-002-copy-a",
+  "created": "2026-01-06T10:00:00Z",
+  "status": "done",
+  "isolation": "worktree",
+  "branch": "ABC-002-copy-a",
+  "worktree": ".worktrees/ABC-002-copy-a",
+  "phases": {
+    "research": {
+      "status": "done",
+      "iter": 1
+    },
+    "planning": {
+      "status": "done",
+      "iter": 1
+    },
+    "critique": {
+      "status": "pass",
+      "iter": 1
+    },
+    "execution": {
+      "status": "in_progress",
+      "waves_total": 2,
+      "waves_done": 1
+    },
+    "verification": {
+      "status": "fail",
+      "iter": 1
+    }
+  }
+}

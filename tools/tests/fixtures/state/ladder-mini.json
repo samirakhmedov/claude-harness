@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "never_skip": {
+    "steps": [
+      "prepare.preflight",
+      "plan.extra"
+    ],
+    "always_on": []
+  },
+  "transitions": {
+    "status": [
+      {
+        "from": null,
+        "to": "planning",
+        "stage": "prepare"
+      },
+      {
+        "from": "planning",
+        "to": "planned",
+        "stage": "plan"
+      },
+      {
+        "from": "planned",
+        "to": "executing",
+        "stage": "build"
+      },
+      {
+        "from": "executing",
+        "to": "done",
+        "stage": "release"
+      },
+      {
+        "from": "*",
+        "to": "failed",
+        "stage": "*"
+      }
+    ],
+    "phases.research.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "research",
+        "requires_keys": [
+          "isolation"
+        ]
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "research"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "research"
+      }
+    ],
+    "phases.execution.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "build",
+        "forbid": [
+          "status"
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "prepare.preflight",
+      "stage": "prepare",
+      "skippable": "no"
+    },
+    {
+      "id": "plan.extra",
+      "stage": "plan",
+      "skippable": "yes"
+    },
+    {
+      "id": "research.qa",
+      "stage": "research",
+      "skippable": "yes"
+    },
+    {
+      "id": "build.review",
+      "stage": "build",
+      "skippable": "no"
+    },
+    {
+      "id": "build.device-test",
+      "stage": "build",
+      "skippable": "conditional"
+    },
+    {
+      "id": "release.uat",
+      "stage": "release",
+      "skippable": "defer"
+    },
+    {
+      "id": "init.scope",
+      "stage": "init",
+      "runs_in": "prepare",
+      "skippable": "yes"
+    },
+    {
+      "id": "init.harness",
+      "stage": "init",
+      "retired": true,
+      "skippable": "yes"
+    }
+  ]
+}

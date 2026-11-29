@@ -1,0 +1,19 @@
+{
+  "task_id": "ABC-004-legacy-no-steps",
+  "created": "2026-01-01T00:00:00Z",
+  "status": "planned",
+  "isolation": "worktree",
+  "branch": "ABC-004-legacy-no-steps",
+  "worktree": ".worktrees/ABC-004-legacy-no-steps",
+  "phases": {
+    "research": {
+      "status": "done"
+    },
+    "planning": {
+      "status": "done"
+    },
+    "critique": {
+      "status": "pass"
+    }
+  }
+}
