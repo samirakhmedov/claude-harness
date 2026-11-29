@@ -1,0 +1,396 @@
+{
+  "schema": 1,
+  "defaults": {
+    "mode": "full",
+    "profile": "light",
+    "skip": [],
+    "max_parallel": 2,
+    "critic_cap": 2,
+    "allow_high_risk": false,
+    "unattended": false,
+    "uat": "defer",
+    "usage_limit_max_wait_hours": null
+  },
+  "modes": {
+    "full": {
+      "skip": []
+    },
+    "lean": {
+      "skip": [
+        "release.retro"
+      ]
+    }
+  },
+  "profiles": {
+    "light": {
+      "stages": [
+        "prepare",
+        "research",
+        "plan",
+        "build",
+        "release"
+      ]
+    },
+    "full": {
+      "stages": [
+        "prepare",
+        "research",
+        "plan",
+        "build",
+        "release"
+      ]
+    }
+  },
+  "never_skip": {
+    "steps": [
+      "prepare.preflight",
+      "prepare.isolation",
+      "research.researcher",
+      "research.topic.stack",
+      "plan.planner",
+      "plan.critique",
+      "build.snapshots",
+      "build.executors",
+      "build.final-verifier",
+      "release.close"
+    ],
+    "always_on": [
+      "preflight",
+      "state-writes"
+    ]
+  },
+  "preflight_mode": "inject+hook",
+  "stages": [
+    {
+      "id": "init",
+      "command": null,
+      "order": 0
+    },
+    {
+      "id": "prepare",
+      "command": "task",
+      "order": 1
+    },
+    {
+      "id": "research",
+      "command": "task",
+      "order": 2
+    },
+    {
+      "id": "plan",
+      "command": "task",
+      "order": 4
+    },
+    {
+      "id": "build",
+      "command": "build",
+      "order": 5
+    },
+    {
+      "id": "release",
+      "command": "release",
+      "order": 6
+    }
+  ],
+  "steps": [
+    {
+      "id": "prepare.preflight",
+      "stage": "prepare",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for prepare.preflight.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "prepare.isolation",
+      "stage": "prepare",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for prepare.isolation.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "research.researcher",
+      "stage": "research",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for research.researcher.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "research.topic.stack",
+      "stage": "research",
+      "order": 60,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for research.topic.stack.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "plan.planner",
+      "stage": "plan",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for plan.planner.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "plan.critique",
+      "stage": "plan",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "opus",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for plan.critique.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "build.snapshots",
+      "stage": "build",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.snapshots.",
+      "legacy": null,
+      "note": "",
+      "applies_when": {
+        "isolation": "in-place"
+      }
+    },
+    {
+      "id": "build.executors",
+      "stage": "build",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.executors.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "build.device-test",
+      "stage": "build",
+      "order": 60,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "conditional",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.device-test.",
+      "legacy": null,
+      "note": "",
+      "applies_when": {
+        "driver_usable": true
+      }
+    },
+    {
+      "id": "build.final-verifier",
+      "stage": "build",
+      "order": 70,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.final-verifier.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "release.uat",
+      "stage": "release",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "defer",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for release.uat.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "release.retro",
+      "stage": "release",
+      "order": 30,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for release.retro.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "release.close",
+      "stage": "release",
+      "order": 90,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for release.close.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "init.gone",
+      "stage": "init",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "yes",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for init.gone.",
+      "legacy": null,
+      "note": "retired, no replacement",
+      "retired": true
+    }
+  ]
+}

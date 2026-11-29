@@ -1,0 +1,9 @@
+{
+  "session_id": "fixture-session",
+  "hook_event_name": "UserPromptExpansion",
+  "expansion_type": "slash_command",
+  "command_name": "harness:build",
+  "command_args": "ABC-001-fixture-task",
+  "command_source": "plugin",
+  "prompt": "/harness:build ABC-001-fixture-task"
+}

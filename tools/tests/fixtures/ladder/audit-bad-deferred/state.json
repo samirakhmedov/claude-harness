@@ -1,0 +1,25 @@
+{
+  "task_id": "ABC-001-fixture-task",
+  "status": "planning",
+  "isolation": "worktree",
+  "counters": {},
+  "steps": {
+    "release.uat": {
+      "status": "skipped",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z",
+      "reason": "not needed"
+    },
+    "release.retro": {
+      "status": "deferred",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z",
+      "reason": "later"
+    },
+    "release.close": {
+      "status": "done",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    }
+  }
+}
