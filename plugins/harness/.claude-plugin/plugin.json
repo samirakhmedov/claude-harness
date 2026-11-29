@@ -1,0 +1,16 @@
+{
+  "name": "harness",
+  "version": "0.1.0",
+  "description": "Core workflow harness: staged task flow, capability doctor, ledger and guards",
+  "author": {
+    "name": "Samir Akhmedov"
+  },
+  "userConfig": {
+    "owner_language": {
+      "type": "string",
+      "title": "Owner language",
+      "description": "Language for chat replies to the owner",
+      "default": "en"
+    }
+  }
+}

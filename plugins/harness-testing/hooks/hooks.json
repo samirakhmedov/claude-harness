@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test -f \"${CLAUDE_PLUGIN_ROOT}/bin/harness-lease\" || exit 0; bash \"${CLAUDE_PLUGIN_ROOT}/bin/harness-lease\" register --plugin-root \"${CLAUDE_PLUGIN_ROOT}\" >/dev/null || exit 0",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test -f \"${CLAUDE_PLUGIN_ROOT}/bin/harness-lease\" || exit 0; bash \"${CLAUDE_PLUGIN_ROOT}/bin/harness-lease\" prune >/dev/null || exit 0",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

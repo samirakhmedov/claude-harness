@@ -1,0 +1,8 @@
+{
+  "name": "harness-testing",
+  "version": "0.1.0",
+  "description": "Device testing add-on: lease pool, drivers and driver conformance suite",
+  "author": {
+    "name": "Samir Akhmedov"
+  }
+}

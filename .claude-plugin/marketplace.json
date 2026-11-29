@@ -1,0 +1,19 @@
+{
+  "name": "samirakhmedov-harness",
+  "owner": {
+    "name": "Samir Akhmedov"
+  },
+  "description": "Universal host-first agent workflow harness: core plugin and device-testing plugin",
+  "plugins": [
+    {
+      "name": "harness",
+      "source": "./plugins/harness",
+      "description": "Core workflow harness: staged task flow, capability doctor, ledger and guards"
+    },
+    {
+      "name": "harness-testing",
+      "source": "./plugins/harness-testing",
+      "description": "Device testing add-on: lease pool, drivers and driver conformance suite"
+    }
+  ]
+}
