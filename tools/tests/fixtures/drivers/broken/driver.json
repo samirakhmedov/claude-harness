@@ -1,0 +1,8 @@
+{
+  "name": "broken",
+  "interface": 1,
+  "description": "Deliberately non-conforming driver: bad detect output, wrong exit codes, missing capacity op",
+  "platforms": ["any"],
+  "ops": ["detect", "list", "attach", "release"],
+  "needs": []
+}

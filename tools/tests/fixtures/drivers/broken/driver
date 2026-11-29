@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Deliberately broken: detect prints text instead of JSON, list ignores bad flags, attach never
+# reports unreachable, and the required capacity op is not declared.
+set -euo pipefail
+case "${1:-}" in
+  detect) echo "usable: yes" ;;
+  list) printf 'one two\n' ;;
+  attach) echo "${2:-x}" ;;
+  release) exit 0 ;;
+  *) exit 1 ;;
+esac

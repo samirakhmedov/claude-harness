@@ -1,0 +1,8 @@
+{
+  "name": "fake-usable",
+  "interface": 1,
+  "description": "Test driver that always reports usable",
+  "platforms": ["any"],
+  "ops": ["detect"],
+  "needs": []
+}

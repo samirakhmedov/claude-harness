@@ -1,0 +1,25 @@
+{
+  "info": {"commandType": "devicectl.list.devices", "outcome": "success", "version": "0"},
+  "result": {
+    "devices": [
+      {
+        "identifier": "11111111-0000-4000-8000-000000000001",
+        "hardwareProperties": {"reality": "simulated", "udid": "11111111-0000-4000-8000-000000000001"},
+        "connectionProperties": {"tunnelState": "disconnected"},
+        "deviceProperties": {"name": "iPhone 16e"}
+      },
+      {
+        "identifier": "22222222-0000-4000-8000-0000000000aa",
+        "hardwareProperties": {"reality": "physical", "udid": "00008110-001A2B3C4D5E6F7A"},
+        "connectionProperties": {"tunnelState": "connected"},
+        "deviceProperties": {"name": "Fixture Phone"}
+      },
+      {
+        "identifier": "22222222-0000-4000-8000-0000000000bb",
+        "hardwareProperties": {"reality": "physical", "udid": "00008110-00FFEEDDCCBBAA99"},
+        "connectionProperties": {"tunnelState": "unavailable"},
+        "deviceProperties": {"name": "Unplugged Phone"}
+      }
+    ]
+  }
+}

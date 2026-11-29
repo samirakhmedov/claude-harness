@@ -1,0 +1,8 @@
+{
+  "name": "fake-unusable",
+  "interface": 1,
+  "description": "Test driver that always reports unusable",
+  "platforms": ["any"],
+  "ops": ["detect"],
+  "needs": ["no-such-tool"]
+}

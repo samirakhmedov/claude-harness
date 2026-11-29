@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake sleep for tools/tests/test-cards.sh: every wait becomes a short real pause.
+exec /bin/sleep 0.05

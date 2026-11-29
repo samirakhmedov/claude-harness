@@ -1,0 +1,8 @@
+{
+  "name": "unusable",
+  "interface": 1,
+  "description": "Conforming driver whose tool is missing on this host: detect says usable false, every other op exits 12",
+  "platforms": ["any"],
+  "ops": ["detect", "list", "attach", "release", "capacity"],
+  "needs": ["no-such-tool"]
+}

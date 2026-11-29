@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake harness-preflight for tools/tests/test-cards.sh: logs its argument vector, then exits with the status
+# found in $STUB_PF_DIR/<task id>.rc (default 0) and prints one fixed stderr line when that status is not 0.
+printf '%s\n' "$*" >>"${STUB_PF_LOG:?}"
+task=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = --task ]; then task="$a"; fi
+  prev="$a"
+done
+rc=0
+if [ -n "$task" ] && [ -f "${STUB_PF_DIR:?}/$task.rc" ]; then rc="$(cat "$STUB_PF_DIR/$task.rc")"; fi
+if [ "$rc" != 0 ]; then
+  echo "AUDIT-MISSING plan.critique" >&2
+  exit "$rc"
+fi
+echo "HARNESS_ROOT=stub"
+exit 0

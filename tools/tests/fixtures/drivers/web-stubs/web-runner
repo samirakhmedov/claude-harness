@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Fixture runner for the web driver: implements the runner CLI of web-runner.js deterministically and
+# starts no browser. Point HARNESS_WEB_RUNNER at this file.
+# Test hooks: HARNESS_STUB_UNUSABLE=1 (ping fails), HARNESS_STUB_BOOT_FAIL=timeout (launch-browser exits 11),
+# HARNESS_STUB_CDP_DOWN=all|<substring of the CDP url> (probe exits 10), HARNESS_STUB_LOG=<file> (call log).
+set -euo pipefail
+
+op="${1:-}"
+[ $# -eq 0 ] || shift
+
+log() {
+  [ -z "${HARNESS_STUB_LOG:-}" ] || printf '%s\n' "$*" >>"$HARNESS_STUB_LOG"
+}
+
+# idle <seconds>: stands in for a long-lived browser or collector process, bounded so nothing lingers.
+idle() {
+  local i=0 max=$(($1 * 2))
+  while [ "$i" -lt "$max" ]; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+}
+
+case "$op" in
+  ping)
+    if [ "${HARNESS_STUB_UNUSABLE:-}" = 1 ]; then
+      echo '{"ok":false,"reason":"stub runner: playwright is not resolvable"}'
+      exit 1
+    fi
+    echo '{"ok":true,"version":"stub-1","executable":"/stub/chromium"}'
+    ;;
+  _idle)
+    idle 60
+    ;;
+  launch-browser)
+    [ $# -ge 2 ] || exit 1
+    if [ "${HARNESS_STUB_BOOT_FAIL:-}" = timeout ]; then
+      echo "web-runner stub: boot timed out (simulated)" >&2
+      exit 11
+    fi
+    mkdir -p "$1"
+    log "launch-browser $2"
+    nohup bash "$0" _idle "--user-data-dir=$1" >/dev/null 2>&1 </dev/null &
+    echo "$!"
+    ;;
+  probe)
+    [ $# -ge 1 ] || exit 1
+    case "${HARNESS_STUB_CDP_DOWN:-}" in
+      '') ;;
+      all) exit 10 ;;
+      *)
+        case "$1" in
+          *"$HARNESS_STUB_CDP_DOWN"*) exit 10 ;;
+        esac
+        ;;
+    esac
+    echo '{"ok":true}'
+    ;;
+  navigate)
+    [ $# -ge 2 ] || exit 1
+    log "navigate $2"
+    ;;
+  screenshot)
+    [ $# -ge 3 ] || exit 1
+    log "screenshot $2 width=$3"
+    python3 -I -c '
+import struct, sys, zlib
+
+def chunk(tag, data):
+    body = tag + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+raw = b"\x00" + b"\x20\x40\x80"
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+with open(sys.argv[1], "wb") as fh:
+    fh.write(png)
+' "$2"
+    ;;
+  snapshot)
+    [ $# -ge 1 ] || exit 1
+    log "snapshot"
+    printf 'RootWebArea "Stub page"\n heading "Hello"\n button "Go"\n textbox "Search" value="abc"\n'
+    ;;
+  logs)
+    [ $# -ge 2 ] || exit 1
+    log "logs $2"
+    now="$(date +%s)"
+    : >>"$2"
+    printf '%s console.log hello from the stub page\n' "$((now - 1))" >>"$2"
+    printf '%s net 200 GET http://127.0.0.1/stub.html\n' "$now" >>"$2"
+    idle 20
+    ;;
+  close)
+    [ $# -ge 1 ] || exit 1
+    log "close $1"
+    ;;
+  *)
+    echo "web-runner stub: unknown op: $op" >&2
+    exit 1
+    ;;
+esac
