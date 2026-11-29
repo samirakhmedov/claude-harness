@@ -1,0 +1,10 @@
+{
+  "mode": "lean",
+  "skip": [],
+  "unattended": false,
+  "critic_cap": 2,
+  "max_parallel": 2,
+  "allow_high_risk": false,
+  "uat": "defer",
+  "usage_limit_max_wait_hours": null
+}

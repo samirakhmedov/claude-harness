@@ -1,0 +1,14 @@
+# Example sbxenv.yaml; it only delegates to resources/sbx/provision/provision.sh.
+# The optional kit cannot be added to an existing v3 sandbox and requires sbx >= 0.45.0.
+# All version pins live only in the manifest files (apt-packages.txt, tools.lock).
+#
+# At creation, set the root disk size in the environment of the creating command:
+#   DOCKER_SANDBOXES_ROOT_SIZE=40g
+schemaVersion: "1"
+name: android-dev
+agent: claude
+sandboxOptions:
+  cpus: 4
+  memory: 8g
+lifecycle:
+  postCreate: bash resources/sbx/provision/provision.sh --apply

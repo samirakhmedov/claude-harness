@@ -1,0 +1,27 @@
+# Downloaded-tool lock, replayed by provision.sh.
+# Row format (whitespace separated): name url sha256 dest
+# Lines starting with # are comments. No entries yet.
+# All pins live only in this file and in apt-packages.txt.
+# --- PERS-007 aynamaas static recovery (appended 2026-11-03T16:35Z) ---
+pip(--user,--break-system-packages): pyelftools  # ELF parsing for Blutter; https://pypi.org/project/pyelftools/
+pip(--user,--break-system-packages): requests    # Blutter Dart SDK fetch; https://pypi.org/project/requests/
+pip(--user,--break-system-packages): capstone==5.0.7  # disassembler lib+headers bundled; https://pypi.org/project/capstone/
+git-clone: Blutter  https://github.com/worawit/blutter  -> .tasks/PERS-007-aynamaas-rebuild/research/raw/blutter-src (builds Dart VM 3.9.0 from github.com/dart-lang/sdk)
+download: ICU4C 78.3 sources (headers only) https://github.com/unicode-org/icu/releases/download/release-78.3/icu4c-78.3-sources.tgz -> research/raw/icu-dl (userspace ICU_ROOT, links against system libicu*.so.78)
+symlink: ~/.local/.../capstone/lib/libcapstone.so.5 -> libcapstone.so  (soname for Blutter runtime)
+download: Android cmdline-tools 15859902 (linux)  https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip  sha256=4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  -> ~/android-sdk/cmdline-tools/latest
+sdkmanager: platform-tools, platforms;android-35, build-tools;35.0.0  -> ~/android-sdk
+aapt2-x86 aapt2-wrapper file:///home/agent/.gradle/caches/modules-2/files-2.1/com.android.tools.build/aapt2/8.13.2-14304508 (unzipped from the Gradle cache jar; sha256 not pinned) /home/agent/tools/aapt2-x86
+# --- PERS-008 sea-glass toolchain (appended 2026-11-06T16:56Z) ---
+sdkmanager: platforms;android-37.0, build-tools;36.0.0  -> ~/android-sdk
+download: aapt2 9.5.1-16666295 (linux) https://dl.google.com/android/maven2/com/android/tools/build/aapt2/9.5.1-16666295/aapt2-9.5.1-16666295-linux.jar  sha256=fa1014cb1431622d292ef55ba870e75882ea19987bec541698b912f446a2d08f  -> ~/tools/aapt2-x86-9.5.1 (run under qemu-x86_64 via ~/tools/aapt2-wrap-9.5.1/aapt2)
+# --- PERS-009 flow-tube-focus-player toolchain (appended 2026-11-08) ---
+git-clone: Flow-Tube/Flow  https://github.com/Flow-Tube/Flow  -> .tasks/PERS-009-flow-tube-focus-player/build/Flow (full clone, branch PERS-009-flow-tube-focus-player from main dbc244fd)
+download: Gradle 9.6.1 bin distribution (fetched by ./gradlew wrapper, verified by the wrapper .ok marker) https://services.gradle.org/distributions/gradle-9.6.1-bin.zip  sha256=not pinned  -> ~/.gradle/wrapper/dists/gradle-9.6.1-bin/<hash>/
+gradle-property: ~/.gradle/gradle.properties android.aapt2FromMavenOverride (value: /home/agent/tools/aapt2-wrap-9.5.1/aapt2, aapt2 9.5.1 wrapper)
+# --- PERS-010 conjugasion APK recovery (appended 2026-11-10; macOS host installs, owner instruction "install everything you need") ---
+brew(macOS host): jadx 1.5.6  # https://github.com/skylot/jadx ; pulled dependency openjdk 27.0.1.0.3 and upgraded little-cms2 2.19.1, libtiff 4.7.2
+brew(macOS host): apktool 3.0.3  # https://apktool.org/
+brew(macOS host): dex2jar 2.4  # https://github.com/pxb1988/dex2jar ; binary d2j-dex2jar
+brew-cask(macOS host): mitmproxy 12.3.1  # https://mitmproxy.org/
+download: Gradle 9.8.2 wrapper distribution (rebuild at resources/conjugasion/rebuild) https://services.gradle.org/distributions/gradle-9.8.2-bin.zip sha256=21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607

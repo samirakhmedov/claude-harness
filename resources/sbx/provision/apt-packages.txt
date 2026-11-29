@@ -1,0 +1,22 @@
+# In-VM apt package manifest, replayed by provision.sh.
+# One package per line, optional pin as name=version. Lines starting with # are comments.
+# The agent appends a line here after every successful in-VM apt install.
+# All version pins live only in this manifest and in tools.lock.
+openjdk-21-jdk-headless
+adb
+android-sdk-build-tools
+aapt
+zipalign
+cmake
+ninja-build
+clang
+qemu-user
+libc6-amd64-cross
+libgcc-s1-amd64-cross
+libstdc++6-amd64-cross
+shellcheck
+python3-yaml
+python3-numpy
+python3-pil
+ffmpeg
+openjdk-25-jdk-headless

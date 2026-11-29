@@ -1,0 +1,15 @@
+# syntax=docker/sandbox-kit:3
+# Optional kit: it only delegates to resources/sbx/provision/provision.sh.
+# A kit cannot be added to an existing v3 sandbox and requires sbx >= 0.45.0.
+# All version pins live only in the manifest files (apt-packages.txt, tools.lock).
+schemaVersion: "3"
+kind: mixin
+displayName: Android arm64 toolchain
+version: 0.1.0
+capabilities:
+  - type: com.docker.sandbox/lifecycle@1
+    install:
+      # The workspace path available at install time is unverified.
+      user: root
+      run: bash resources/sbx/provision/provision.sh --apply
+  - type: com.docker.sandbox/long-running@1

@@ -1,0 +1,18 @@
+# agent-sandbox task profile (KEY=VALUE, one key per line, no duplicates).
+# Written by the AI flow, REVIEWED BY THE OWNER, then used as:
+#   sudo ./agent-sandbox.sh create NAME --profile FILE
+# Any value more permissive than the baseline triggers the typed consent prompt at create.
+# The owner decides which registry/download hosts to list in INSTALL_DOMAINS; they are opened
+# only inside the install window.
+TASK_SUMMARY=Example task: build a small CLI tool
+TOOLS_BREW=jq ripgrep
+# TOOLS_NPM=left-pad
+# TOOLS_PIP=requests
+# ALLOW_DOMAINS=docs.example.org
+INSTALL_DOMAINS=registry.example.org
+# ALLOW_BROWSER=0
+# EXTRA_LOCAL_PORTS=8080, 9000:9009   (49152:65535 = ephemeral, outbound only: Gradle/Kotlin daemons)
+# ALLOW_SIMULATOR=0
+# ALLOW_GUI=0
+# STRICT_DNS=1
+# STRICT_TRUSTD=0
