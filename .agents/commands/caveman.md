@@ -7,6 +7,8 @@ description: >
   Use when user says "caveman mode", "talk like caveman", "use caveman", "less tokens",
   "be brief", or invokes /caveman. Also auto-triggers when token efficiency is requested.
 ---
+> DEPRECATED: use /harness:caveman. This legacy command is removed in the cutover wave.
+
 
 Respond terse like smart caveman. All technical substance stay. Only fluff die.
 

@@ -4,6 +4,8 @@ allowed-tools: Read, Write, Edit, Bash, Agent, AskUserQuestion, Grep, Glob
 argument-hint: <free-text task brief, optionally containing a task key such as ABC-123>
 model: sonnet
 ---
+> DEPRECATED: use /harness:task. This legacy command is removed in the cutover wave.
+
 
 # /plan-task
 

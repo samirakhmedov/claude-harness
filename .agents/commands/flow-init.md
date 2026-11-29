@@ -4,6 +4,8 @@ allowed-tools: Read, Write, Edit, Bash, Agent, AskUserQuestion, Grep, Glob
 argument-hint: <TASK_ID of an existing task, or a free-text brief to start a new one> --legacy-macos [--sandbox NAME]
 model: sonnet
 ---
+> DEPRECATED: use retired, no replacement (see plugins/harness/docs/migration.md). This legacy command is removed in the cutover wave.
+
 
 # /flow-init
 

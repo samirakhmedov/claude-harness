@@ -4,6 +4,8 @@ allowed-tools: Agent, Bash, Read, Write, Glob, Grep
 argument-hint: [--staged|--base <ref>|--range A..B|--commit <sha>|--files <paths>] [--brief <text-or-file>]
 model: sonnet
 ---
+> DEPRECATED: use /harness:review-diff. This legacy command is removed in the cutover wave.
+
 
 # /review-diff
 
