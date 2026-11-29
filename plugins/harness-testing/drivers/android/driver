@@ -1,0 +1,777 @@
+#!/usr/bin/env bash
+# Android driver (interface 1): physical devices, running emulators and headless emulator start, over adb.
+# Usage: driver <op> [args]. Ops: detect list attach release capacity boot install launch shot ui logs serve.
+# Exit codes: 0 ok, 1 op failed, 2 usage, 3 op not declared or not supported for this target,
+#             10 device unreachable, 11 timeout, 12 host unusable (adb missing).
+# Check order: unknown op (2), op not declared (3), unusable host (12, every op except detect), arguments (2).
+# detect is read-only and never starts the adb server: it probes the server port first.
+# Device ids are adb serials made of [A-Za-z0-9._-]; serials with other characters (for example
+# host:port network devices) are skipped by list with a note on stderr.
+#
+# Environment (ported verbatim from the browser project's Android provider; read only in this driver):
+#   HARNESS_DRIVER_STATE_DIR     required for every op except detect: pid files, logs and markers live here
+#   DEVICE_BOOT_TIMEOUT          seconds boot waits for sys.boot_completed (default 240); the pool's own
+#                                outer HARNESS_BOOT_TIMEOUT and HARNESS_DRIVER_TIMEOUT always apply on top
+#   DEVICE_MAX_EMULATORS         capacity ceiling (default 4)
+#   DEVICE_HOST_RESERVE_MB       RAM kept free for the host (default 4096)
+#   DEVICE_HOST_RESERVE_CORES    cores kept free for the host (default 2)
+#   DEVICE_EMU_RAM_MB            RAM one emulator needs (default 3072: 2048 guest plus 1024 overhead)
+#   DEVICE_EMU_CORES             cores one emulator needs (default 2)
+#   DEVICE_SHOT_WIDTH            shot downscales wider screenshots to this width (default 540)
+#   DEVICE_AVD                   AVD booted when boot gets no --spec (default Pixel_9 when listed, else the first)
+#   DEVICE_FAKE_RAM_FREE_MB, DEVICE_FAKE_NCPU, DEVICE_FAKE_CAPACITY   test hooks for the capacity maths
+#   HARNESS_ANDROID_ASSUME_SERVER=1   detect skips the adb server port probe (a stub adb is the server)
+#   ANDROID_SDK_ROOT, ANDROID_HOME    SDK roots searched for adb and emulator after PATH
+# capacity: limit = max(min(running + floor((ram_free - reserve) / ram_per_emu),
+#                           floor((ncpu - reserve_cores) / cores_per_emu), DEVICE_MAX_EMULATORS), running, 1)
+# and the op prints limit - running (never negative); running counts online emulators only.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../../lib/portable.sh"
+
+KNOWN_OPS="detect list attach release capacity boot install launch shot ui logs serve"
+PLATFORMS_JSON='["darwin","linux"]'
+
+die_usage() {
+  echo "android: $*" >&2
+  exit 2
+}
+
+is_uint() {
+  case "${1-}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+# declared_ops: sets DECLARED to " op op ... " from the one-line "ops" array of driver.json (bash only,
+# so the check order holds even when no external tool is on PATH).
+declared_ops() {
+  local line w
+  DECLARED=" "
+  [ -f "$here/driver.json" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *'"ops"'*)
+        line="${line#*[}"
+        line="${line%%]*}"
+        line="${line//\"/}"
+        line="${line//,/ }"
+        for w in $line; do DECLARED="$DECLARED$w "; done
+        return 0
+        ;;
+    esac
+  done <"$here/driver.json"
+}
+
+json_esc() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/ }"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
+# sdk_candidates: SDK roots to search, one per line (empty entries skipped).
+sdk_candidates() {
+  local d
+  for d in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "${HOME:+$HOME/Library/Android/sdk}" "${HOME:+$HOME/Android/Sdk}"; do
+    [ -z "$d" ] || printf '%s\n' "$d"
+  done
+}
+
+# find_tool <name> <subdir>: prints the path of the tool found on PATH or under an SDK root.
+find_tool() {
+  local name="$1" sub="$2" p d
+  if p="$(command -v "$name" 2>/dev/null)" && [ -n "$p" ]; then
+    printf '%s\n' "$p"
+    return 0
+  fi
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if [ -f "$d/$sub/$name" ] && [ -x "$d/$sub/$name" ]; then
+      printf '%s\n' "$d/$sub/$name"
+      return 0
+    fi
+  done <<EOF
+$(sdk_candidates)
+EOF
+  return 1
+}
+
+ADB=""
+ADB_VERSION=""
+UNUSABLE_REASON=""
+
+# probe_host: sets ADB and ADB_VERSION; returns 1 with UNUSABLE_REASON when adb is absent or broken.
+probe_host() {
+  local out first found d
+  if ! ADB="$(find_tool adb platform-tools)"; then
+    found=""
+    while IFS= read -r d; do
+      [ -n "$d" ] && [ -d "$d" ] && found="$found $d"
+    done <<EOF
+$(sdk_candidates)
+EOF
+    UNUSABLE_REASON="adb not found on PATH or in an SDK directory (ANDROID_SDK_ROOT, ANDROID_HOME, \$HOME/Library/Android/sdk, \$HOME/Android/Sdk; SDK dirs present:${found:- none}); install Android platform-tools (macOS: brew install --cask android-platform-tools; Linux: the android-tools package or the SDK command-line tools)"
+    return 1
+  fi
+  if ! out="$(h_timeout 10 "$ADB" version 2>/dev/null)"; then
+    UNUSABLE_REASON="adb found at $ADB but 'adb version' failed"
+    return 1
+  fi
+  first="${out%%$'\n'*}"
+  first="${first%$'\r'}"
+  ADB_VERSION="${first##* }"
+  [ -n "$ADB_VERSION" ] || ADB_VERSION=unknown
+  return 0
+}
+
+# server_up: true when an adb server answers on its port (or HARNESS_ANDROID_ASSUME_SERVER=1).
+server_up() {
+  local port="${ANDROID_ADB_SERVER_PORT:-5037}"
+  [ "${HARNESS_ANDROID_ASSUME_SERVER:-}" != 1 ] || return 0
+  is_uint "$port" || port=5037
+  (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null
+}
+
+# adbt <secs> args...: adb with a time limit.
+adbt() {
+  local secs="$1"
+  shift
+  h_timeout "$secs" "$ADB" "$@"
+}
+
+# adb_fail <rc> <what>: maps a failed adb call to the driver exit code (124 is a timeout).
+adb_fail() {
+  if [ "$1" -eq 124 ]; then
+    echo "android: $2 timed out" >&2
+    exit 11
+  fi
+  echo "android: $2 failed (adb exit $1)" >&2
+  exit 1
+}
+
+op="${1:-}"
+[ -n "$op" ] || die_usage "missing op"
+shift
+case " $KNOWN_OPS " in
+  *" $op "*) ;;
+  *) die_usage "unknown op: $op" ;;
+esac
+declared_ops
+case "$DECLARED" in
+  *" $op "*) ;;
+  *)
+    echo "android: op not declared in driver.json: $op" >&2
+    exit 3
+    ;;
+esac
+
+# need_no_args: ops without arguments reject anything left on the command line.
+need_no_args() {
+  [ $# -eq 0 ] || die_usage "$op takes no arguments (got: $1)"
+}
+
+if [ "$op" = detect ]; then
+  need_no_args "$@"
+  if ! probe_host; then
+    printf '{"usable":false,"reason":"%s","platforms":%s}\n' "$(json_esc "$UNUSABLE_REASON")" "$PLATFORMS_JSON"
+    exit 0
+  fi
+  emu_note="emulator not found (boot unavailable)"
+  if emu_path="$(find_tool emulator emulator)"; then
+    emu_note="emulator at $emu_path"
+  fi
+  if server_up; then
+    n="unknown"
+    if out="$(h_timeout 10 "$ADB" devices 2>/dev/null)"; then
+      n="$(printf '%s\n' "$out" | awk '$2 == "device" { c++ } END { print c + 0 }')"
+    fi
+    srv="$n device(s) online"
+  else
+    srv="adb server not running; start it to list devices"
+  fi
+  reason="adb $ADB_VERSION at $ADB; $emu_note; $srv"
+  printf '{"usable":true,"reason":"%s","version":"%s","platforms":%s}\n' "$(json_esc "$reason")" "$(json_esc "$ADB_VERSION")" "$PLATFORMS_JSON"
+  exit 0
+fi
+
+if ! probe_host; then
+  echo "android: host unusable: $UNUSABLE_REASON" >&2
+  exit 12
+fi
+
+STATE="${HARNESS_DRIVER_STATE_DIR:-}"
+[ -n "$STATE" ] || die_usage "HARNESS_DRIVER_STATE_DIR is not set"
+
+check_id() {
+  case "${1-}" in
+    '' | -* | *[!A-Za-z0-9._-]*) die_usage "bad device id: ${1-}" ;;
+  esac
+}
+
+# uint_env <NAME> <default>: sets UVAL from the environment variable or the default; exit 2 on junk.
+UVAL=0
+uint_env() {
+  local name="$1" def="$2" v
+  v="${!name:-}"
+  [ -n "$v" ] || v="$def"
+  is_uint "$v" || die_usage "$name must be a non-negative integer (got: $v)"
+  UVAL="$v"
+}
+
+# require_online <id>: exit 10 when the device is unknown, offline or unauthorized.
+require_online() {
+  local st rc=0
+  st="$(adbt 15 -s "$1" get-state 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "android: get-state timed out for $1" >&2
+    exit 11
+  fi
+  st="${st%$'\r'}"
+  if [ "$rc" -ne 0 ] || [ "$st" != device ]; then
+    echo "android: device unreachable: $1" >&2
+    exit 10
+  fi
+}
+
+pid_alive() {
+  [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null
+}
+
+# pid_matches <pid> <word>: the live process command line contains the word (guards against pid reuse).
+pid_matches() {
+  local cmd
+  cmd="$(ps -p "$1" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    *"$2"*) return 0 ;;
+  esac
+  return 1
+}
+
+# rec_get <file> <key>: value of key=value in a state record.
+rec_get() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$2="*)
+        printf '%s\n' "${line#*=}"
+        return 0
+        ;;
+    esac
+  done <"$1"
+  return 0
+}
+
+# stop_pid <pid> <word>: TERM then KILL, only while the pid still looks like the process we started.
+stop_pid() {
+  local pid="$1" word="$2" i=0
+  pid_alive "$pid" || return 0
+  pid_matches "$pid" "$word" || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  while pid_alive "$pid" && [ "$i" -lt 5 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  if pid_alive "$pid" && pid_matches "$pid" "$word"; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  return 0
+}
+
+free_ram_mb() {
+  if [ -n "${DEVICE_FAKE_RAM_FREE_MB:-}" ]; then
+    echo "$DEVICE_FAKE_RAM_FREE_MB"
+    return 0
+  fi
+  case "$(h_os)" in
+    darwin)
+      vm_stat | awk '/page size of/ { for (i = 1; i <= NF; i++) if ($i == "size") ps = $(i + 2) }
+        /^Pages (free|inactive|speculative|purgeable):/ { gsub(/\./, "", $NF); pages += $NF }
+        END { print int(pages * ps / 1048576) }'
+      ;;
+    linux) awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo ;;
+    *) echo 0 ;;
+  esac
+}
+
+host_ncpu() {
+  if [ -n "${DEVICE_FAKE_NCPU:-}" ]; then
+    echo "$DEVICE_FAKE_NCPU"
+    return 0
+  fi
+  case "$(h_os)" in
+    darwin)
+      if h_have sysctl; then sysctl -n hw.ncpu; else getconf _NPROCESSORS_ONLN; fi
+      ;;
+    linux)
+      if h_have nproc; then nproc; else getconf _NPROCESSORS_ONLN; fi
+      ;;
+    *) getconf _NPROCESSORS_ONLN ;;
+  esac
+}
+
+RUNNING=0
+# count_running: sets RUNNING to the number of online emulators adb reports.
+count_running() {
+  local out rc=0
+  out="$(adbt 20 devices)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ]; then
+      echo "android: adb devices timed out" >&2
+      exit 11
+    fi
+    echo "android: adb devices failed (adb exit $rc)" >&2
+    exit 10
+  fi
+  RUNNING="$(printf '%s\n' "$out" | awk '$1 ~ /^emulator-[0-9]+$/ && $2 == "device" { n++ } END { print n + 0 }')"
+}
+
+LIMIT=0
+ADDITIONAL=0
+# compute_capacity: sets RUNNING, LIMIT and ADDITIONAL (the number of further emulators the host sustains).
+compute_capacity() {
+  local reserve_mb reserve_cores max_emus per_ram per_cores ram_free ncpu ram_term core_term lim
+  uint_env DEVICE_HOST_RESERVE_MB 4096
+  reserve_mb="$UVAL"
+  uint_env DEVICE_HOST_RESERVE_CORES 2
+  reserve_cores="$UVAL"
+  uint_env DEVICE_MAX_EMULATORS 4
+  max_emus="$UVAL"
+  uint_env DEVICE_EMU_RAM_MB 3072
+  per_ram="$UVAL"
+  uint_env DEVICE_EMU_CORES 2
+  per_cores="$UVAL"
+  [ "$per_ram" -ge 1 ] || per_ram=1
+  [ "$per_cores" -ge 1 ] || per_cores=1
+  count_running
+  if [ -n "${DEVICE_FAKE_CAPACITY:-}" ]; then
+    uint_env DEVICE_FAKE_CAPACITY 0
+    LIMIT="$UVAL"
+  else
+    ram_free="$(free_ram_mb)" || ram_free=0
+    ncpu="$(host_ncpu)" || ncpu=1
+    is_uint "$ram_free" || ram_free=0
+    is_uint "$ncpu" || ncpu=1
+    ram_term=$(((ram_free - reserve_mb) / per_ram))
+    core_term=$(((ncpu - reserve_cores) / per_cores))
+    lim=$((RUNNING + ram_term))
+    [ "$core_term" -ge "$lim" ] || lim="$core_term"
+    [ "$max_emus" -ge "$lim" ] || lim="$max_emus"
+    [ "$lim" -ge "$RUNNING" ] || lim="$RUNNING"
+    [ "$lim" -ge 1 ] || lim=1
+    LIMIT="$lim"
+  fi
+  if [ "$LIMIT" -gt "$RUNNING" ]; then
+    ADDITIONAL=$((LIMIT - RUNNING))
+  else
+    ADDITIONAL=0
+  fi
+}
+
+# rq <text>: sets RQ to the text in single quotes for the device shell; exit 2 on an embedded quote.
+RQ=""
+rq() {
+  case "$1" in
+    *"'"*) die_usage "argument contains a single quote: $1" ;;
+  esac
+  RQ="'$1'"
+}
+
+# png_width <file>: width from the PNG header.
+png_width() {
+  od -An -tu1 -j16 -N4 "$1" | awk 'NR == 1 { print $1 * 16777216 + $2 * 65536 + $3 * 256 + $4 }'
+}
+
+IFS= read -r -d '' UI_PY <<'PY' || true
+import re, sys, xml.etree.ElementTree as ET
+
+try:
+    root = ET.fromstring(sys.stdin.buffer.read())
+except ET.ParseError as e:
+    sys.stderr.write("android: ui dump is not valid XML: %s\n" % e)
+    sys.exit(1)
+first = [list(map(int, re.findall(r"\d+", n.get("bounds", "")))) for n in root.iter("node")][:1]
+screen = (first[0][2] * first[0][3]) if first and len(first[0]) == 4 else 1 << 40
+count = 0
+for n in root.iter("node"):
+    a = n.attrib
+    text = a.get("text", "").strip()
+    desc = a.get("content-desc", "").strip()
+    rid = a.get("resource-id", "").split("/")[-1]
+    click = a.get("clickable") == "true"
+    if not (text or desc or click):
+        continue
+    m = re.findall(r"\d+", a.get("bounds", ""))
+    if len(m) != 4:
+        continue
+    x1, y1, x2, y2 = map(int, m)
+    if x2 <= x1 or y2 <= y1:
+        continue
+    if not (text or desc) and (x2 - x1) * (y2 - y1) > 0.8 * screen:
+        continue
+    parts = ["%d,%d" % ((x1 + x2) // 2, (y1 + y2) // 2)]
+    if text:
+        parts.append("text=%r" % text[:60])
+    if desc:
+        parts.append("desc=%r" % desc[:60])
+    if rid:
+        parts.append("id=%s" % rid)
+    if click:
+        parts.append("click")
+    if a.get("enabled") == "false":
+        parts.append("disabled")
+    if a.get("focused") == "true":
+        parts.append("focused")
+    parts.append("bounds=[%d,%d][%d,%d]" % (x1, y1, x2, y2))
+    print(" ".join(parts))
+    count += 1
+if count == 0:
+    print("# no node with text, description or click handler")
+PY
+
+case "$op" in
+  list)
+    need_no_args "$@"
+    rc=0
+    out="$(adbt 20 devices -l)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      if [ "$rc" -eq 124 ]; then
+        echo "android: adb devices timed out" >&2
+        exit 11
+      fi
+      echo "android: adb devices failed (adb exit $rc)" >&2
+      exit 10
+    fi
+    printf '%s\n' "$out" | awk '
+      { sub(/\r$/, "") }
+      /^List of devices/ || /^\*/ || NF < 2 { next }
+      {
+        id = $1
+        if (id !~ /^[A-Za-z0-9._][A-Za-z0-9._-]*$/) {
+          print "android: skipping device id outside [A-Za-z0-9._-]: " id > "/dev/stderr"
+          next
+        }
+        label = ""
+        for (i = 3; i <= NF; i++) if ($i ~ /^model:/) { label = substr($i, 7); gsub(/_/, " ", label) }
+        if (label == "") label = id
+        printf "%s\t%s\t%s\n", id, ($2 == "device" ? "online" : "offline"), label
+      }'
+    ;;
+  capacity)
+    need_no_args "$@"
+    compute_capacity
+    echo "$ADDITIONAL"
+    ;;
+  attach)
+    [ $# -eq 1 ] || die_usage "usage: attach <id>"
+    check_id "$1"
+    require_online "$1"
+    echo "$1"
+    ;;
+  boot)
+    spec=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --spec)
+          [ $# -ge 2 ] || die_usage "--spec needs a value"
+          spec="$2"
+          shift 2
+          ;;
+        *) die_usage "usage: boot [--spec AVD]" ;;
+      esac
+    done
+    uint_env DEVICE_BOOT_TIMEOUT 240
+    boot_timeout="$UVAL"
+    [ "$boot_timeout" -ge 1 ] || die_usage "DEVICE_BOOT_TIMEOUT must be at least 1"
+    case "$spec" in
+      *[!A-Za-z0-9._-]*) die_usage "invalid AVD name: use letters, digits, dot, underscore or hyphen" ;;
+    esac
+    [ -n "$spec" ] || spec="${DEVICE_AVD:-}"
+    case "$spec" in
+      *[!A-Za-z0-9._-]*) die_usage "invalid DEVICE_AVD name" ;;
+    esac
+    if ! EMU="$(find_tool emulator emulator)"; then
+      echo "android: emulator binary not found (PATH, ANDROID_SDK_ROOT, ANDROID_HOME, SDK default dirs); cannot boot" >&2
+      exit 3
+    fi
+    compute_capacity
+    if [ "$ADDITIONAL" -lt 1 ]; then
+      echo "android: no capacity left (running=$RUNNING limit=$LIMIT)" >&2
+      exit 1
+    fi
+    if [ -z "$spec" ]; then
+      names="$(h_timeout 20 "$EMU" -list-avds 2>/dev/null | awk '/^[A-Za-z0-9._-]+$/' || true)"
+      case "
+$names
+" in
+        *"
+Pixel_9
+"*) spec=Pixel_9 ;;
+        *) spec="${names%%$'\n'*}" ;;
+      esac
+    fi
+    [ -n "$spec" ] || die_usage "no AVD found: pass --spec NAME or set DEVICE_AVD"
+    mkdir -p "$STATE/emulators"
+    used="$(adbt 20 devices 2>/dev/null | awk '$1 ~ /^emulator-[0-9]+$/ { sub(/^emulator-/, "", $1); print $1 }' || true)"
+    port=5554
+    while :; do
+      taken=0
+      case "
+$used
+" in
+        *"
+$port
+"*) taken=1 ;;
+      esac
+      [ -e "$STATE/emulators/emulator-$port" ] && taken=1
+      [ "$taken" -eq 1 ] || break
+      port=$((port + 2))
+      [ "$port" -le 5584 ] || {
+        echo "android: no free emulator port" >&2
+        exit 1
+      }
+    done
+    serial="emulator-$port"
+    log="$STATE/emulators/$serial.log"
+    nohup "$EMU" -avd "$spec" -port "$port" -no-window -no-audio -no-snapshot-save -no-boot-anim -gpu swiftshader_indirect >"$log" 2>&1 </dev/null &
+    emu_pid=$!
+    printf 'pid=%s\navd=%s\nlog=%s\n' "$emu_pid" "$spec" "$log" >"$STATE/emulators/$serial"
+    echo "android: started $spec as $serial (log $log)" >&2
+    deadline=$((SECONDS + boot_timeout))
+    while :; do
+      if ! pid_alive "$emu_pid"; then
+        rm -f "$STATE/emulators/$serial"
+        echo "android: emulator $serial exited during start (log $log)" >&2
+        exit 1
+      fi
+      boot="$(adbt 10 -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+      if [ "$boot" = 1 ] && adbt 10 -s "$serial" shell pm path android 2>/dev/null | grep -q '^package:'; then
+        echo "$serial"
+        break
+      fi
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        adbt 15 -s "$serial" emu kill >/dev/null 2>&1 || true
+        stop_pid "$emu_pid" emulator
+        rm -f "$STATE/emulators/$serial"
+        echo "android: emulator $serial did not boot within ${boot_timeout}s (log $log)" >&2
+        exit 11
+      fi
+      sleep 1
+    done
+    ;;
+  install)
+    [ $# -eq 2 ] || die_usage "usage: install <id> <artifact>"
+    check_id "$1"
+    [ -f "$2" ] || die_usage "artifact not found: $2"
+    require_online "$1"
+    rc=0
+    out="$(adbt 120 -s "$1" install -r "$2" 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || adb_fail "$rc" "install"
+    case "$out" in
+      *Success*) ;;
+      *)
+        echo "android: install did not report Success: $out" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  launch)
+    [ $# -ge 2 ] || die_usage "usage: launch <id> <target> [args...]"
+    check_id "$1"
+    id="$1"
+    target="$2"
+    shift 2
+    extra=""
+    for a in ${1+"$@"}; do
+      rq "$a"
+      extra="$extra $RQ"
+    done
+    rq "$target"
+    case "$target" in
+      http://* | https://* | file://*) remote="am start -a android.intent.action.VIEW -d $RQ$extra" ;;
+      */*) remote="am start -n $RQ$extra" ;;
+      *)
+        [ $# -eq 0 ] || die_usage "launching a package by name takes no extra arguments"
+        remote="monkey -p $RQ -c android.intent.category.LAUNCHER 1"
+        ;;
+    esac
+    require_online "$id"
+    rc=0
+    out="$(adbt 30 -s "$id" shell "$remote" 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || adb_fail "$rc" "launch"
+    case "$out" in
+      *"Error"* | *"Exception"* | *"No activities found"*)
+        echo "android: launch failed: $out" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  shot)
+    [ $# -ge 2 ] || die_usage "usage: shot <id> <outfile> [--width W]"
+    id="$1"
+    outfile="$2"
+    shift 2
+    uint_env DEVICE_SHOT_WIDTH 540
+    width="$UVAL"
+    if [ $# -gt 0 ]; then
+      [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: shot <id> <outfile> [--width W]"
+      width="$2"
+    fi
+    [ "$width" -ge 1 ] || die_usage "width must be at least 1"
+    check_id "$id"
+    outdir="${outfile%/*}"
+    [ "$outdir" != "$outfile" ] || outdir=.
+    [ -d "$outdir" ] || die_usage "output directory not found: $outdir"
+    require_online "$id"
+    mkdir -p "$STATE"
+    raw="$STATE/shot.$$.png"
+    small="$STATE/shot.$$.small.png"
+    rc=0
+    adbt 30 -s "$id" exec-out screencap -p >"$raw" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rm -f "$raw"
+      adb_fail "$rc" "screencap"
+    fi
+    if [ "$(od -An -tx1 -N8 "$raw" | tr -d ' \n')" != 89504e470d0a1a0a ]; then
+      rm -f "$raw"
+      echo "android: screencap did not return a PNG" >&2
+      exit 1
+    fi
+    final="$raw"
+    if [ "$(png_width "$raw")" -gt "$width" ]; then
+      if h_have sips && sips --resampleWidth "$width" "$raw" --out "$small" >/dev/null 2>&1 && [ -s "$small" ]; then
+        final="$small"
+      elif h_have convert && convert "$raw" -resize "${width}x" "$small" >/dev/null 2>&1 && [ -s "$small" ]; then
+        final="$small"
+      else
+        echo "android: neither sips nor convert is available; the screenshot stays at full size" >&2
+      fi
+    fi
+    cp "$final" "$outfile"
+    rm -f "$raw" "$small"
+    ;;
+  ui)
+    [ $# -eq 1 ] || die_usage "usage: ui <id>"
+    check_id "$1"
+    require_online "$1"
+    mkdir -p "$STATE"
+    adbt 15 -s "$1" shell rm -f /sdcard/window_dump.xml >/dev/null 2>&1 || true
+    rc=0
+    dump="$(adbt 30 -s "$1" shell uiautomator dump /sdcard/window_dump.xml 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || adb_fail "$rc" "uiautomator dump"
+    case "$dump" in
+      *dumped*) ;;
+      *)
+        echo "android: uiautomator dump failed: ${dump:-no output} (animation running? retry in 1 s or use shot)" >&2
+        exit 1
+        ;;
+    esac
+    xml="$STATE/ui.$$.xml"
+    rc=0
+    adbt 20 -s "$1" exec-out cat /sdcard/window_dump.xml >"$xml" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rm -f "$xml"
+      adb_fail "$rc" "reading the ui dump"
+    fi
+    rc=0
+    python3 -I -c "$UI_PY" <"$xml" || rc=$?
+    rm -f "$xml"
+    [ "$rc" -eq 0 ] || exit 1
+    ;;
+  logs)
+    [ $# -ge 1 ] || die_usage "usage: logs <id> [--since EPOCH]"
+    id="$1"
+    shift
+    since=0
+    if [ $# -gt 0 ]; then
+      [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: logs <id> [--since EPOCH]"
+      since="$2"
+    fi
+    check_id "$id"
+    require_online "$id"
+    rc=0
+    out="$(adbt 30 -s "$id" logcat -d -v epoch 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || adb_fail "$rc" "logcat"
+    printf '%s\n' "$out" | awk -v since="$since" '
+      { sub(/\r$/, "") }
+      since == 0 { print; next }
+      $1 ~ /^[0-9]+(\.[0-9]*)?$/ && $1 + 0 >= since { print }'
+    ;;
+  serve)
+    [ $# -eq 2 ] || die_usage "usage: serve <id> <dir>"
+    check_id "$1"
+    [ -d "$2" ] || die_usage "not a directory: $2"
+    require_online "$1"
+    dir="$(h_realpath "$2")"
+    port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    is_uint "$port" || {
+      echo "android: could not pick a free port" >&2
+      exit 1
+    }
+    mkdir -p "$STATE/serve"
+    slog="$STATE/serve/$1@$port.log"
+    nohup python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir" >"$slog" 2>&1 </dev/null &
+    spid=$!
+    printf 'pid=%s\nport=%s\ndir=%s\n' "$spid" "$port" "$dir" >"$STATE/serve/$1@$port"
+    tries=0
+    until (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; do
+      tries=$((tries + 1))
+      if [ "$tries" -gt 10 ] || ! pid_alive "$spid"; then
+        stop_pid "$spid" http.server
+        rm -f "$STATE/serve/$1@$port"
+        echo "android: http server did not start (log $slog)" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    rc=0
+    adbt 15 -s "$1" reverse "tcp:$port" "tcp:$port" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      stop_pid "$spid" http.server
+      rm -f "$STATE/serve/$1@$port"
+      echo "android: adb reverse failed on $1" >&2
+      exit 1
+    fi
+    echo "http://127.0.0.1:$port/"
+    ;;
+  release)
+    [ $# -eq 1 ] || die_usage "usage: release <id>"
+    check_id "$1"
+    id="$1"
+    if [ -d "$STATE/serve" ]; then
+      for rec in "$STATE/serve/$id"@*; do
+        [ -f "$rec" ] || continue
+        case "$rec" in
+          *.log) continue ;;
+        esac
+        spid="$(rec_get "$rec" pid)"
+        sport="$(rec_get "$rec" port)"
+        if is_uint "$sport"; then
+          adbt 15 -s "$id" reverse --remove "tcp:$sport" >/dev/null 2>&1 || true
+        fi
+        stop_pid "$spid" http.server
+        rm -f "$rec" "$rec.log"
+      done
+    fi
+    erec="$STATE/emulators/$id"
+    if [ -f "$erec" ]; then
+      epid="$(rec_get "$erec" pid)"
+      adbt 15 -s "$id" emu kill >/dev/null 2>&1 || true
+      i=0
+      while pid_alive "$epid" && pid_matches "$epid" emulator && [ "$i" -lt 15 ]; do
+        sleep 1
+        i=$((i + 1))
+      done
+      stop_pid "$epid" emulator
+      rm -f "$erec"
+    fi
+    ;;
+esac

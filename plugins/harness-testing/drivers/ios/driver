@@ -1,0 +1,597 @@
+#!/usr/bin/env bash
+# iOS driver (interface 1): simulators through "xcrun simctl" on macOS, real devices through
+# "xcrun devicectl". Always calls the tools through xcrun; there is no bare simulator command.
+# Usage: driver <op> [args]. Ops: detect list attach release capacity boot install launch shot logs serve.
+# `ui` is not implemented (no dump tool is assumed): it exits 3 because driver.json does not declare it.
+# Exit codes: 0 ok, 1 op failed, 2 usage, 3 op not declared or not supported for this target (shot, logs
+# and serve on a real device), 10 unreachable, 11 timeout, 12 host unusable (every op except detect).
+# Environment:
+#   HARNESS_DRIVER_STATE_DIR   required for every op except detect (booted ids, served directories)
+#   HARNESS_DRIVER_TIMEOUT     per-op limit in seconds (default 60)
+#   HARNESS_BOOT_TIMEOUT       limit for the boot wait in seconds (default 240)
+#   HARNESS_IOS_RAM_MB         RAM budgeted per simulator for capacity (default 2048)
+#   HARNESS_IOS_MAX            ceiling of simultaneously booted simulators (default 2)
+#   HARNESS_HOST_RESERVE_MB    RAM kept free for the host (default 4096)
+# Test hooks: HARNESS_FAKE_UNAME_S (OS probe), HARNESS_FAKE_RAM_FREE_MB (free RAM), HARNESS_FAKE_NOW.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../../lib/portable.sh"
+
+KNOWN_OPS="detect list attach release capacity boot install launch shot ui logs serve"
+
+die_usage() {
+  echo "ios: $*" >&2
+  exit 2
+}
+
+fail() {
+  echo "ios: $*" >&2
+  exit 1
+}
+
+is_uint() {
+  case "${1-}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+is_pos_uint() {
+  is_uint "${1-}" || return 1
+  [ "$((10#$1))" -gt 0 ]
+}
+
+# Helper script for JSON and numbers; one python3 call per use, modes chosen by the first argument.
+IFS= read -r -d '' PY <<'PY' || true
+import json, re, socket, subprocess, sys
+
+mode = sys.argv[1]
+
+
+def clean(s):
+    return " ".join(str(s).split())
+
+
+def runtime_parts(key):
+    m = re.search(r"iOS-(\d+(?:-\d+)*)", key)
+    if not m:
+        return (), "iOS"
+    parts = tuple(int(p) for p in m.group(1).split("-"))
+    return parts, "iOS " + ".".join(str(p) for p in parts)
+
+
+def load():
+    doc = json.load(sys.stdin)
+    if not isinstance(doc, dict) or not isinstance(doc.get("devices"), dict):
+        raise ValueError("no devices object")
+    return doc
+
+
+def ios_devices(doc):
+    out = []
+    for key, lst in doc["devices"].items():
+        if "SimRuntime.iOS" not in key or not isinstance(lst, list):
+            continue
+        parts, label = runtime_parts(key)
+        for d in lst:
+            if not isinstance(d, dict) or not d.get("udid") or d.get("isAvailable") is False:
+                continue
+            out.append((parts, label, d))
+    out.sort(key=lambda t: (tuple(-x for x in t[0]), str(t[2].get("name", "")), str(t[2]["udid"])))
+    return out
+
+
+try:
+    if mode == "parse":
+        print(len(ios_devices(load())))
+    elif mode == "simlist":
+        for parts, label, d in ios_devices(load()):
+            state = "online" if d.get("state") == "Booted" else "offline"
+            print("%s\t%s\t%s" % (clean(d["udid"]), state, clean("%s %s" % (d.get("name", ""), label))))
+    elif mode == "simstate":
+        want = sys.argv[2].upper()
+        for parts, label, d in ios_devices(load()):
+            if str(d["udid"]).upper() == want:
+                print(d.get("state", ""))
+                break
+    elif mode == "booted":
+        print(sum(1 for parts, label, d in ios_devices(load()) if d.get("state") == "Booted"))
+    elif mode == "pick":
+        spec = sys.argv[2]
+        devs = [d for parts, label, d in ios_devices(load())]
+        if spec:
+            cands = [d for d in devs if str(d["udid"]).upper() == spec.upper()]
+            if not cands:
+                cands = [d for d in devs if str(d.get("name", "")).lower() == spec.lower()]
+            if not cands:
+                print("ERR no simulator matches: " + clean(spec))
+                sys.exit(0)
+            free = [d for d in cands if d.get("state") == "Shutdown"]
+            if not free:
+                print("ERR simulator is not shut down: " + clean(spec))
+                sys.exit(0)
+        else:
+            free = [d for d in devs if d.get("state") == "Shutdown" and str(d.get("name", "")).startswith("iPhone")]
+            if not free:
+                print("ERR no shut down iPhone simulator is available")
+                sys.exit(0)
+        print("OK " + str(free[0]["udid"]))
+    elif mode == "devicectl":
+        text = sys.stdin.read()
+        i = text.find("{")
+        if i < 0:
+            sys.exit(1)
+        doc, _ = json.JSONDecoder().raw_decode(text[i:])
+        devs = doc["result"]["devices"]
+        for d in devs:
+            hw = d.get("hardwareProperties") or {}
+            if hw.get("reality") == "simulated":
+                continue
+            ident = str(d.get("identifier") or hw.get("udid") or "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", ident):
+                continue
+            conn = d.get("connectionProperties") or {}
+            state = "offline" if conn.get("tunnelState") == "unavailable" else "online"
+            print("%s\t%s\treal" % (ident, state))
+    elif mode == "freeport":
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        print(s.getsockname()[1])
+        s.close()
+    elif mode == "ram":
+        try:
+            out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"page size of (\d+) bytes", out)
+            page = int(m.group(1)) if m else 4096
+            pages = 0
+            for name in ("free", "inactive", "speculative"):
+                m = re.search(r"Pages %s:\s+(\d+)" % name, out)
+                if m:
+                    pages += int(m.group(1))
+            print(pages * page // 1048576)
+        except Exception:
+            print(0)
+    elif mode == "detectjson":
+        d = {"usable": sys.argv[2] == "true", "reason": sys.argv[3]}
+        if sys.argv[4]:
+            d["version"] = sys.argv[4]
+        d["platforms"] = ["darwin"]
+        print(json.dumps(d))
+    else:
+        sys.exit(2)
+except Exception:
+    sys.exit(1)
+PY
+
+py() {
+  python3 -I -c "$PY" "$@"
+}
+
+# declared_ops: prints the ops listed in this driver's driver.json, one per line.
+declared_ops() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for op in json.load(fh).get("ops", []):
+        print(op)
+' "$here/driver.json"
+}
+
+op="${1:-}"
+[ -n "$op" ] || die_usage "missing op"
+shift
+case " $KNOWN_OPS " in
+  *" $op "*) ;;
+  *) die_usage "unknown op: $op" ;;
+esac
+declared="$(declared_ops)"
+case "
+$declared
+" in
+  *"
+$op
+"*) ;;
+  *)
+    echo "ios: op not declared in driver.json: $op" >&2
+    exit 3
+    ;;
+esac
+
+need_no_args() {
+  [ $# -eq 0 ] || die_usage "$op takes no arguments (got: $1)"
+}
+
+UNAME_S="${HARNESS_FAKE_UNAME_S:-$(uname -s)}"
+SIMJSON=""
+SIM_COUNT=0
+PROBE_REASON=""
+REAL_SECS=15
+
+# probe_host <secs>: true when this host can run the simulator tool. Sets SIMJSON and SIM_COUNT, or
+# PROBE_REASON when not. No tool is called on a host that is not macOS.
+probe_host() {
+  local secs="$1"
+  PROBE_REASON=""
+  if [ "$UNAME_S" != Darwin ]; then
+    PROBE_REASON="iOS simulators need macOS (this host reports $UNAME_S)"
+    return 1
+  fi
+  if ! h_have xcrun; then
+    PROBE_REASON="xcrun not found (install Xcode)"
+    return 1
+  fi
+  if ! h_timeout "$secs" xcrun --find "simctl" >/dev/null 2>&1; then
+    PROBE_REASON="xcrun simctl is not available (install Xcode and select it with xcode-select)"
+    return 1
+  fi
+  if ! SIMJSON="$(h_timeout "$secs" xcrun simctl list devices available -j 2>/dev/null </dev/null)"; then
+    PROBE_REASON="xcrun simctl list devices failed"
+    return 1
+  fi
+  if ! SIM_COUNT="$(printf '%s' "$SIMJSON" | py parse 2>/dev/null)"; then
+    PROBE_REASON="xcrun simctl list devices did not print valid JSON"
+    return 1
+  fi
+  return 0
+}
+
+# reload_sims: refreshes SIMJSON after a state change.
+reload_sims() {
+  SIMJSON="$(h_timeout "$OP_SECS" xcrun simctl list devices available -j 2>/dev/null </dev/null)" || fail "xcrun simctl list devices failed"
+}
+
+# real_list: prints "id<TAB>online|offline<TAB>real" for every physical device devicectl knows; fails
+# (prints nothing) when devicectl is unavailable. Simulators devicectl also lists are skipped.
+real_list() {
+  local raw
+  raw="$(h_timeout "$REAL_SECS" xcrun devicectl list devices -j /dev/stdout 2>/dev/null </dev/null)" || return 1
+  printf '%s' "$raw" | py devicectl 2>/dev/null
+}
+
+emit_detect() {
+  py detectjson "$1" "$2" "$3"
+}
+
+do_detect() {
+  local ver="" vtxt="" nboot real_txt nreal real_part
+  if ! probe_host 6; then
+    emit_detect false "$PROBE_REASON" ""
+    return 0
+  fi
+  nboot="$(printf '%s' "$SIMJSON" | py booted)"
+  if vtxt="$(h_timeout 2 xcrun xcodebuild -version 2>/dev/null </dev/null)"; then
+    ver="$(printf '%s\n' "$vtxt" | sed -n '1s/^Xcode //p')"
+  fi
+  REAL_SECS=5
+  if real_txt="$(real_list)"; then
+    nreal="$(printf '%s' "$real_txt" | awk 'END { print NR }')"
+    real_part="real devices: $nreal (devicectl)"
+  else
+    real_part="real devices: not listed (devicectl unavailable)"
+  fi
+  emit_detect true "iOS simulators: $SIM_COUNT available, $nboot booted; $real_part" "$ver"
+}
+
+if [ "$op" = detect ]; then
+  need_no_args "$@"
+  do_detect
+  exit 0
+fi
+
+# Every other op: an unusable host answers 12 with empty stdout before any argument is looked at.
+if ! probe_host 10; then
+  echo "ios: unusable host: $PROBE_REASON" >&2
+  exit 12
+fi
+
+OP_SECS="${HARNESS_DRIVER_TIMEOUT:-60}"
+BOOT_SECS="${HARNESS_BOOT_TIMEOUT:-240}"
+is_pos_uint "$OP_SECS" || die_usage "HARNESS_DRIVER_TIMEOUT must be a positive integer"
+is_pos_uint "$BOOT_SECS" || die_usage "HARNESS_BOOT_TIMEOUT must be a positive integer"
+
+STATE="${HARNESS_DRIVER_STATE_DIR:-}"
+[ -n "$STATE" ] || die_usage "HARNESS_DRIVER_STATE_DIR is not set"
+BOOTED_FILE="$STATE/booted"
+SERVE_DIR="$STATE/serve"
+
+check_id() {
+  case "${1-}" in
+    '' | -* | *[!A-Za-z0-9._-]*) die_usage "bad device id: ${1-}" ;;
+  esac
+}
+
+KIND=""
+ONLINE=0
+
+# resolve_id <id>: sets KIND (sim, real or empty when unknown) and ONLINE (1 when reachable now).
+resolve_id() {
+  local st real_txt
+  KIND=""
+  ONLINE=0
+  st="$(printf '%s' "$SIMJSON" | py simstate "$1")"
+  if [ -n "$st" ]; then
+    KIND=sim
+    if [ "$st" = Booted ]; then ONLINE=1; fi
+    return 0
+  fi
+  real_txt="$(real_list)" || real_txt=""
+  st="$(printf '%s\n' "$real_txt" | awk -F'\t' -v id="$1" 'toupper($1) == toupper(id) { st = $2 } END { print st }')"
+  if [ -n "$st" ]; then
+    KIND=real
+    if [ "$st" = online ]; then ONLINE=1; fi
+  fi
+  return 0
+}
+
+require_online() {
+  if [ -z "$KIND" ] || [ "$ONLINE" -ne 1 ]; then
+    echo "ios: device unreachable: $1" >&2
+    exit 10
+  fi
+}
+
+# run_tool <secs> cmd...: runs a mutating tool call; its stdout goes to stderr so stdout stays machine output.
+run_tool() {
+  local secs="$1" rc=0
+  shift
+  h_timeout "$secs" "$@" >&2 </dev/null || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    124)
+      echo "ios: timed out after $secs s: $*" >&2
+      exit 11
+      ;;
+    *)
+      echo "ios: command failed (exit $rc): $*" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# stop_server <id>: stops the http server this driver started for the id; no-op when there is none.
+stop_server() {
+  local pf="$SERVE_DIR/$1.pid" pid cmd
+  if [ -f "$pf" ]; then
+    pid="$(cat "$pf")"
+    if is_pos_uint "$pid"; then
+      cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+      case "$cmd" in
+        *http.server*) kill "$pid" 2>/dev/null || true ;;
+      esac
+    fi
+    rm -f "$pf" "$SERVE_DIR/$1.log"
+  fi
+}
+
+# compute_capacity: sets CAP to the number of additional simulators this host can sustain.
+compute_capacity() {
+  local per="${HARNESS_IOS_RAM_MB:-2048}" reserve="${HARNESS_HOST_RESERVE_MB:-4096}" max="${HARNESS_IOS_MAX:-2}"
+  local free avail by_ram booted room
+  is_pos_uint "$per" || die_usage "HARNESS_IOS_RAM_MB must be a positive integer"
+  is_uint "$reserve" || die_usage "HARNESS_HOST_RESERVE_MB must be a non-negative integer"
+  is_uint "$max" || die_usage "HARNESS_IOS_MAX must be a non-negative integer"
+  if [ -n "${HARNESS_FAKE_RAM_FREE_MB:-}" ]; then
+    is_uint "$HARNESS_FAKE_RAM_FREE_MB" || die_usage "HARNESS_FAKE_RAM_FREE_MB must be a non-negative integer"
+    free="$((10#$HARNESS_FAKE_RAM_FREE_MB))"
+  else
+    free="$(py ram)"
+  fi
+  per="$((10#$per))"
+  reserve="$((10#$reserve))"
+  max="$((10#$max))"
+  avail=$((free - reserve))
+  if [ "$avail" -lt 0 ]; then avail=0; fi
+  by_ram=$((avail / per))
+  booted="$(printf '%s' "$SIMJSON" | py booted)"
+  room=$((max - booted))
+  if [ "$room" -lt 0 ]; then room=0; fi
+  CAP="$by_ram"
+  if [ "$room" -lt "$CAP" ]; then CAP="$room"; fi
+}
+
+case "$op" in
+  list)
+    need_no_args "$@"
+    printf '%s' "$SIMJSON" | py simlist
+    if real_txt="$(real_list)"; then
+      if [ -n "$real_txt" ]; then printf '%s\n' "$real_txt"; fi
+    else
+      echo "ios: devicectl unavailable, real devices are not listed" >&2
+    fi
+    ;;
+  capacity)
+    need_no_args "$@"
+    CAP=0
+    compute_capacity
+    echo "$CAP"
+    ;;
+  attach)
+    [ $# -eq 1 ] || die_usage "usage: attach <id>"
+    check_id "$1"
+    resolve_id "$1"
+    require_online "$1"
+    echo "$1"
+    ;;
+  boot)
+    spec=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --spec)
+          [ $# -ge 2 ] && [ -n "$2" ] || die_usage "--spec needs a simulator name or UDID"
+          spec="$2"
+          shift 2
+          ;;
+        *) die_usage "usage: boot [--spec NAME|UDID]" ;;
+      esac
+    done
+    CAP=0
+    compute_capacity
+    [ "$CAP" -gt 0 ] || fail "no capacity left for another simulator"
+    pick="$(printf '%s' "$SIMJSON" | py pick "$spec")"
+    case "$pick" in
+      "OK "*) udid="${pick#OK }" ;;
+      "ERR "*) fail "${pick#ERR }" ;;
+      *) fail "could not choose a simulator" ;;
+    esac
+    run_tool "$OP_SECS" xcrun simctl boot "$udid"
+    mkdir -p "$STATE"
+    printf '%s\n' "$udid" >>"$BOOTED_FILE"
+    run_tool "$BOOT_SECS" xcrun simctl bootstatus "$udid" -b
+    echo "$udid"
+    ;;
+  install)
+    [ $# -eq 2 ] || die_usage "usage: install <id> <app>"
+    check_id "$1"
+    [ -e "$2" ] || die_usage "app not found: $2"
+    resolve_id "$1"
+    require_online "$1"
+    if [ "$KIND" = real ]; then
+      run_tool "$OP_SECS" xcrun devicectl device install app --device "$1" "$2"
+    else
+      run_tool "$OP_SECS" xcrun simctl install "$1" "$2"
+    fi
+    ;;
+  launch)
+    [ $# -ge 2 ] || die_usage "usage: launch <id> <bundle-id> [args...]"
+    check_id "$1"
+    id="$1"
+    shift
+    resolve_id "$id"
+    require_online "$id"
+    if [ "$KIND" = real ]; then
+      run_tool "$OP_SECS" xcrun devicectl device process launch --device "$id" "$@"
+    else
+      run_tool "$OP_SECS" xcrun simctl launch "$id" "$@"
+    fi
+    ;;
+  shot)
+    [ $# -ge 2 ] || die_usage "usage: shot <id> <outfile> [--width W]"
+    id="$1"
+    out="$2"
+    shift 2
+    width=""
+    if [ $# -gt 0 ]; then
+      if [ $# -eq 2 ] && [ "$1" = --width ] && is_pos_uint "$2"; then
+        width="$2"
+      else
+        die_usage "usage: shot <id> <outfile> [--width W]"
+      fi
+    fi
+    check_id "$id"
+    outdir="${out%/*}"
+    [ "$outdir" != "$out" ] || outdir=.
+    [ -d "$outdir" ] || die_usage "output directory not found: $outdir"
+    resolve_id "$id"
+    if [ "$KIND" = real ]; then
+      echo "ios: shot is not supported on a real device" >&2
+      exit 3
+    fi
+    require_online "$id"
+    run_tool "$OP_SECS" xcrun simctl io "$id" screenshot --type=png "$out"
+    if [ -n "$width" ]; then
+      if h_have sips; then
+        sips --resampleWidth "$width" "$out" >/dev/null 2>&1 || echo "ios: could not downscale the screenshot" >&2
+      else
+        echo "ios: sips not found, screenshot not downscaled" >&2
+      fi
+    fi
+    ;;
+  logs)
+    [ $# -ge 1 ] || die_usage "usage: logs <id> [--since EPOCH]"
+    id="$1"
+    shift
+    since=""
+    if [ $# -gt 0 ]; then
+      if [ $# -eq 2 ] && [ "$1" = --since ] && is_uint "$2"; then
+        since="$((10#$2))"
+      else
+        die_usage "usage: logs <id> [--since EPOCH]"
+      fi
+    fi
+    check_id "$id"
+    resolve_id "$id"
+    if [ "$KIND" = real ]; then
+      echo "ios: logs are not supported on a real device" >&2
+      exit 3
+    fi
+    require_online "$id"
+    last=300
+    if [ -n "$since" ]; then
+      last=$(($(h_epoch_now) - since))
+      if [ "$last" -lt 1 ]; then last=1; fi
+      if [ "$last" -gt 3600 ]; then last=3600; fi
+    fi
+    mkdir -p "$STATE"
+    logf="$STATE/logs.$$"
+    rc=0
+    h_timeout "$OP_SECS" xcrun simctl spawn "$id" log show --last "${last}s" --style compact >"$logf" 2>/dev/null </dev/null || rc=$?
+    if [ "$rc" -eq 124 ]; then
+      rm -f "$logf"
+      echo "ios: timed out reading the simulator log" >&2
+      exit 11
+    fi
+    if [ "$rc" -ne 0 ]; then
+      rm -f "$logf"
+      fail "reading the simulator log failed (exit $rc)"
+    fi
+    tail -n 2000 "$logf"
+    rm -f "$logf"
+    ;;
+  serve)
+    [ $# -eq 2 ] || die_usage "usage: serve <id> <dir>"
+    check_id "$1"
+    [ -d "$2" ] || die_usage "not a directory: $2"
+    resolve_id "$1"
+    if [ "$KIND" = real ]; then
+      echo "ios: serve is not supported on a real device (it cannot reach the host loopback)" >&2
+      exit 3
+    fi
+    require_online "$1"
+    dir="$(h_realpath "$2")"
+    mkdir -p "$SERVE_DIR"
+    stop_server "$1"
+    port="$(py freeport)"
+    nohup python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir" >"$SERVE_DIR/$1.log" 2>&1 </dev/null &
+    pid=$!
+    printf '%s\n' "$pid" >"$SERVE_DIR/$1.pid"
+    tries=0
+    up=0
+    while [ "$tries" -lt 50 ]; do
+      if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        up=1
+        break
+      fi
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if [ "$up" -ne 1 ]; then
+      stop_server "$1"
+      fail "the local web server did not start"
+    fi
+    echo "http://127.0.0.1:$port/"
+    ;;
+  release)
+    [ $# -eq 1 ] || die_usage "usage: release <id>"
+    check_id "$1"
+    stop_server "$1"
+    if [ -f "$BOOTED_FILE" ] && grep -qxF -- "$1" "$BOOTED_FILE"; then
+      rc=0
+      h_timeout "$OP_SECS" xcrun simctl shutdown "$1" >/dev/null 2>&1 </dev/null || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        # An already shut down simulator also reports an error: only a simulator still booted is a failure.
+        reload_sims
+        resolve_id "$1"
+        if [ "$KIND" = sim ] && [ "$ONLINE" -eq 1 ]; then
+          fail "could not shut down $1 (exit $rc)"
+        fi
+      fi
+      grep -vxF -- "$1" "$BOOTED_FILE" >"$BOOTED_FILE.tmp" || true
+      mv "$BOOTED_FILE.tmp" "$BOOTED_FILE"
+    fi
+    ;;
+esac

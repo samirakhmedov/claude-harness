@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# harness-lease: platform-neutral device pool (details below the strict-mode line).
+set -euo pipefail
+# harness-lease: platform-neutral device pool (lease, FIFO queue, TTL and heartbeat, build lock, board and
+# capacity). Every device operation is delegated to a driver found through the discovery roots; the pool never
+# branches on a driver name. See docs/driver-interface.md for the driver contract.
+#
+# Usage: harness-lease <command> [args]
+#   register [--plugin-root R]   write $HARNESS_HOME/drivers.d/harness-testing.path (idempotent)
+#   drivers                      discovered drivers: name, usable|unusable, directory, reason
+#   pool [--kind K]              online devices: free or leased by <task>
+#   board                        devices with lease, age and heartbeat, queue rows, build rows, capacity
+#   capacity [--driver D]        limit, running, driver capacity and cap per driver
+#   acquire <task> [--kind K] [--device ID] [--timeout S]
+#                                lease one device; stdout is ONLY the id, stderr gets
+#                                `BOOKED <task> <kind> <id> since <iso>`; waiters are FIFO
+#   heartbeat <task> [--device ID]   renew the task's leases, tickets and build locks
+#   release <task> [--device ID] [--kind K]
+#                                free the task's leases and stop what the driver started; idempotent, safe
+#                                from a trap or a hook (exit 0 whatever was held)
+#   prune                        drop expired leases, tickets and build locks (for hooks)
+#   status [<task>]              leases of the task (exit 4 when it holds none), or all leases
+#   build-lock begin|end <task> [<worktree>] [--timeout S]
+#                                one build per worktree; begin polls, exit 11 on timeout
+#   install|launch|shot|ui|logs|serve <task> [--kind K] [--device ID] <driver args...>
+#                                resolve the task's lease to (driver, id) and run the driver op; exit 4 when
+#                                the task holds no lease; a driver exit code (3, 10, 11, 12) is passed through
+# Exit codes: 0 ok, 2 usage, 4 no lease, 10 unreachable, 11 queue or lock timeout, 12 driver unusable or op not
+# implemented (a DEFERRED line is printed; never a failure).
+# Environment: HARNESS_HOME (data dir), HARNESS_DRIVER_DIRS (extra driver roots), HARNESS_LEASE_TTL (default
+# 1800 s), HARNESS_BOOT_TIMEOUT (default 240 s), HARNESS_DRIVER_TIMEOUT (default 60 s), HARNESS_MAX_DEVICES
+# (default 4), HARNESS_POOL_POLL (default 5 s), test hooks HARNESS_FAKE_NOW and HARNESS_FAKE_CAPACITY.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../lib/portable.sh"
+# shellcheck source=plugins/harness-testing/lib/lock.sh
+. "$here/../lib/lock.sh"
+# shellcheck source=plugins/harness-testing/lib/drivers.sh
+. "$here/../lib/drivers.sh"
+# shellcheck source=plugins/harness-testing/lib/pool.sh
+. "$here/../lib/pool.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: harness-lease <register|drivers|pool|board|capacity|acquire|heartbeat|release|prune|status|build-lock|install|launch|shot|ui|logs|serve> [args]
+  acquire <task> [--kind K] [--device ID] [--timeout S]
+  release <task> [--device ID] [--kind K]
+  build-lock begin|end <task> [<worktree>] [--timeout S]
+  <device op> <task> [--kind K] [--device ID] <driver args...>
+EOF
+}
+die() {
+  echo "harness-lease: $*" >&2
+  exit 2
+}
+need_task() {
+  pool_valid_name "${1-}" || die "task id must be letters, digits, '.', '_' or '-' (got: ${1-})"
+}
+need_uint() {
+  case "${2-}" in
+    '' | *[!0-9]*) die "$1 needs whole seconds (got: ${2-})" ;;
+  esac
+}
+
+trap pool_exit_cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+[ $# -ge 1 ] || { usage; exit 2; }
+cmd="$1"
+shift
+
+# pick_kind <given>: the driver to use; the first usable discovered driver when none is given.
+pick_kind() {
+  local k="${1:-}" n
+  if [ -n "$k" ]; then
+    [ -n "$(drv_dir "$k")" ] || die "unknown driver: $k (see: harness-lease drivers)"
+    printf '%s\n' "$k"
+    return 0
+  fi
+  for n in $(drv_names); do
+    drv_detect "$n" || continue
+    if [ "$DRV_USABLE" = 1 ]; then
+      printf '%s\n' "$n"
+      return 0
+    fi
+  done
+  n="$(drv_names | head -n 1)"
+  if [ -z "$n" ]; then
+    echo "DEFERRED: no device driver is registered (run: harness-lease register)" >&2
+  else
+    drv_detect "$n" || true
+    drv_deferred "$n" "$DRV_REASON"
+  fi
+  return 12
+}
+
+case "$cmd" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+
+  register)
+    root=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --plugin-root)
+          [ $# -ge 2 ] || die "--plugin-root needs a directory"
+          root="$2"
+          shift 2
+          ;;
+        *) die "register: unknown argument: $1" ;;
+      esac
+    done
+    [ -n "$root" ] || root="$here/.."
+    [ -d "$root/drivers" ] || die "register: no drivers directory under $root"
+    root="$(cd "$root" && pwd -P)"
+    home="$(drv_home)" || die "HOME is not set"
+    f="$home/drivers.d/harness-testing.path"
+    want="$root/drivers"
+    if [ -f "$f" ] && [ "$(pool_read1 "$f")" = "$want" ]; then
+      echo "already registered: $want"
+      exit 0
+    fi
+    mkdir -p "$home/drivers.d"
+    printf '%s\n' "$want" >"$f.tmp.$$"
+    mv -f "$f.tmp.$$" "$f"
+    echo "registered: $want"
+    ;;
+
+  drivers)
+    [ $# -eq 0 ] || die "drivers takes no arguments"
+    for n in $(drv_names); do
+      drv_detect "$n" || true
+      st=unusable
+      if [ "$DRV_USABLE" = 1 ]; then st=usable; fi
+      printf '%s\t%s\t%s\t%s\n' "$n" "$st" "$(drv_dir "$n")" "$DRV_REASON"
+    done
+    ;;
+
+  pool)
+    kind=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --kind)
+          [ $# -ge 2 ] || die "--kind needs a driver name"
+          kind="$2"
+          shift 2
+          ;;
+        *) die "pool: unknown argument: $1" ;;
+      esac
+    done
+    pool_list "$kind"
+    ;;
+
+  board)
+    [ $# -eq 0 ] || die "board takes no arguments"
+    pool_board
+    ;;
+
+  capacity)
+    only=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --driver)
+          [ $# -ge 2 ] || die "--driver needs a name"
+          only="$2"
+          shift 2
+          ;;
+        *) die "capacity: unknown argument: $1" ;;
+      esac
+    done
+    if [ -n "$only" ]; then
+      only="$(pick_kind "$only")"
+      drv_ensure_usable "$only" || exit $?
+    fi
+    shown=0
+    for n in $(pool_usable_kinds "$only"); do
+      rc=0
+      ids="$(pool_online_ids "$n")" || rc=$?
+      [ "$rc" -eq 0 ] || ids=""
+      running="$(printf '%s\n' "$ids" | grep -c . || true)"
+      pool_limit "$n" "$running"
+      echo "driver=$n limit=$POOL_LIMIT running=$running driver_capacity=$POOL_DRV_CAP max=$POOL_MAX"
+      shown=1
+    done
+    if [ "$shown" = 0 ]; then
+      pick_kind "" >/dev/null || exit $?
+    fi
+    ;;
+
+  acquire)
+    [ $# -ge 1 ] || die "acquire needs a task id"
+    task="$1"
+    shift
+    need_task "$task"
+    kind=""
+    dev=""
+    tmo=1800
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --kind)
+          [ $# -ge 2 ] || die "--kind needs a driver name"
+          kind="$2"
+          shift 2
+          ;;
+        --device)
+          [ $# -ge 2 ] || die "--device needs an id"
+          dev="$2"
+          shift 2
+          ;;
+        --timeout)
+          [ $# -ge 2 ] || die "--timeout needs seconds"
+          need_uint --timeout "$2"
+          tmo="$2"
+          shift 2
+          ;;
+        *) die "acquire: unknown argument: $1" ;;
+      esac
+    done
+    if [ -n "$dev" ]; then pool_valid_name "$dev" || die "bad device id: $dev"; fi
+    rc=0
+    kind="$(pick_kind "$kind")" || rc=$?
+    [ "$rc" -eq 0 ] || exit "$rc"
+    rc=0
+    pool_acquire "$kind" "$task" "$dev" "$tmo" || rc=$?
+    exit "$rc"
+    ;;
+
+  heartbeat)
+    [ $# -ge 1 ] || die "heartbeat needs a task id"
+    task="$1"
+    shift
+    need_task "$task"
+    dev=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --device)
+          [ $# -ge 2 ] || die "--device needs an id"
+          dev="$2"
+          shift 2
+          ;;
+        *) die "heartbeat: unknown argument: $1" ;;
+      esac
+    done
+    pool_heartbeat "$task" "$dev"
+    ;;
+
+  release)
+    [ $# -ge 1 ] || die "release needs a task id"
+    task="$1"
+    shift
+    need_task "$task"
+    dev=""
+    kind=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --device)
+          [ $# -ge 2 ] || die "--device needs an id"
+          dev="$2"
+          shift 2
+          ;;
+        --kind)
+          [ $# -ge 2 ] || die "--kind needs a driver name"
+          kind="$2"
+          shift 2
+          ;;
+        *) die "release: unknown argument: $1" ;;
+      esac
+    done
+    pool_release "$task" "$dev" "$kind"
+    ;;
+
+  prune)
+    [ $# -eq 0 ] || die "prune takes no arguments"
+    POOL_PRUNE_VERBOSE=1
+    for kd in $(pool_kind_dirs); do pool_prune_kind "$kd"; done
+    pool_prune_builds
+    ;;
+
+  status)
+    task="${1:-}"
+    if [ -n "$task" ]; then
+      need_task "$task"
+      found=0
+      while IFS="$(printf '\t')" read -r kind id; do
+        [ -n "$kind" ] || continue
+        d="$(drv_pool_dir "$kind")/leases/$id.lock"
+        echo "lease $kind $id $task since $(pool_iso_of "$(pool_since "$d")")"
+        found=1
+      done <<EOF
+$(pool_leases_of "$task")
+EOF
+      [ "$found" = 1 ] || { echo "no lease for $task"; exit 4; }
+    else
+      found=0
+      for kd in $(pool_kind_dirs); do
+        pool_prune_kind "$kd"
+        for d in "$kd"/leases/*.lock; do
+          [ -d "$d" ] || continue
+          id="${d##*/}"
+          echo "lease ${kd##*/} ${id%.lock}: $(pool_read1 "$d/task")"
+          found=1
+        done
+        for n in $(pool_queue "$kd/queue"); do
+          echo "wait ${kd##*/}: ${n#*-}"
+          found=1
+        done
+      done
+      [ "$found" = 1 ] || echo "no leases"
+    fi
+    ;;
+
+  build-lock)
+    [ $# -ge 2 ] || die "build-lock begin|end <task> [<worktree>] [--timeout S]"
+    sub="$1"
+    task="$2"
+    shift 2
+    need_task "$task"
+    wt=""
+    tmo=1800
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --timeout)
+          [ $# -ge 2 ] || die "--timeout needs seconds"
+          need_uint --timeout "$2"
+          tmo="$2"
+          shift 2
+          ;;
+        -*) die "build-lock: unknown option: $1" ;;
+        *)
+          [ -z "$wt" ] || die "build-lock: more than one worktree given"
+          wt="$1"
+          shift
+          ;;
+      esac
+    done
+    if [ -n "$wt" ]; then [ -d "$wt" ] || die "build-lock: no such directory: $wt"; fi
+    case "$sub" in
+      begin)
+        rc=0
+        pool_build_begin "$task" "$wt" "$tmo" || rc=$?
+        exit "$rc"
+        ;;
+      end) pool_build_end "$task" "$wt" ;;
+      *) die "build-lock begin|end <task> [<worktree>] [--timeout S]" ;;
+    esac
+    ;;
+
+  install | launch | shot | ui | logs | serve)
+    [ $# -ge 1 ] || die "$cmd needs a task id"
+    task="$1"
+    shift
+    need_task "$task"
+    kind=""
+    dev=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --kind)
+          [ $# -ge 2 ] || die "--kind needs a driver name"
+          kind="$2"
+          shift 2
+          ;;
+        --device)
+          [ $# -ge 2 ] || die "--device needs an id"
+          dev="$2"
+          shift 2
+          ;;
+        *) break ;;
+      esac
+    done
+    rows="$(pool_leases_of "$task" "$kind" "$dev")"
+    if [ -z "$rows" ]; then
+      echo "harness-lease: $task holds no lease${kind:+ on $kind}${dev:+ for $dev}; run acquire first" >&2
+      exit 4
+    fi
+    if [ "$(printf '%s\n' "$rows" | grep -c .)" -gt 1 ]; then
+      echo "harness-lease: $task holds several leases; pass --kind and --device:" >&2
+      printf '%s\n' "$rows" | tr '\t' ' ' | sed 's/^/  /' >&2
+      exit 2
+    fi
+    kind="${rows%%$'\t'*}"
+    id="${rows#*$'\t'}"
+    if ! drv_declares "$kind" "$cmd"; then
+      echo "DEFERRED: driver $kind does not implement $cmd" >&2
+      exit 12
+    fi
+    pool_beat_dir "$(drv_pool_dir "$kind")/leases/$id.lock"
+    rc=0
+    drv_run "$kind" "$cmd" "$id" "$@" || rc=$?
+    exit "$rc"
+    ;;
+
+  *)
+    usage
+    die "unknown command: $cmd"
+    ;;
+esac

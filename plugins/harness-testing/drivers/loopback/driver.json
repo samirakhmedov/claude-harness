@@ -1,0 +1,8 @@
+{
+  "name": "loopback",
+  "interface": 1,
+  "description": "In-memory test driver: directories under the state dir stand in for devices; needs no hardware",
+  "platforms": ["any"],
+  "ops": ["detect", "list", "attach", "release", "capacity", "boot", "install", "launch", "shot", "ui", "logs", "serve"],
+  "needs": []
+}
