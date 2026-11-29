@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# harness-lock: runs a command while holding a named lock, so tools that share one cache (Gradle user
+# home, emulator, adb, package managers) never run concurrently from parallel executors.
+# Usage: harness-lock <name> [--timeout S] [--scope home|repo|dir:PATH] [--warn S] -- cmd...
+#   --timeout S  give up after S seconds without the lock (default 10800)
+#   --scope      home = $HARNESS_HOME/locks (default $HOME/.claude/harness/locks); repo =
+#                <git-common-dir>/harness/locks; dir:PATH = an explicit directory
+#   --warn S     warn on stderr once the command has run S seconds (env HARNESS_LOCK_WARN, default 600)
+# Exit status: the command's own status; 75 when the lock was not obtained in time; 2 on a usage error.
+# The wait and the run time are reported on stderr. The lock is released on every exit path.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+# shellcheck source=plugins/harness/lib/lock.sh
+. "$here/../lib/lock.sh"
+
+usage() {
+  echo "usage: harness-lock <name> [--timeout S] [--scope home|repo|dir:PATH] [--warn S] -- cmd..." >&2
+}
+die() {
+  echo "harness-lock: $*" >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || { usage; exit 2; }
+case "$1" in
+  -h | --help) usage; exit 0 ;;
+esac
+name="$1"
+shift
+case "$name" in
+  '' | *[!A-Za-z0-9._-]*) die "bad lock name '$name' (letters, digits, dot, dash, underscore)" ;;
+esac
+[ "${#name}" -le 40 ] || die "lock name longer than 40 characters"
+
+timeout_s=10800
+scope=home
+warn="${HARNESS_LOCK_WARN:-600}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --timeout)
+      [ $# -ge 2 ] || die "--timeout needs seconds"
+      timeout_s="$2"
+      shift 2
+      ;;
+    --scope)
+      [ $# -ge 2 ] || die "--scope needs a value"
+      scope="$2"
+      shift 2
+      ;;
+    --warn)
+      [ $# -ge 2 ] || die "--warn needs seconds"
+      warn="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *) usage; die "unknown argument: $1" ;;
+  esac
+done
+[ $# -ge 1 ] || { usage; die "missing command after --"; }
+
+case "$timeout_s" in '' | *[!0-9]*) die "--timeout must be whole seconds: $timeout_s" ;; esac
+case "$warn" in '' | *[!0-9]*) die "--warn must be whole seconds: $warn" ;; esac
+
+case "$scope" in
+  home)
+    if [ -n "${HARNESS_HOME:-}" ]; then
+      base="$HARNESS_HOME"
+    else
+      [ -n "${HOME:-}" ] || die "HOME is not set"
+      base="$HOME/.claude/harness"
+    fi
+    locks="$base/locks"
+    ;;
+  repo)
+    h_have git || die "scope repo needs git"
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "scope repo: not inside a git repository"
+    locks="$common/harness/locks"
+    ;;
+  dir:?*) locks="${scope#dir:}" ;;
+  *) die "bad --scope '$scope' (home, repo or dir:PATH)" ;;
+esac
+mkdir -p "$locks" || die "cannot create lock directory $locks"
+dir="$locks/$name.lock"
+
+t0="$(h_epoch_now)"
+rc=0
+h_lock_acquire "$dir" "$timeout_s" || rc=$?
+if [ "$rc" -eq 75 ]; then
+  echo "harness-lock: gave up after ${timeout_s}s waiting for lock '$name' (held by pid $(h_lock_holder "$dir"))" >&2
+  exit 75
+fi
+[ "$rc" -eq 0 ] || exit "$rc"
+
+child=""
+watcher=""
+cleanup() {
+  if [ -n "$watcher" ]; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    watcher=""
+  fi
+  h_lock_release "$dir" || true
+}
+on_signal() {
+  local sig="$1"
+  if [ -n "$child" ]; then kill "-$sig" "$child" 2>/dev/null || true; fi
+  cleanup
+  trap - EXIT
+  case "$sig" in
+    INT) exit 130 ;;
+    *) exit 143 ;;
+  esac
+}
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+t1="$(h_epoch_now)"
+if [ $((t1 - t0)) -gt 0 ]; then
+  echo "harness-lock: waited $((t1 - t0))s for lock '$name'" >&2
+fi
+
+if [ "$warn" -gt 0 ]; then
+  if [ $((warn % 60)) -eq 0 ]; then
+    limit="$((warn / 60)) minutes"
+  else
+    limit="${warn} seconds"
+  fi
+  (
+    sleep "$warn" >/dev/null 2>&1 &
+    sp=$!
+    trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM
+    wait "$sp" || true
+    echo "harness-lock: WARNING: '$name' run exceeded $limit; report it in the part log as a slow run" >&2
+  ) &
+  watcher=$!
+fi
+
+# The command runs in the background so a signal reaches this shell at once; stdin is passed through.
+"$@" <&0 &
+child=$!
+rc=0
+wait "$child" || rc=$?
+child=""
+t2="$(h_epoch_now)"
+echo "harness-lock: '$name' ran $((t2 - t1))s, exit $rc" >&2
+exit "$rc"

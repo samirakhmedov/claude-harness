@@ -1,0 +1,809 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-ladder: the only reader of ladder/ladder.json and the only implementation of the config
+# precedence rule and of the ladder consistency checks.
+#
+# Usage: harness-ladder <command> [options] [--plugin-root R]
+#   resolve [--task-dir D] [--set k=v ...] [--mode M] [--profile P]   print the resolved settings as JSON
+#   steps --stage S [--mode M] [--profile P] [--task-dir D] [--capabilities FILE]   step ids of a stage in run order
+#   skip-check <id,id> [--reason R]          refuse never-skip ids and "no" rows (exit 4)
+#   model <step-id>                          print the model tier of a step
+#   check [--strict] [--files <paths...>]    drift check of commands, agents and docs against the ladder
+#   audit --task-dir D (--stage S | --through S) [--mode M] [--profile P] [--capabilities FILE]
+#                                            step ledger audit; --through audits every stage up to S
+#   readme                                   regenerate ladder/README.md from the JSON
+# Exit status: 0 ok, 1 check or audit failed, 2 usage or data error, 4 refused skip.
+# Precedence: flag > $TASK_DIR/flow-config.json > ladder defaults (the profile also falls back to
+# the task state.json before the ladder default).
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+default_root="$(cd "$here/.." && pwd -P)"
+
+command -v python3 >/dev/null 2>&1 || { echo "harness-ladder: python3 is required" >&2; exit 2; }
+
+exec python3 -I - "$default_root" "$@" <<'PYEOF'
+import json
+import os
+import re
+import subprocess
+import sys
+
+DEFAULT_ROOT = sys.argv[1]
+ARGS = sys.argv[2:]
+
+LEGACY_ROWS = 32
+PREFLIGHT_MODES = ("inject+hook", "hook+driver", "driver-only")
+COND_KEYS = ("isolation", "driver_usable")
+STAGE_WORDS = ("prepare", "research", "spec", "plan", "build", "release")
+TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.-])(" + "|".join(STAGE_WORDS) + r")\.([a-z][a-z0-9.-]*)"
+)
+EXT_RE = re.compile(
+    r"\.(md|json|sh|tsv|txt|log|jsonl|yml|yaml|py|js|gradle|kts|xml|apk|aab|zip|lock|toml)$"
+)
+STATE_LEAVES = ("status", "iter", "spec_path", "plan_index")
+IGNORE_MARK = "<!-- ladder-check: ignore -->"
+TABLE_ROW_RE = re.compile(r"^\s*\|\s*`([^`]+)`")
+
+
+class Exit(Exception):
+    def __init__(self, code, msg=None):
+        Exception.__init__(self, msg)
+        self.code = code
+        self.msg = msg
+
+
+def die(code, msg):
+    raise Exit(code, msg)
+
+
+# ---------------------------------------------------------------- argument parsing
+
+VALUE_OPTS = (
+    "plugin-root", "task-dir", "stage", "through", "mode", "profile",
+    "capabilities", "reason", "set",
+)
+BOOL_OPTS = ("strict",)
+
+
+def parse_args(args):
+    opts = {"set": [], "files": None}
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--files":
+            files = []
+            i += 1
+            while i < len(args) and not args[i].startswith("--"):
+                files.append(args[i])
+                i += 1
+            opts["files"] = files
+            continue
+        if a.startswith("--"):
+            name = a[2:]
+            if "=" in name:
+                name, val = name.split("=", 1)
+                if name not in VALUE_OPTS:
+                    die(2, "unknown option --" + name)
+                if name == "set":
+                    opts["set"].append(val)
+                else:
+                    opts[name] = val
+                i += 1
+                continue
+            if name in BOOL_OPTS:
+                opts[name] = True
+                i += 1
+                continue
+            if name in VALUE_OPTS:
+                if i + 1 >= len(args):
+                    die(2, "option --" + name + " needs a value")
+                if name == "set":
+                    opts["set"].append(args[i + 1])
+                else:
+                    opts[name] = args[i + 1]
+                i += 2
+                continue
+            die(2, "unknown option " + a)
+        pos.append(a)
+        i += 1
+    return opts, pos
+
+
+# ---------------------------------------------------------------- ladder access
+
+def load_json(path, what):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        die(2, "cannot read " + what + " " + path + ": " + str(exc))
+
+
+class Ladder(object):
+    def __init__(self, root):
+        self.root = root
+        self.path = os.path.join(root, "ladder", "ladder.json")
+        self.data = load_json(self.path, "ladder")
+        self.steps = self.data.get("steps", [])
+        self.by_id = {}
+        for s in self.steps:
+            self.by_id[s["id"]] = s
+        self.stages = self.data.get("stages", [])
+        self.stage_order = {}
+        for st in self.stages:
+            self.stage_order[st["id"]] = st.get("order", 0)
+        self.never_steps = set(self.data.get("never_skip", {}).get("steps", []))
+        self.always_on = set(self.data.get("never_skip", {}).get("always_on", []))
+
+    def refusal(self, step_id):
+        """Reason why a skip of this id is refused, or None."""
+        if step_id in self.always_on:
+            return "always-on rule"
+        s = self.by_id.get(step_id)
+        if s is None:
+            return None
+        if step_id in self.never_steps:
+            return "never-skip step"
+        sk = s.get("skippable")
+        if sk == "no":
+            return "skippable no"
+        if sk == "defer":
+            return "defer row (record it as deferred)"
+        return None
+
+
+def plugin_root(opts):
+    root = opts.get("plugin-root") or DEFAULT_ROOT
+    return os.path.abspath(root)
+
+
+def load_ladder(opts):
+    return Ladder(plugin_root(opts))
+
+
+# ---------------------------------------------------------------- resolve
+
+def normalize(L, key, val):
+    """Validate and normalise one setting; raises ValueError."""
+    if key == "mode":
+        if val not in L.data.get("modes", {}):
+            raise ValueError("mode must be one of " + ",".join(sorted(L.data["modes"])))
+        return val
+    if key == "profile":
+        if val not in L.data.get("profiles", {}):
+            raise ValueError("profile must be one of " + ",".join(sorted(L.data["profiles"])))
+        return val
+    if key == "skip":
+        if isinstance(val, str):
+            val = [x.strip() for x in val.split(",") if x.strip()]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("skip must be a list of ids or a comma separated string")
+        return sorted(set(val))
+    if key in ("unattended", "allow_high_risk"):
+        if isinstance(val, str) and val in ("true", "false"):
+            val = (val == "true")
+        if not isinstance(val, bool):
+            raise ValueError(key + " must be true or false")
+        return val
+    if key in ("critic_cap", "max_parallel"):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(key + " must be a positive integer")
+        return val
+    if key == "uat":
+        if not isinstance(val, str) or not val:
+            raise ValueError("uat must be a non-empty string")
+        return val
+    if key == "usage_limit_max_wait_hours":
+        if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
+            raise ValueError("usage_limit_max_wait_hours must be null or a non-negative number")
+        return val
+    raise ValueError("unknown key " + key)
+
+
+def parse_set(item):
+    if "=" not in item:
+        die(2, "--set needs k=v, got " + item)
+    k, v = item.split("=", 1)
+    try:
+        val = json.loads(v)
+    except ValueError:
+        val = v
+    return k, val
+
+
+def resolve_cfg(L, opts, task_dir):
+    defaults = dict(L.data.get("defaults", {}))
+    cfg = dict(defaults)
+    sources = {}
+    for k in cfg:
+        sources[k] = "default"
+    layers = []
+    if task_dir:
+        fc = os.path.join(task_dir, "flow-config.json")
+        if os.path.isfile(fc):
+            data = load_json(fc, "flow-config.json")
+            if not isinstance(data, dict):
+                die(2, "flow-config.json must be a JSON object")
+            layers.append(("config", list(data.items())))
+    sets = []
+    for item in opts.get("set", []):
+        sets.append(parse_set(item))
+    if sets:
+        layers.append(("flag", sets))
+    flags = []
+    if opts.get("mode") is not None:
+        flags.append(("mode", opts["mode"]))
+    if opts.get("profile") is not None:
+        flags.append(("profile", opts["profile"]))
+    if flags:
+        layers.append(("flag", flags))
+    for src, items in layers:
+        for k, v in items:
+            if k not in defaults:
+                die(2, "unknown setting " + k + " (" + src + ")")
+            try:
+                cfg[k] = normalize(L, k, v)
+            except ValueError as exc:
+                die(2, str(exc) + " (" + src + ")")
+            sources[k] = src
+    # the profile may also live in the task state when no layer set it
+    if sources.get("profile") == "default" and task_dir:
+        sp = os.path.join(task_dir, "state.json")
+        if os.path.isfile(sp):
+            st = load_json(sp, "state.json")
+            prof = st.get("profile") if isinstance(st, dict) else None
+            if isinstance(prof, str) and prof in L.data.get("profiles", {}):
+                cfg["profile"] = prof
+                sources["profile"] = "state"
+    if cfg.get("mode") not in L.data.get("modes", {}):
+        die(2, "default mode is not a known mode")
+    if cfg.get("profile") not in L.data.get("profiles", {}):
+        die(2, "default profile is not a known profile")
+    # refusal of never-skip ids in an explicit skip list
+    skip = cfg.get("skip") or []
+    bad = []
+    for sid in skip:
+        if sid not in L.by_id and sid not in L.always_on:
+            die(2, "skip names an unknown step id: " + sid)
+        why = L.refusal(sid)
+        if why:
+            bad.append((sid, why))
+    if bad:
+        for sid, why in bad:
+            sys.stderr.write("REFUSED " + sid + ": " + why + "\n")
+        raise Exit(4, None)
+    mode_skip = list(L.data["modes"][cfg["mode"]].get("skip", []))
+    cfg["_sources"] = sources
+    cfg["_mode_skip"] = mode_skip
+    return cfg
+
+
+def effective_skip(cfg):
+    return sorted(set(cfg.get("skip") or []) | set(cfg["_mode_skip"]))
+
+
+def cmd_resolve(opts, pos):
+    L = load_ladder(opts)
+    cfg = resolve_cfg(L, opts, opts.get("task-dir"))
+    out = {}
+    for k in L.data.get("defaults", {}):
+        out[k] = cfg[k]
+    out["mode_skip"] = cfg["_mode_skip"]
+    out["effective_skip"] = effective_skip(cfg)
+    out["profile_stages"] = list(L.data["profiles"][cfg["profile"]]["stages"])
+    cmds = {}
+    for st in L.stages:
+        if st["id"] in out["profile_stages"]:
+            cmds[st["id"]] = st.get("command")
+    out["stage_commands"] = cmds
+    out["sources"] = cfg["_sources"]
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+# ---------------------------------------------------------------- steps and applicability
+
+class BadCondition(Exception):
+    def __init__(self, step_id):
+        Exception.__init__(self, step_id)
+        self.step_id = step_id
+
+
+class Caps(object):
+    """Lazy driver_usable: read a capability file or ask the doctor."""
+
+    def __init__(self, path, root):
+        self.path = path
+        self.root = root
+        self.value = None
+
+    def driver_usable(self):
+        if self.value is not None:
+            return self.value
+        data = None
+        if self.path:
+            data = load_json(self.path, "capabilities file")
+        else:
+            doctor = os.path.join(self.root, "bin", "harness-doctor")
+            try:
+                proc = subprocess.run(
+                    [doctor, "--json"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    universal_newlines=True, timeout=120,
+                )
+                if proc.returncode == 0:
+                    data = json.loads(proc.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                data = None
+        usable = False
+        if isinstance(data, dict) and isinstance(data.get("drivers"), dict):
+            for d in data["drivers"].values():
+                if isinstance(d, dict) and d.get("usable") is True:
+                    usable = True
+        self.value = usable
+        return usable
+
+
+def read_state(task_dir):
+    sp = os.path.join(task_dir, "state.json")
+    if not os.path.isfile(sp):
+        die(2, "no state.json in " + task_dir)
+    st = load_json(sp, "state.json")
+    if not isinstance(st, dict):
+        die(2, "state.json must be a JSON object")
+    return st
+
+
+def applicable(step, state, caps):
+    aw = step.get("applies_when")
+    if aw is None:
+        return True
+    if not isinstance(aw, dict):
+        raise BadCondition(step["id"])
+    for k in aw:
+        if k not in COND_KEYS:
+            raise BadCondition(step["id"])
+    ok = True
+    if "isolation" in aw:
+        iso = state.get("isolation")
+        if isinstance(iso, dict):
+            iso = iso.get("mode")
+        # an unrecorded isolation keeps the step applicable (fail closed)
+        if isinstance(iso, str) and iso != aw["isolation"]:
+            ok = False
+    if "driver_usable" in aw:
+        if caps.driver_usable() != bool(aw["driver_usable"]):
+            ok = False
+    return ok
+
+
+def stage_steps(L, stage, profile, skip):
+    """Step objects of a stage in run order. Retired steps never count; a step with runs_in
+    counts for that stage and sorts after the stage's own steps."""
+    rows = []
+    for idx, s in enumerate(L.steps):
+        home = s.get("runs_in") or s["stage"]
+        if home != stage or s.get("retired"):
+            continue
+        if profile not in s.get("profiles", []):
+            continue
+        if s["id"] in skip:
+            continue
+        foreign = 1 if s.get("runs_in") else 0
+        rows.append((foreign, s.get("order", 0), idx, s))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [r[3] for r in rows]
+
+
+def cmd_steps(opts, pos):
+    L = load_ladder(opts)
+    stage = opts.get("stage")
+    if not stage:
+        die(2, "steps needs --stage")
+    if stage not in L.stage_order:
+        die(2, "unknown stage " + stage)
+    task_dir = opts.get("task-dir")
+    cfg = resolve_cfg(L, opts, task_dir)
+    skip = set(effective_skip(cfg))
+    lst = stage_steps(L, stage, cfg["profile"], skip)
+    if task_dir:
+        state = read_state(task_dir)
+        caps = Caps(opts.get("capabilities"), L.root)
+        keep = []
+        try:
+            for s in lst:
+                if applicable(s, state, caps):
+                    keep.append(s)
+        except BadCondition as exc:
+            sys.stderr.write("AUDIT-BAD-CONDITION " + exc.step_id + "\n")
+            raise Exit(2, None)
+        lst = keep
+    for s in lst:
+        print(s["id"])
+    return 0
+
+
+def cmd_model(opts, pos):
+    L = load_ladder(opts)
+    if len(pos) != 1:
+        die(2, "usage: model <step-id>")
+    s = L.by_id.get(pos[0])
+    if s is None:
+        die(2, "unknown step id " + pos[0])
+    print(s["model"])
+    return 0
+
+
+def cmd_skip_check(opts, pos):
+    L = load_ladder(opts)
+    if not pos:
+        die(2, "usage: skip-check <id,id>")
+    ids = []
+    for p in pos:
+        for x in p.split(","):
+            x = x.strip()
+            if x:
+                ids.append(x)
+    if not ids:
+        die(2, "skip-check: no ids")
+    reason = opts.get("reason") or "skipped by flag"
+    refused = []
+    for sid in ids:
+        s = L.by_id.get(sid)
+        if s is None and sid not in L.always_on:
+            die(2, "unknown step id " + sid)
+        if s is not None and s.get("retired"):
+            die(2, "retired step id " + sid)
+        why = L.refusal(sid)
+        if why:
+            refused.append((sid, why))
+    if refused:
+        for sid, why in refused:
+            sys.stderr.write("REFUSED " + sid + ": " + why + "\n")
+        return 4
+    for sid in ids:
+        print("Skipped: " + sid + " (" + reason + ")")
+    return 0
+
+
+# ---------------------------------------------------------------- audit
+
+def cmd_audit(opts, pos):
+    L = load_ladder(opts)
+    task_dir = opts.get("task-dir")
+    if not task_dir:
+        die(2, "audit needs --task-dir")
+    stage = opts.get("stage")
+    through = opts.get("through")
+    if bool(stage) == bool(through):
+        die(2, "audit needs exactly one of --stage and --through")
+    target = stage or through
+    if target not in L.stage_order:
+        die(2, "unknown stage " + target)
+    state = read_state(task_dir)
+    if "steps" not in state and "counters" not in state:
+        print("AUDIT-NA legacy task, no ledger")
+        return 0
+    if not isinstance(state.get("steps"), dict):
+        print("AUDIT-NO-LEDGER task has counters but no step ledger")
+        return 1
+    records = state["steps"]
+    cfg = resolve_cfg(L, opts, task_dir)
+    skip = set(effective_skip(cfg))
+    profile_stages = L.data["profiles"][cfg["profile"]]["stages"]
+    if stage:
+        stages = [stage]
+    else:
+        limit = L.stage_order[through]
+        stages = [x for x in profile_stages if L.stage_order.get(x, 0) <= limit]
+        stages.sort(key=lambda x: L.stage_order.get(x, 0))
+    caps = Caps(opts.get("capabilities"), L.root)
+    findings = []
+    notes = []
+    try:
+        for st in stages:
+            for s in stage_steps(L, st, cfg["profile"], skip):
+                sid = s["id"]
+                if not applicable(s, state, caps):
+                    notes.append("AUDIT-NOT-APPLICABLE " + sid)
+                    continue
+                rec = records.get(sid)
+                if rec is None:
+                    findings.append("AUDIT-MISSING " + sid)
+                    continue
+                if not isinstance(rec, dict) or rec.get("status") not in ("done", "skipped", "deferred"):
+                    findings.append("AUDIT-BAD-RECORD " + sid)
+                    continue
+                status = rec["status"]
+                if status == "done":
+                    continue
+                sk = s.get("skippable")
+                never = sid in L.never_steps or sk == "no"
+                if status == "skipped" and never:
+                    findings.append("AUDIT-NEVER-SKIP " + sid)
+                elif status == "skipped" and sk == "defer":
+                    findings.append("AUDIT-BAD-DEFERRED " + sid)
+                elif status == "deferred" and sk != "defer":
+                    findings.append("AUDIT-BAD-DEFERRED " + sid)
+                reason = rec.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    findings.append("AUDIT-NO-REASON " + sid)
+    except BadCondition as exc:
+        print("AUDIT-BAD-CONDITION " + exc.step_id)
+        return 2
+    for n in notes:
+        print(n)
+    for f in findings:
+        print(f)
+    if findings:
+        return 1
+    print("OK audit " + ",".join(stages))
+    return 0
+
+
+# ---------------------------------------------------------------- check
+
+def scan_targets(root):
+    parent = os.path.dirname(root)
+    out = []
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return out
+    for name in names:
+        base = os.path.join(parent, name)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(os.path.join(base, "commands")):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                if fn.endswith(".md"):
+                    out.append(os.path.join(dirpath, fn))
+        for sub in ("agents", "docs"):
+            d = os.path.join(base, sub)
+            if os.path.isdir(d):
+                for fn in sorted(os.listdir(d)):
+                    p = os.path.join(d, fn)
+                    if fn.endswith(".md") and os.path.isfile(p):
+                        out.append(p)
+    return out
+
+
+def read_lines(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().split("\n")
+    except OSError as exc:
+        die(2, "cannot read " + path + ": " + str(exc))
+
+
+def known_token(L, tok):
+    if tok in L.by_id:
+        return True
+    prefix = tok + "."
+    for sid in L.by_id:
+        if sid.startswith(prefix):
+            return True
+    return False
+
+
+def scan_file(L, path, findings, cited):
+    lines = read_lines(path)
+    pending = False
+    ignoring = False
+    for no, line in enumerate(lines, 1):
+        if ignoring:
+            if re.match(r"^\s*```\s*$", line):
+                ignoring = False
+            continue
+        if pending:
+            pending = False
+            if re.match(r"^\s*```", line):
+                ignoring = True
+                continue
+        if line.strip() == IGNORE_MARK:
+            pending = True
+            continue
+        # prose step tables
+        m = TABLE_ROW_RE.match(line)
+        if m and m.group(1) in L.by_id:
+            findings.append("DRIFT-TABLE %s:%d %s" % (path, no, m.group(1)))
+        for m in TOKEN_RE.finditer(line):
+            raw = m.group(0)
+            nxt = line[m.end()] if m.end() < len(line) else ""
+            tok = raw.rstrip(".-")
+            if EXT_RE.search(tok):
+                continue
+            if tok.split(".")[-1] in STATE_LEAVES:
+                continue
+            if nxt in ("*", "<", "{", "["):
+                continue
+            if known_token(L, tok):
+                cited.add(tok)
+                continue
+            findings.append("DRIFT-UNKNOWN %s:%d %s" % (path, no, tok))
+
+
+def check_legacy(L, findings):
+    tsv = os.path.join(L.root, "ladder", "legacy-step-table.tsv")
+    if not os.path.isfile(tsv):
+        findings.append("DRIFT-LEGACY missing ladder/legacy-step-table.tsv")
+        return
+    rows = [r for r in read_lines(tsv) if r != ""]
+    if len(rows) != LEGACY_ROWS:
+        findings.append("DRIFT-LEGACY expected %d rows, found %d" % (LEGACY_ROWS, len(rows)))
+    for r in rows:
+        cols = r.split("\t")
+        if len(cols) != 5:
+            findings.append("DRIFT-LEGACY malformed row " + cols[0])
+            continue
+        sid, stage, skippable, lean, note = cols
+        s = L.by_id.get(sid)
+        if s is None:
+            findings.append("DRIFT-LEGACY " + sid + " not in ladder")
+            continue
+        want_lean = lean.replace(" ", "-") if lean == "skip unless needed" else lean
+        got = (s.get("stage"), s.get("skippable"), s.get("lean"), s.get("note", ""))
+        exp = (stage, skippable, want_lean, note)
+        if s.get("retired"):
+            # a retired step keeps its legacy row but carries a fixed replacement note
+            got = got[:3]
+            exp = exp[:3]
+        if got != exp:
+            findings.append("DRIFT-LEGACY " + sid + " differs from the golden table")
+
+
+def cmd_check(opts, pos):
+    L = load_ladder(opts)
+    findings = []
+    files = opts.get("files")
+    cited = set()
+    if files is not None:
+        targets = files
+    else:
+        targets = scan_targets(L.root)
+    for t in targets:
+        scan_file(L, t, findings, cited)
+    if opts.get("strict") and files is None:
+        text_all = []
+        for t in targets:
+            text_all.append("\n".join(read_lines(t)))
+        blob = "\n".join(text_all)
+        for s in L.steps:
+            if s.get("retired"):
+                continue
+            if s["id"] not in blob:
+                findings.append("DRIFT-UNCITED " + s["id"])
+    check_legacy(L, findings)
+    for s in L.steps:
+        a = s.get("assumption")
+        if not isinstance(a, str) or not a.strip():
+            findings.append("DRIFT-NO-ASSUMPTION " + s["id"])
+    pm = L.data.get("preflight_mode")
+    if pm not in PREFLIGHT_MODES:
+        findings.append("DRIFT-PREFLIGHT-MODE " + str(pm))
+    for f in findings:
+        print(f)
+    if findings:
+        return 1
+    print("OK check")
+    return 0
+
+
+# ---------------------------------------------------------------- readme
+
+def cell(text):
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def build_readme(L):
+    d = L.data
+    out = []
+    out.append("<!-- generated by `harness-ladder readme` from ladder.json: do not edit -->")
+    out.append("")
+    out.append("# Ladder")
+    out.append("")
+    out.append("This file is generated from `ladder.json` by `harness-ladder readme`; do not edit it.")
+    out.append("")
+    out.append("## Profiles")
+    out.append("")
+    for name in sorted(d.get("profiles", {})):
+        out.append("- `%s`: %s" % (name, ", ".join(d["profiles"][name]["stages"])))
+    out.append("")
+    out.append("## Stages and steps")
+    out.append("")
+    stages = sorted(L.stages, key=lambda x: x.get("order", 0))
+    for st in stages:
+        out.append("### %s" % st["id"])
+        out.append("")
+        rows = []
+        for idx, s in enumerate(L.steps):
+            if s["stage"] == st["id"]:
+                rows.append((s.get("order", 0), idx, s))
+        rows.sort(key=lambda r: (r[0], r[1]))
+        if not rows:
+            out.append("No steps.")
+            out.append("")
+            continue
+        out.append("| Step | Owner | Model | Skippable | Lean | Profiles | Notes |")
+        out.append("|---|---|---|---|---|---|---|")
+        for _, _, s in rows:
+            notes = []
+            if s.get("retired"):
+                notes.append("retired")
+            if s.get("runs_in"):
+                notes.append("runs in " + s["runs_in"])
+            if s.get("applies_when"):
+                notes.append("applies when " + json.dumps(s["applies_when"], sort_keys=True))
+            out.append("| `%s` | %s | %s | %s | %s | %s | %s |" % (
+                s["id"], cell(s.get("owner", "")), cell(s.get("model", "")),
+                cell(s.get("skippable", "")), cell(s.get("lean", "")),
+                cell("+".join(s.get("profiles", []))), cell("; ".join(notes))))
+        out.append("")
+    out.append("## Lean mode skips")
+    out.append("")
+    for sid in d.get("modes", {}).get("lean", {}).get("skip", []):
+        out.append("- `%s`" % sid)
+    out.append("")
+    out.append("## Never skipped")
+    out.append("")
+    for sid in d.get("never_skip", {}).get("steps", []):
+        out.append("- `%s`" % sid)
+    out.append("")
+    out.append("Always on: " + ", ".join("`%s`" % x for x in d.get("never_skip", {}).get("always_on", [])))
+    out.append("")
+    out.append("## Defaults")
+    out.append("")
+    for k in sorted(d.get("defaults", {})):
+        out.append("- `%s`: `%s`" % (k, json.dumps(d["defaults"][k])))
+    out.append("")
+    return "\n".join(out)
+
+
+def cmd_readme(opts, pos):
+    L = load_ladder(opts)
+    text = build_readme(L)
+    path = os.path.join(L.root, "ladder", "README.md")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    print("wrote " + path)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+COMMANDS = {
+    "resolve": cmd_resolve,
+    "steps": cmd_steps,
+    "skip-check": cmd_skip_check,
+    "model": cmd_model,
+    "check": cmd_check,
+    "audit": cmd_audit,
+    "readme": cmd_readme,
+}
+
+
+def main():
+    if not ARGS or ARGS[0] in ("-h", "--help"):
+        sys.stderr.write("usage: harness-ladder resolve|steps|skip-check|model|check|audit|readme [options]\n")
+        return 2
+    name = ARGS[0]
+    fn = COMMANDS.get(name)
+    if fn is None:
+        die(2, "unknown command " + name)
+    opts, pos = parse_args(ARGS[1:])
+    return fn(opts, pos)
+
+
+try:
+    code = main()
+except Exit as exc:
+    if exc.msg:
+        sys.stderr.write("harness-ladder: " + exc.msg + "\n")
+    code = exc.code
+sys.exit(code)
+PYEOF

@@ -1,0 +1,589 @@
+#!/usr/bin/env bash
+# harness-inbox: the owner inbox. Agents that cannot ask the owner (unattended runs) append blocking
+# questions here; an attended command pairs the owner's answers with them later. This script never
+# asks anything itself and never writes an answer: only the owner's own text is ever recorded.
+set -euo pipefail
+#
+#   harness-inbox ask --task-dir D --id-prefix TASK_ID --text T [--option 'label|links|pros|cons|facts']...
+#                     [--blocking] [--parked "what waits"] [--why "why blocking"]
+#   harness-inbox list    [--task-dir D]     one line per open or answered question
+#   harness-inbox pair    [--task-dir D]     JSON: answered, unanswered, conflicts, orphans
+#   harness-inbox apply   [--task-dir D] [--only ID] [--board-dir B]
+#   harness-inbox archive [--task-dir D] [--only ID]
+#
+# Layout (inbox dir = <task-dir>/inbox, or --inbox-dir DIR such as <project>/board/inbox):
+#   questions.md  one "## <TASK_ID>-Q<n>" entry per question (appended by `ask`)
+#   answers.md    the owner writes "## <id>" followed by the answer; an empty body is no answer
+#   archive.md    applied question and answer pairs
+# `ask --blocking` also creates execution/unattended/NEEDS-OWNER (empty marker) and appends one line
+# "inbox <id>" to execution/unattended/PARKED.md. It never touches state.json: no new state value.
+# `apply` appends each answered pair under "Owner answers" in research/spec.md (when present) and to
+# research/answers.md, moves the pair to archive.md, and, when a board card named like the task is
+# blocked and has no other open blocking question, moves it back to its previous status through
+# harness-board. NEEDS-OWNER stays: the driver owns that marker.
+# `apply` and `archive` refuse (exit 5) while a runner is active: STATE: RUNNING on the first line of
+# execution/unattended/STATUS.md, or a held lane-*.lock lock (--locks-dir DIR, repeatable; default
+# $HARNESS_HOME/locks, else $HOME/.claude/harness/locks, plus <git-common-dir>/harness/locks).
+# Task dir default for list and pair: $HARNESS_TASK_DIR, else the current directory.
+# Exit codes: 0 ok, 1 error, 2 usage or invalid argument, 3 inbox or questions missing, 5 refused.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+# shellcheck source=plugins/harness/lib/lock.sh
+. "$here/../lib/lock.sh"
+if ! h_have python3; then
+  echo "harness-inbox: python3 is required" >&2
+  exit 2
+fi
+
+usage() {
+  echo "usage: harness-inbox ask|list|pair|apply|archive [options] (see the header of this script)" >&2
+}
+die() {
+  echo "harness-inbox: $*" >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || { usage; exit 2; }
+cmd="$1"
+shift
+case "$cmd" in
+  -h | --help) usage; exit 0 ;;
+  ask | list | pair | apply | archive) ;;
+  *) usage; die "unknown command: $cmd" ;;
+esac
+
+task_dir=""
+inbox_dir=""
+prefix=""
+text=""
+blocking=0
+parked=""
+why=""
+only=""
+board_dir=""
+lock_dirs=()
+options=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --task-dir | --inbox-dir | --id-prefix | --text | --parked | --why | --only | --board-dir | --locks-dir | --option)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --task-dir) task_dir="$2" ;;
+        --inbox-dir) inbox_dir="$2" ;;
+        --id-prefix) prefix="$2" ;;
+        --text) text="$2" ;;
+        --parked) parked="$2" ;;
+        --why) why="$2" ;;
+        --only) only="$2" ;;
+        --board-dir) board_dir="$2" ;;
+        --locks-dir) lock_dirs[${#lock_dirs[@]}]="$2" ;;
+        --option) options[${#options[@]}]="$2" ;;
+      esac
+      shift 2
+      ;;
+    --blocking)
+      blocking=1
+      shift
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+if [ -z "$task_dir" ] && [ -z "$inbox_dir" ]; then
+  case "$cmd" in
+    list | pair) task_dir="${HARNESS_TASK_DIR:-$PWD}" ;;
+    *) die "$cmd needs --task-dir (or --inbox-dir)" ;;
+  esac
+fi
+if [ -z "$inbox_dir" ]; then inbox_dir="$task_dir/inbox"; fi
+
+# Identifier safety: ids and prefixes are used in headings, file contents and board calls.
+safe_id() { # value
+  case "$1" in
+    '' | *[!A-Za-z0-9._-]* | [!A-Za-z0-9]*) return 1 ;;
+  esac
+  return 0
+}
+if [ -n "$only" ]; then
+  safe_id "$only" || die "unsafe id '$only' (letters, digits, dot, dash, underscore)"
+fi
+if [ "$cmd" = ask ]; then
+  safe_id "$prefix" || die "ask needs a safe --id-prefix (letters, digits, dot, dash, underscore)"
+  [ -n "$task_dir" ] || die "ask needs --task-dir"
+  [ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || die "ask needs a non-empty --text"
+fi
+
+# True (prints the reason) when a runner is active for this task.
+runner_active() {
+  local st first base d dirs=()
+  if [ -n "$task_dir" ]; then
+    st="$task_dir/execution/unattended/STATUS.md"
+    if [ -f "$st" ]; then
+      first="$(head -n 1 "$st" | tr -d '\r')"
+      case "$first" in
+        "STATE: RUNNING" | "STATE: RUNNING "*)
+          echo "STATUS.md says STATE: RUNNING"
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  if [ "${#lock_dirs[@]}" -gt 0 ]; then
+    dirs=("${lock_dirs[@]}")
+  else
+    if [ -n "${HARNESS_HOME:-}" ]; then
+      dirs[${#dirs[@]}]="$HARNESS_HOME/locks"
+    elif [ -n "${HOME:-}" ]; then
+      dirs[${#dirs[@]}]="$HOME/.claude/harness/locks"
+    fi
+    if h_have git && [ -n "$task_dir" ] && [ -d "$task_dir" ]; then
+      if base="$(git -C "$task_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+        dirs[${#dirs[@]}]="$base/harness/locks"
+      fi
+    fi
+  fi
+  for base in ${dirs[@]+"${dirs[@]}"}; do
+    for d in "$base"/lane-*.lock; do
+      [ -d "$d" ] || continue
+      if ! h__lock_is_stale "$d"; then
+        echo "lane lock held: ${d##*/}"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+case "$cmd" in
+  apply | archive)
+    if reason="$(runner_active)"; then
+      echo "harness-inbox: refused, a lane runner is active ($reason); retry when the lane idles" >&2
+      exit 5
+    fi
+    ;;
+esac
+
+case "$cmd" in
+  ask) mkdir -p "$inbox_dir" ;;
+  *)
+    if [ ! -d "$inbox_dir" ]; then
+      echo "harness-inbox: no inbox at $inbox_dir" >&2
+      exit 3
+    fi
+    ;;
+esac
+
+lock="$inbox_dir/.inbox.lock"
+case "$cmd" in
+  ask | apply | archive)
+    rc=0
+    h_lock_acquire "$lock" 60 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "harness-inbox: could not obtain the inbox lock (rc $rc)" >&2
+      exit 1
+    fi
+    trap 'h_lock_release "$lock" || true' EXIT
+    ;;
+esac
+
+HI_CMD="$cmd" HI_TASK_DIR="$task_dir" HI_INBOX="$inbox_dir" HI_PREFIX="$prefix" HI_TEXT="$text" \
+  HI_BLOCKING="$blocking" HI_PARKED="$parked" HI_WHY="$why" HI_ONLY="$only" HI_BOARD_DIR="$board_dir" \
+  HI_BOARD_BIN="$here/harness-board" HI_NOW="$(h_epoch_now)" \
+  python3 -I - ${options[@]+"${options[@]}"} <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CMD = os.environ["HI_CMD"]
+TASK_DIR = os.environ["HI_TASK_DIR"]
+INBOX = os.environ["HI_INBOX"]
+PREFIX = os.environ["HI_PREFIX"]
+ONLY = os.environ["HI_ONLY"]
+BOARD_DIR = os.environ["HI_BOARD_DIR"]
+BOARD_BIN = os.environ["HI_BOARD_BIN"]
+NOW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(os.environ["HI_NOW"])))
+DAY = NOW[:10]
+
+QFILE = os.path.join(INBOX, "questions.md")
+AFILE = os.path.join(INBOX, "answers.md")
+ARCHIVE = os.path.join(INBOX, "archive.md")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*-Q[0-9]+$")
+HEAD_RE = re.compile(r"^##[ \t]+(\S.*?)[ \t]*$")
+COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+FIELDS = ("links", "pros", "cons", "facts")
+
+
+def die(code, msg):
+    sys.stderr.write("harness-inbox: %s\n" % msg)
+    sys.exit(code)
+
+
+def flat(s):
+    return " ".join(s.split())
+
+
+def read(path):
+    if not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write_atomic(path, text):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def append(path, text):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def split_blocks(text):
+    """Returns (preamble_lines, [(heading_id, [body lines])]) split on '## ' headings."""
+    pre = []
+    blocks = []
+    cur = None
+    for line in text.split("\n"):
+        m = HEAD_RE.match(line)
+        if m:
+            cur = (m.group(1), [])
+            blocks.append(cur)
+        elif cur is None:
+            pre.append(line)
+        else:
+            cur[1].append(line)
+    return pre, blocks
+
+
+def parse_question(qid, body):
+    q = {"id": qid, "question": "", "blocking": False, "why": "", "parked": "", "asked": "", "options": []}
+    in_opts = False
+    opt = None
+    for line in body:
+        if in_opts:
+            m = re.match(r"^- label:[ \t]*(.*)$", line)
+            if m:
+                opt = {"label": m.group(1).strip(), "links": "", "pros": "", "cons": "", "facts": ""}
+                q["options"].append(opt)
+                continue
+            m = re.match(r"^[ \t]+(links|pros|cons|facts):[ \t]*(.*)$", line)
+            if m and opt is not None:
+                opt[m.group(1)] = m.group(2).strip()
+                continue
+        m = re.match(r"^(Question|Blocking|Why blocking|Parked|Asked):[ \t]*(.*)$", line)
+        if m:
+            in_opts = False
+            k, v = m.group(1), m.group(2).strip()
+            if k == "Question":
+                q["question"] = v
+            elif k == "Blocking":
+                q["blocking"] = v.lower() == "yes"
+            elif k == "Why blocking":
+                q["why"] = v
+            elif k == "Parked":
+                q["parked"] = v
+            else:
+                q["asked"] = v
+        elif re.match(r"^Options:[ \t]*$", line):
+            in_opts = True
+            opt = None
+    return q
+
+
+def load_questions():
+    _, blocks = split_blocks(read(QFILE))
+    out = []
+    for qid, body in blocks:
+        if ID_RE.match(qid):
+            q = parse_question(qid, body)
+            q["_body"] = body
+            out.append(q)
+    return out
+
+
+def load_answers():
+    """Returns (answers {id: text}, conflicts [ids], all headings in order)."""
+    _, blocks = split_blocks(read(AFILE))
+    seen = {}
+    for aid, body in blocks:
+        text = COMMENT_RE.sub("", "\n".join(body)).strip()
+        seen.setdefault(aid, []).append(text)
+    answers = {}
+    conflicts = []
+    for aid, texts in seen.items():
+        filled = [t for t in texts if t]
+        if len(filled) > 1:
+            conflicts.append(aid)
+        elif len(filled) == 1:
+            answers[aid] = filled[0]
+    return answers, conflicts, [aid for aid, _ in blocks]
+
+
+def pair():
+    qs = load_questions()
+    answers, conflicts, heads = load_answers()
+    qids = set(q["id"] for q in qs)
+    answered = []
+    unanswered = []
+    for q in qs:
+        pub = dict((k, v) for k, v in q.items() if not k.startswith("_"))
+        if q["id"] in conflicts:
+            pub["reason"] = "more than one answer heading"
+            unanswered.append(pub)
+        elif q["id"] in answers:
+            pub["answer"] = answers[q["id"]]
+            answered.append(pub)
+        else:
+            pub["reason"] = "no answer"
+            unanswered.append(pub)
+    orphans = []
+    for aid in heads:
+        if aid not in qids and aid not in orphans:
+            orphans.append(aid)
+    return {
+        "answered": answered,
+        "unanswered": unanswered,
+        "conflicts": [c for c in conflicts if c in qids],
+        "orphans": orphans,
+    }
+
+
+def next_id(prefix):
+    pat = re.compile(r"^##[ \t]+" + re.escape(prefix) + r"-Q([0-9]+)(\s|$)", re.M)
+    top = 0
+    for path in (QFILE, ARCHIVE):
+        for m in pat.finditer(read(path)):
+            top = max(top, int(m.group(1)))
+    return "%s-Q%d" % (prefix, top + 1)
+
+
+def cmd_ask(opts):
+    task = TASK_DIR
+    text = flat(os.environ["HI_TEXT"])
+    blocking = os.environ["HI_BLOCKING"] == "1"
+    parked = flat(os.environ["HI_PARKED"])
+    why = flat(os.environ["HI_WHY"])
+    parsed = []
+    for raw in opts:
+        parts = raw.split("|", 4)
+        label = flat(parts[0])
+        if not label:
+            die(2, "an --option needs a label before the first |")
+        vals = [flat(p) for p in parts[1:]]
+        vals += [""] * (4 - len(vals))
+        parsed.append((label, vals))
+    qid = next_id(PREFIX)
+    if not why:
+        why = ("The dependent work cannot continue without an owner answer."
+               if blocking else "Not blocking: the run continues on a stated assumption.")
+    lines = ["## " + qid, "Question: " + text, "Blocking: " + ("yes" if blocking else "no"),
+             "Why blocking: " + why, "Parked: " + (parked or "(nothing stated)"), "Asked: " + NOW]
+    if parsed:
+        lines.append("Options:")
+        for label, vals in parsed:
+            lines.append("- label: " + label)
+            for k, v in zip(FIELDS, vals):
+                lines.append("  %s: %s" % (k, v))
+    entry = "\n".join(lines) + "\n\n"
+    if not os.path.isfile(QFILE) or not read(QFILE).strip():
+        entry = "# Inbox questions\n\nAgents append entries; the owner answers in answers.md under the same heading.\n\n" + entry
+    elif not read(QFILE).endswith("\n\n"):
+        entry = ("\n" if read(QFILE).endswith("\n") else "\n\n") + entry
+    append(QFILE, entry)
+    if blocking:
+        ud = os.path.join(task, "execution", "unattended")
+        os.makedirs(ud, exist_ok=True)
+        marker = os.path.join(ud, "NEEDS-OWNER")
+        if not os.path.exists(marker):
+            open(marker, "a").close()
+        append(os.path.join(ud, "PARKED.md"), "inbox %s\n" % qid)
+    print(qid)
+
+
+def cmd_list():
+    qs = load_questions()
+    answers, conflicts, _ = load_answers()
+    for q in qs:
+        if q["id"] in conflicts:
+            state = "conflict"
+        elif q["id"] in answers:
+            state = "answered"
+        else:
+            state = "open"
+        print("%s\t%s\t%s\t%s" % (q["id"], state, "blocking" if q["blocking"] else "non-blocking", q["question"]))
+
+
+def indent_answer(qid, text):
+    lines = text.split("\n")
+    out = ["- %s (%s): %s" % (qid, DAY, lines[0].strip())]
+    for line in lines[1:]:
+        out.append("  " + line.rstrip())
+    return "\n".join(out) + "\n"
+
+
+def record_spec(path, blocks):
+    """Appends blocks under the 'Owner answers' heading; returns False when the file is missing."""
+    if not os.path.isfile(path):
+        return False
+    text = read(path)
+    lines = text.split("\n")
+    start = None
+    level = 0
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})[ \t]+Owner answers[ \t]*$", line, re.I)
+        if m:
+            start, level = i, len(m.group(1))
+            break
+    add = "".join(blocks).rstrip("\n").split("\n")
+    if start is None:
+        body = text.rstrip("\n")
+        new = (body + "\n\n" if body else "") + "## Owner answers\n\n" + "\n".join(add) + "\n"
+        write_atomic(path, new)
+        return True
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        m = re.match(r"^(#{1,6})[ \t]+\S", lines[j])
+        if m and len(m.group(1)) <= level:
+            end = j
+            break
+    cut = end
+    while cut > start + 1 and lines[cut - 1].strip() == "":
+        cut -= 1
+    merged = lines[:cut] + add + ([""] if end < len(lines) else []) + lines[end:]
+    write_atomic(path, "\n".join(merged).rstrip("\n") + "\n")
+    return True
+
+
+def record_answers(path, blocks):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    existing = read(path)
+    prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+    append(path, prefix + "".join(blocks))
+
+
+def fresh_blocks(path, items):
+    """Entries whose '- <id> (' line is not in the file yet (re-running apply stays idempotent)."""
+    existing = read(path)
+    return [indent_answer(i, a) for i, a in items if ("- %s (" % i) not in existing]
+
+
+def remove_blocks(path, ids):
+    pre, blocks = split_blocks(read(path))
+    kept = [(h, b) for h, b in blocks if h not in ids]
+    out = list(pre)
+    for h, b in kept:
+        out.append("## " + h)
+        out.extend(b)
+    text = "\n".join(out)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    write_atomic(path, text)
+
+
+def board_unblock(ids, remaining):
+    """Moves a blocked card back to its previous status when no blocking question of it is open."""
+    result = {}
+    cards = []
+    for i in ids:
+        card = re.sub(r"-Q[0-9]+$", "", i)
+        if card not in cards:
+            cards.append(card)
+    base = [BOARD_BIN]
+    if BOARD_DIR:
+        base += ["--board-dir", BOARD_DIR]
+    for card in cards:
+        still = [q["id"] for q in remaining if q["blocking"] and re.sub(r"-Q[0-9]+$", "", q["id"]) == card]
+        shown = subprocess.run(base + ["show", card], capture_output=True, text=True)
+        if shown.returncode != 0:
+            result[card] = "no-card"
+            continue
+        head = {}
+        for line in shown.stdout.split("\n"):
+            m = re.match(r"^(status|prev):[ \t]*(.*)$", line)
+            if m and m.group(1) not in head:
+                head[m.group(1)] = m.group(2).strip()
+        if head.get("status") != "blocked" or not head.get("prev"):
+            result[card] = "not-blocked"
+        elif still:
+            result[card] = "still-blocked: open " + ",".join(still)
+        else:
+            mv = subprocess.run(base + ["move", card, head["prev"], "--note", "owner answered " + DAY],
+                                capture_output=True, text=True)
+            result[card] = ("moved to " + head["prev"]) if mv.returncode == 0 else "move failed: " + flat(mv.stderr)
+    return result
+
+
+def cmd_apply(archive_only):
+    state = pair()
+    chosen = state["answered"]
+    if ONLY:
+        chosen = [q for q in chosen if q["id"] == ONLY]
+    ids = [q["id"] for q in chosen]
+    out = {
+        "applied": ids,
+        "unanswered": [q["id"] for q in state["unanswered"] if not ONLY or q["id"] == ONLY],
+        "conflicts": state["conflicts"],
+        "orphans": state["orphans"],
+    }
+    if ONLY and ONLY not in ids and ONLY not in out["unanswered"]:
+        out["not_found"] = ONLY
+    if chosen:
+        items = [(q["id"], q["answer"]) for q in chosen]
+        if not archive_only:
+            out["spec"] = False
+            if TASK_DIR:
+                spec = os.path.join(TASK_DIR, "research", "spec.md")
+                fresh_spec = fresh_blocks(spec, items)
+                out["spec"] = record_spec(spec, fresh_spec) if fresh_spec else os.path.isfile(spec)
+                ans = os.path.join(TASK_DIR, "research", "answers.md")
+                fresh = fresh_blocks(ans, items)
+                if fresh:
+                    record_answers(ans, fresh)
+        qbodies = dict((q["id"], q) for q in load_questions())
+        arch = []
+        for q in chosen:
+            body = "\n".join(qbodies[q["id"]]["_body"]).strip("\n")
+            arch.append("## %s (archived %s)\n\n### Question\n\n%s\n\n### Answer\n\n%s\n\n"
+                        % (q["id"], DAY, body.replace("\n## ", "\n"), q["answer"]))
+        existing = read(ARCHIVE)
+        lead = "" if existing else "# Inbox archive\n\n"
+        if existing and not existing.endswith("\n\n"):
+            lead = "\n" if existing.endswith("\n") else "\n\n"
+        append(ARCHIVE, lead + "".join(arch))
+        remove_blocks(QFILE, set(ids))
+        remove_blocks(AFILE, set(ids))
+        if not archive_only:
+            out["board"] = board_unblock(ids, load_questions())
+    print(json.dumps(out, indent=2, sort_keys=True))
+
+
+def main():
+    opts = sys.argv[1:]
+    if CMD == "ask":
+        cmd_ask(opts)
+    elif CMD == "list":
+        cmd_list()
+    elif CMD == "pair":
+        print(json.dumps(pair(), indent=2, sort_keys=True))
+    elif CMD == "apply":
+        cmd_apply(False)
+    elif CMD == "archive":
+        cmd_apply(True)
+
+
+main()
+PY

@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+# harness-guard: PreToolUse guard. Reads the hook JSON payload on stdin (tool_name, tool_input.command
+# or tool_input.file_path) and decides. Exit 0 allows the call, exit 2 blocks it with the reason on
+# stderr. FAIL CLOSED: every internal error (empty or malformed payload, missing python3, a failing
+# command, a doctor that cannot name the profile) exits 2, never 1, because an exit 1 would let the
+# tool call through. The command text is analysed, never executed and never echoed.
+#
+# Rules, both profiles: destructive git (push with a force flag in ANY position, reset --hard,
+# clean -f, branch -D, --no-verify) and secret paths (.env*, secrets/, *.pem, *.key, *.jks, .keys/,
+# id_rsa*, and the user ssh, aws, kube, gnupg and gh directories) are denied.
+# Rules, profile host: a command whose first word (after env assignments, wrappers, and after
+# splitting on pipes, &&, ; and newlines outside quotes) is the elevation word is denied; text inside
+# quoted arguments and inside ssh, scp, sftp or rsync payloads is not matched.
+# Rules, profile sbx: elevation passes only for apt-get install or update, or a script of
+# profiles/sbx/provision/, in the non-interactive form (-n, -E, --preserve-env=LIST).
+# The profile is obtained only from `harness-doctor --profile`, and only when elevation is present.
+# Bypass: HARNESS_GUARD=off is logged to stderr and to $HARNESS_HOME/guard.log.
+# Strength: defence in depth, not a security boundary. A shell construct built at run time from
+# variables is not analysed; the owner's permission mode and deny list still apply.
+trap 'exit 2' ERR
+trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then exit 2; fi' EXIT
+
+deny() {
+  printf 'harness-guard: blocked: %s\n' "$1" >&2
+  exit 2
+}
+
+if [ "${HARNESS_GUARD:-}" = "off" ]; then
+  guard_home="${HARNESS_HOME:-${HOME:-}/.claude/harness}"
+  line="harness-guard: bypassed by HARNESS_GUARD=off at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '%s\n' "$line" >&2
+  if mkdir -p "$guard_home" 2>/dev/null; then
+    printf '%s\n' "$line" >>"$guard_home/guard.log" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+guard_dir="$(cd "$here" && pwd -P)"
+plugin_root="${guard_dir%/*}"
+doctor="$guard_dir/harness-doctor"
+
+command -v python3 >/dev/null 2>&1 || deny 'python3 is not available to inspect the payload'
+
+raw=''
+IFS= read -r -d '' raw || true
+[ -n "$raw" ] || deny 'empty payload'
+
+PY=''
+IFS= read -r -d '' PY <<'PYEOF' || true
+import json
+import os
+import re
+import subprocess
+import sys
+
+DOCTOR = sys.argv[1]
+PLUGIN_ROOT = sys.argv[2]
+ELEV = "sudo"
+MAX_DEPTH = 8
+
+
+class Block(Exception):
+    pass
+
+
+def block(reason):
+    sys.stderr.write("harness-guard: blocked: %s\n" % reason)
+    sys.exit(2)
+
+
+REDIR = re.compile(r"^[0-9]*[<>]")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+NUM = re.compile(r"^[0-9]+(\.[0-9]+)?[smhd]?$")
+KEYWORDS = set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"])
+WRAPPERS = set(["env", "command", "exec", "nohup", "builtin", "nice", "time", "timeout", "xargs", "stdbuf", "setsid", "ionice"])
+REMOTE = set(["ssh", "scp", "sftp", "rsync", "mosh"])
+SHELLS = set(["bash", "sh", "zsh", "dash", "ksh"])
+READERS = set(["cat", "head", "tail", "less", "more", "bat", "nl", "tac", "strings", "xxd", "od", "hexdump", "base64", "cp", "source", ".", "cut"])
+SECRET_DIRS = set(["secrets", ".keys", ".ssh", ".aws", ".kube", ".gnupg"])
+SECRET_EXT = (".pem", ".key", ".jks")
+
+
+def secret_path(p):
+    if not isinstance(p, str) or not p:
+        return False
+    segs = [s for s in p.split("/") if s not in ("", ".", "..")]
+    for k, s in enumerate(segs):
+        if s.startswith(".env") or s.startswith("id_rsa") or s in SECRET_DIRS:
+            return True
+        if s == ".config" and k + 1 < len(segs) and segs[k + 1] == "gh":
+            return True
+    if segs and segs[-1].lower().endswith(SECRET_EXT):
+        return True
+    return False
+
+
+def match_paren(s, i):
+    """i is the index just after an opening parenthesis; returns the index of the matching one."""
+    depth = 1
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise Block("unterminated quote")
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise Block("unterminated command substitution")
+
+
+def subst_scan(text):
+    """Command substitutions inside text that the shell expands (unquoted heredoc bodies)."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "$" and text.startswith("$(", i):
+            k = match_paren(text, i + 2)
+            out.append(text[i + 2:k])
+            i = k + 1
+            continue
+        if c == "`":
+            k = text.find("`", i + 1)
+            if k < 0:
+                raise Block("unterminated backtick")
+            out.append(text[i + 1:k])
+            i = k + 1
+            continue
+        i += 1
+    return out
+
+
+def scan(s):
+    """Splits shell text into commands (lists of words) and nested texts to analyse."""
+    cmds = []
+    subs = []
+    words = []
+    cur = []
+    have = False
+    pending = []
+    i = 0
+    n = len(s)
+
+    def end_word():
+        nonlocal cur, have
+        if have:
+            words.append("".join(cur))
+        cur = []
+        have = False
+
+    def end_cmd():
+        nonlocal words
+        end_word()
+        if words:
+            cmds.append(words)
+        words = []
+
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            if i + 1 < n and s[i + 1] != "\n":
+                cur.append(s[i + 1])
+                have = True
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise Block("unterminated single quote")
+            cur.append(s[i + 1:j])
+            have = True
+            i = j + 1
+            continue
+        if c == '"':
+            buf = []
+            j = i + 1
+            while True:
+                if j >= n:
+                    raise Block("unterminated double quote")
+                d = s[j]
+                if d == "\\" and j + 1 < n:
+                    if s[j + 1] in '"\\$`':
+                        buf.append(s[j + 1])
+                    elif s[j + 1] != "\n":
+                        buf.append(d)
+                        buf.append(s[j + 1])
+                    j += 2
+                    continue
+                if d == '"':
+                    break
+                if d == "$" and s.startswith("$(", j):
+                    k = match_paren(s, j + 2)
+                    subs.append(s[j + 2:k])
+                    buf.append(s[j:k + 1])
+                    j = k + 1
+                    continue
+                if d == "`":
+                    k = s.find("`", j + 1)
+                    if k < 0:
+                        raise Block("unterminated backtick")
+                    subs.append(s[j + 1:k])
+                    buf.append(s[j:k + 1])
+                    j = k + 1
+                    continue
+                buf.append(d)
+                j += 1
+            cur.append("".join(buf))
+            have = True
+            i = j + 1
+            continue
+        if c == "$" and s.startswith("$(", i):
+            k = match_paren(s, i + 2)
+            subs.append(s[i + 2:k])
+            cur.append(s[i:k + 1])
+            have = True
+            i = k + 1
+            continue
+        if c == "`":
+            k = s.find("`", i + 1)
+            if k < 0:
+                raise Block("unterminated backtick")
+            subs.append(s[i + 1:k])
+            cur.append(s[i:k + 1])
+            have = True
+            i = k + 1
+            continue
+        if c in " \t\r":
+            end_word()
+            i += 1
+            continue
+        if c == "\n":
+            end_cmd()
+            i += 1
+            while pending:
+                delim, strip, quoted = pending.pop(0)
+                body = []
+                while i < n:
+                    j = s.find("\n", i)
+                    line = s[i:] if j < 0 else s[i:j]
+                    i = n if j < 0 else j + 1
+                    probe = line.lstrip("\t") if strip else line
+                    if probe == delim:
+                        break
+                    body.append(line)
+                if not quoted:
+                    subs.extend(subst_scan("\n".join(body)))
+            continue
+        if c == "#" and not have:
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c in ";|":
+            end_cmd()
+            i += 1
+            continue
+        if c == "&":
+            prev = s[i - 1] if i > 0 else ""
+            nxt = s[i + 1] if i + 1 < n else ""
+            if prev in ("<", ">") or nxt == ">":
+                cur.append(c)
+                have = True
+            else:
+                end_cmd()
+            i += 1
+            continue
+        if c in "()":
+            end_cmd()
+            i += 1
+            continue
+        if c == "<" and s.startswith("<<", i) and not s.startswith("<<<", i):
+            j = i + 2
+            strip = False
+            if j < n and s[j] == "-":
+                strip = True
+                j += 1
+            while j < n and s[j] in " \t":
+                j += 1
+            delim = []
+            quoted = False
+            while j < n and s[j] not in " \t\n;|&()<>":
+                ch = s[j]
+                if ch in "'\"":
+                    quoted = True
+                    k = s.find(ch, j + 1)
+                    if k < 0:
+                        raise Block("unterminated heredoc delimiter")
+                    delim.append(s[j + 1:k])
+                    j = k + 1
+                    continue
+                if ch == "\\":
+                    quoted = True
+                    j += 1
+                    if j < n:
+                        delim.append(s[j])
+                        j += 1
+                    continue
+                delim.append(ch)
+                j += 1
+            if not delim:
+                raise Block("heredoc without a delimiter")
+            end_word()
+            pending.append(("".join(delim), strip, quoted))
+            i = j
+            continue
+        cur.append(c)
+        have = True
+        i += 1
+    end_cmd()
+    return cmds, subs
+
+
+def base(w):
+    return w.rsplit("/", 1)[-1]
+
+
+def head_index(words):
+    i = 0
+    n = len(words)
+    while i < n:
+        w = words[i]
+        if REDIR.match(w) or ASSIGN.match(w) or w in KEYWORDS:
+            i += 1
+            continue
+        b = base(w)
+        if b in WRAPPERS:
+            if b == "command" and i + 1 < n and words[i + 1] in ("-v", "-V"):
+                return i
+            i += 1
+            while i < n:
+                x = words[i]
+                if b == "env" and x in ("-u", "-C"):
+                    i += 2
+                elif x.startswith("-") or ASSIGN.match(x) or NUM.match(x) or x == "{}":
+                    i += 1
+                else:
+                    break
+            continue
+        return i
+    return -1
+
+
+_profile = []
+
+
+def profile():
+    if _profile:
+        return _profile[0]
+    try:
+        r = subprocess.run(["bash", DOCTOR, "--profile"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=30)
+    except Exception:
+        raise Block("cannot run harness-doctor --profile")
+    out = r.stdout.strip()
+    if r.returncode != 0 or out not in ("host", "sbx"):
+        raise Block("harness-doctor --profile did not name a profile")
+    _profile.append(out)
+    return out
+
+
+def provision_script_ok(script):
+    name = r"[A-Za-z0-9_-][A-Za-z0-9._-]*\.sh"
+    if re.match(r"^(?:profiles|resources)/sbx/provision/" + name + "$", script):
+        return True
+    roots = [PLUGIN_ROOT, os.environ.get("CLAUDE_PLUGIN_ROOT", ""), os.environ.get("CLAUDE_PROJECT_DIR", ""), os.getcwd()]
+    for root in roots:
+        root = root.rstrip("/")
+        if root and re.match("^" + re.escape(root) + r"/(?:profiles|resources)/sbx/provision/" + name + "$", script):
+            return True
+    return False
+
+
+def check_elevation(words, args):
+    if profile() != "sbx":
+        raise Block("privilege elevation is not allowed on the host profile; report the permission error to the owner")
+    for w in words:
+        if secret_path(w) or w.startswith("/etc/" + ELEV + "ers"):
+            raise Block("elevation combined with a secret or sudoers path")
+    for w in args:
+        if base(w) == ELEV:
+            raise Block("nested elevation")
+        if ".." in w:
+            raise Block("path traversal")
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w in ("-n", "-E") or re.match(r"^--preserve-env=[A-Za-z0-9_,]+$", w):
+            i += 1
+        else:
+            break
+    if i >= len(args):
+        raise Block("no command after the elevation word")
+    cmd = args[i]
+    rest = args[i + 1:]
+    if cmd in ("apt-get", "apt"):
+        sub = None
+        for a in rest:
+            if not a.startswith("-"):
+                sub = a
+                break
+        if sub not in ("install", "update"):
+            raise Block("elevated apt is limited to install and update")
+    elif cmd == "bash":
+        if not rest or not provision_script_ok(rest[0]):
+            raise Block("elevated bash is limited to scripts of profiles/sbx/provision")
+    else:
+        raise Block("command not on the elevation allowlist")
+
+
+def check_git(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    if i >= len(args):
+        return
+    sub = args[i]
+    rest = args[i + 1:]
+    if "--no-verify" in rest:
+        raise Block("--no-verify is forbidden")
+    clusters = [a for a in rest if re.match(r"^-[A-Za-z0-9]+$", a)]
+    longs = set(a.split("=")[0] for a in rest if a.startswith("--"))
+    short_f = any("f" in c for c in clusters)
+    if sub == "push":
+        if longs & set(["--force", "--force-with-lease"]) or short_f:
+            raise Block("git push with a force flag is forbidden")
+        if any(a.startswith("+") and len(a) > 1 for a in rest):
+            raise Block("git push with a forced refspec is forbidden")
+    elif sub == "reset":
+        if "--hard" in rest:
+            raise Block("git reset --hard is forbidden")
+    elif sub == "clean":
+        if "--force" in longs or short_f:
+            raise Block("git clean with force is forbidden")
+    elif sub == "branch":
+        deleting = "--delete" in longs or any("d" in c for c in clusters)
+        forcing = "--force" in longs or short_f
+        if any("D" in c for c in clusters) or (deleting and forcing):
+            raise Block("git branch -D is forbidden")
+    elif sub == "commit":
+        if any("n" in c for c in clusters):
+            raise Block("git commit -n skips the hooks and is forbidden")
+
+
+def analyze_cmd(words, depth):
+    h = head_index(words)
+    if h < 0:
+        return
+    b = base(words[h])
+    args = words[h + 1:]
+    if b in REMOTE:
+        return
+    if b == ELEV:
+        check_elevation(words, args)
+    elif b in SHELLS:
+        for k, a in enumerate(args):
+            if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a):
+                if k + 1 < len(args):
+                    analyze_text(args[k + 1], depth + 1)
+                break
+            if not a.startswith("-"):
+                break
+    elif b == "eval":
+        analyze_text(" ".join(args), depth + 1)
+    elif b == "git":
+        check_git(args)
+    elif b in READERS:
+        for a in args:
+            if not a.startswith("-") and secret_path(a):
+                raise Block("reading a secret path is forbidden")
+
+
+def analyze_text(text, depth=0):
+    if depth > MAX_DEPTH:
+        raise Block("command nesting is too deep")
+    cmds, subs = scan(text)
+    for words in cmds:
+        analyze_cmd(words, depth)
+    for s in subs:
+        analyze_text(s, depth + 1)
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        raise Block("payload is not valid JSON")
+    if not isinstance(d, dict):
+        raise Block("payload is not a JSON object")
+    name = d.get("tool_name")
+    ti = d.get("tool_input")
+    if not isinstance(name, str) or not isinstance(ti, dict):
+        raise Block("payload lacks a string tool_name or an object tool_input")
+    for key in ("file_path", "path", "notebook_path"):
+        if key in ti:
+            v = ti[key]
+            if not isinstance(v, str):
+                raise Block("%s is not a string" % key)
+            if secret_path(v):
+                raise Block("reading a secret path is forbidden")
+    if "command" in ti:
+        cmd = ti["command"]
+        if not isinstance(cmd, str):
+            raise Block("command is not a string")
+        analyze_text(cmd)
+    elif name == "Bash":
+        raise Block("Bash payload without a command")
+
+
+try:
+    main()
+except Block as e:
+    block(str(e))
+except Exception as e:
+    sys.stderr.write("harness-guard: blocked: internal error (%s)\n" % type(e).__name__)
+    sys.exit(2)
+PYEOF
+
+rc=0
+printf '%s' "$raw" | python3 -I -c "$PY" "$doctor" "$plugin_root" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  exit 0
+fi
+exit 2

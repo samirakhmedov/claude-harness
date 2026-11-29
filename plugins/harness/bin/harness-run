@@ -1,0 +1,729 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-run: the unattended driver. Runs each stage command as a fresh `claude -p` process, classifies
+# every stage end from structured sources only, waits out usage limits, stops with a NEEDS-OWNER marker on
+# auth expiry or park, and keeps STATUS.md current.
+#
+# Usage:
+#   harness-run --task ID [--stages a,b] [--model M] [--max-usd N] [--allow-unbudgeted] [--from-wave N]
+#               [--resume] [--dry-run] [--plugin-root R] [--plugin-dir DIR]
+#               [--budget-task-dir D --budget-key p01|p40|p44 --budget-file F]
+#               [--simulate auth-expired|usage-limit|parked|failed]
+#   harness-run --classify FILE... [--stderr FILE] [--exit N] [--phase-done yes|no] [--parked-grew yes|no]
+#   harness-run --parse-reset '<text>'
+#   harness-run --cards ...            (the card loop, lib/run-cards.sh, which parses every argument itself;
+#                                       exit 3 when it is not installed)
+#
+# Default stages: the stage commands of the resolved profile in ladder order, de-duplicated (task,build,release
+# for both profiles; the release stage is what closes a task). Exit codes: 0 done, 1 failed, 2 usage,
+# 3 card loop absent, 20 parked (needs owner), 21 auth expired.
+# Budget: the run is fail-closed. It needs --max-usd N or HARNESS_MAX_USD_PER_RUN, or --allow-unbudgeted.
+# Metering: with the three --budget-* options every claude launch (stage, retry, relaunch after a usage-limit
+# wait, post-wait probe) first runs `harness-verify budget-take`; a refusal means no launch and exit 1.
+# Environment: HARNESS_PROJECT_ROOT (project root), HARNESS_RUN_RETRIES (3), HARNESS_RUN_STUCK_MIN (90),
+# HARNESS_RUN_STAGE_TIMEOUT_S (build: none, other stages 43200), HARNESS_RUN_POLL_S (5),
+# HARNESS_RUN_KILL_GRACE_S (60), HARNESS_RUN_RESULT_GRACE_S (20), HARNESS_RUN_PERMISSION_MODE (unset: the
+# owner's settings decide), HARNESS_RUN_NO_GATE_SHELL (1: drop the gates tier of the allowlist),
+# HARNESS_RUN_ALLOWED_TOOLS (comma separated replacement of the whole allowed list).
+# Permissions: every stage launch passes --allowedTools and --disallowedTools read from
+# docs/templates/unattended-allowlist.json under the plugin root (tiers core and gates, and a deny list);
+# a missing or malformed template is exit 2 and nothing is launched. Every launch also passes --add-dir with the
+# plugin root, so the nested session reads the plugin's documents and tools without an approval prompt.
+# The stage prompt is `/harness:task --task <TASK_ID> --unattended` for the task stage and
+# `/harness:<stage> <TASK_ID> --unattended` for build and release, plus fixed flags.
+# A failed task is never resumed here: resuming is an explicit owner action recorded as a decision.
+#
+# The environment is never printed or logged; the credentials file is never read.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+SELF="$here/${BASH_SOURCE[0]##*/}"
+SELF_ROOT="$(cd "$here/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$SELF_ROOT/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/run-common.sh
+. "$SELF_ROOT/lib/run-common.sh"
+
+die2() {
+  echo "harness-run: $*" >&2
+  exit 2
+}
+
+usage_text() {
+  awk '/^# Usage:/{f=1} /^#$/{f=0} f{sub(/^# ?/,""); print}' "$SELF"
+}
+
+ORIG_ARGS=()
+if [ $# -gt 0 ]; then ORIG_ARGS=("$@"); fi
+
+TASK_ID="" STAGES_OPT="" MODEL_OPT="" MAX_USD_OPT="" ALLOW_UNBUDGETED=no FROM_WAVE="" RESUME=no DRY=no
+PLUGIN_ROOT_OPT="" PLUGIN_DIR="" B_DIR="" B_KEY="" B_FILE="" SIM="" ACTION=run
+C_FILES=()
+C_ERR="" C_EXIT=1 C_DONE=no C_GREW=no RESET_TEXT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage_text; exit 0 ;;
+    --task) [ $# -ge 2 ] || die2 "--task needs a value"; TASK_ID="$2"; shift 2 ;;
+    --stages) [ $# -ge 2 ] || die2 "--stages needs a value"; STAGES_OPT="$2"; shift 2 ;;
+    --model) [ $# -ge 2 ] || die2 "--model needs a value"; MODEL_OPT="$2"; shift 2 ;;
+    --max-usd) [ $# -ge 2 ] || die2 "--max-usd needs a value"; MAX_USD_OPT="$2"; shift 2 ;;
+    --allow-unbudgeted) ALLOW_UNBUDGETED=yes; shift ;;
+    --from-wave) [ $# -ge 2 ] || die2 "--from-wave needs a value"; FROM_WAVE="$2"; shift 2 ;;
+    --resume) RESUME=yes; shift ;;
+    --dry-run) DRY=yes; shift ;;
+    --plugin-root) [ $# -ge 2 ] || die2 "--plugin-root needs a value"; PLUGIN_ROOT_OPT="$2"; shift 2 ;;
+    --plugin-dir) [ $# -ge 2 ] || die2 "--plugin-dir needs a value"; PLUGIN_DIR="$2"; shift 2 ;;
+    --budget-task-dir) [ $# -ge 2 ] || die2 "--budget-task-dir needs a value"; B_DIR="$2"; shift 2 ;;
+    --budget-key) [ $# -ge 2 ] || die2 "--budget-key needs a value"; B_KEY="$2"; shift 2 ;;
+    --budget-file) [ $# -ge 2 ] || die2 "--budget-file needs a value"; B_FILE="$2"; shift 2 ;;
+    --simulate) [ $# -ge 2 ] || die2 "--simulate needs a value"; SIM="$2"; shift 2 ;;
+    --classify)
+      ACTION=classify
+      shift
+      while [ $# -gt 0 ]; do
+        case "$1" in -*) break ;; esac
+        C_FILES[${#C_FILES[@]}]="$1"
+        shift
+      done
+      ;;
+    --stderr) [ $# -ge 2 ] || die2 "--stderr needs a value"; C_ERR="$2"; shift 2 ;;
+    --exit) [ $# -ge 2 ] || die2 "--exit needs a value"; C_EXIT="$2"; shift 2 ;;
+    --phase-done) [ $# -ge 2 ] || die2 "--phase-done needs a value"; C_DONE="$2"; shift 2 ;;
+    --parked-grew) [ $# -ge 2 ] || die2 "--parked-grew needs a value"; C_GREW="$2"; shift 2 ;;
+    --parse-reset) [ $# -ge 2 ] || die2 "--parse-reset needs a value"; ACTION=reset; RESET_TEXT="$2"; shift 2 ;;
+    --cards)
+      # the card loop owns its own options: stop parsing here and hand it the original argument list
+      if [ -f "$SELF_ROOT/lib/run-cards.sh" ]; then
+        exec bash "$SELF_ROOT/lib/run-cards.sh" "${ORIG_ARGS[@]}"
+      fi
+      echo "harness-run: card loop not installed (lib/run-cards.sh is absent)" >&2
+      exit 3
+      ;;
+    *) die2 "unknown argument: $1" ;;
+  esac
+done
+
+# ---------------------------------------------------------------- pure actions
+
+if [ "$ACTION" = classify ]; then
+  [ "${#C_FILES[@]}" -ge 1 ] || die2 "--classify needs at least one file"
+  case "$C_DONE" in yes | no) ;; *) die2 "--phase-done must be yes or no" ;; esac
+  case "$C_GREW" in yes | no) ;; *) die2 "--parked-grew must be yes or no" ;; esac
+  case "$C_EXIT" in '' | *[!0-9]*) die2 "--exit must be a whole number" ;; esac
+  if [ "${#C_FILES[@]}" -eq 1 ]; then
+    rc_classify "${C_FILES[0]}" "$C_ERR" "$C_EXIT" "$C_DONE" "$C_GREW"
+  else
+    for f in "${C_FILES[@]}"; do
+      printf '%s\t%s\n' "$f" "$(rc_classify "$f" "$C_ERR" "$C_EXIT" "$C_DONE" "$C_GREW")"
+    done
+  fi
+  exit 0
+fi
+if [ "$ACTION" = reset ]; then
+  rc=0
+  rc_parse_reset "$RESET_TEXT" || rc=$?
+  exit "$rc"
+fi
+
+# ---------------------------------------------------------------- validation (no side effects)
+
+[[ $TASK_ID =~ ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$ ]] || die2 "--task needs a valid TASK_ID"
+case "$SIM" in "" | auth-expired | usage-limit | parked | failed) ;; *) die2 "bad --simulate value" ;; esac
+if [ -n "$FROM_WAVE" ]; then
+  [[ $FROM_WAVE =~ ^[0-9]+$ ]] || die2 "--from-wave must be a whole number"
+fi
+if [ -n "$MODEL_OPT" ]; then
+  [[ $MODEL_OPT =~ ^[A-Za-z0-9._:-]+$ ]] || die2 "--model has unsafe characters"
+fi
+if [ -n "$PLUGIN_DIR" ]; then
+  [ -d "$PLUGIN_DIR" ] || die2 "--plugin-dir is not a directory"
+fi
+
+# the three --budget-* options go together or not at all
+METER=no
+if [ -n "$B_DIR$B_KEY$B_FILE" ]; then
+  [ -n "$B_DIR" ] && [ -n "$B_KEY" ] && [ -n "$B_FILE" ] \
+    || die2 "--budget-task-dir, --budget-key and --budget-file must be given together"
+  case "$B_KEY" in p01 | p40 | p44) ;; *) die2 "--budget-key must be p01, p40 or p44" ;; esac
+  [ -d "$B_DIR" ] || die2 "--budget-task-dir is not a directory"
+  METER=yes
+fi
+
+PERM_MODE="${HARNESS_RUN_PERMISSION_MODE:-}"
+case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) die2 "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
+
+RETRY_BUDGET="${HARNESS_RUN_RETRIES:-3}"
+STUCK_MINUTES="${HARNESS_RUN_STUCK_MIN:-90}"
+POLL_S="${HARNESS_RUN_POLL_S:-5}"
+KILL_GRACE="${HARNESS_RUN_KILL_GRACE_S:-60}"
+RESULT_GRACE="${HARNESS_RUN_RESULT_GRACE_S:-20}"
+for v in "$RETRY_BUDGET" "$STUCK_MINUTES" "$POLL_S" "$KILL_GRACE" "$RESULT_GRACE" "${HARNESS_RUN_STAGE_TIMEOUT_S:-0}"; do
+  case "$v" in '' | *[!0-9]*) die2 "a HARNESS_RUN_* setting is not a whole number" ;; esac
+done
+[ "$POLL_S" -gt 0 ] || die2 "HARNESS_RUN_POLL_S must be positive"
+BASH_MAX_MS="${BASH_MAX_TIMEOUT_MS:-600000}"
+if [ $((STUCK_MINUTES * 60000)) -le "$BASH_MAX_MS" ]; then
+  die2 "HARNESS_RUN_STUCK_MIN must exceed the Bash tool maximum timeout"
+fi
+
+# USD cap: fail closed unless a cap is set or the owner allows an unbudgeted run
+MAX_USD="${MAX_USD_OPT:-${HARNESS_MAX_USD_PER_RUN:-}}"
+if [ -n "$MAX_USD" ]; then
+  rc_usd_valid "$MAX_USD" || die2 "the USD cap must be a positive number"
+elif [ "$ALLOW_UNBUDGETED" != yes ] && [ -z "$SIM" ] && [ "$DRY" != yes ]; then
+  die2 "refusing to start without a spending cap: pass --max-usd N or set HARNESS_MAX_USD_PER_RUN, or pass --allow-unbudgeted"
+fi
+
+PLUGIN_ROOT="$SELF_ROOT"
+if [ -n "$PLUGIN_ROOT_OPT" ]; then
+  [ -d "$PLUGIN_ROOT_OPT/bin" ] || die2 "--plugin-root has no bin directory"
+  PLUGIN_ROOT="$(cd "$PLUGIN_ROOT_OPT" && pwd -P)"
+fi
+PBIN="$PLUGIN_ROOT/bin"
+RC_BIN_DIR="$PBIN"
+
+# the permission rules of every stage launch; a missing or malformed template stops the driver before any launch
+rc_load_allowlist "$PLUGIN_ROOT/docs/templates/unattended-allowlist.json" || die2 "$RC_ALLOWLIST_ERR"
+
+ROOT="$("$PBIN/harness-root" --cwd "$PWD")" || die2 "no usable project root"
+TASKS_ROOT="$ROOT/.tasks"
+TASK_DIR="$TASKS_ROOT/$TASK_ID"
+UD="$TASK_DIR/execution/unattended"
+STATE="$TASK_DIR/state.json"
+USAGE_TSV="$ROOT/.harness/usage.tsv"
+
+RESOLVED="$("$PBIN/harness-ladder" resolve --task-dir "$TASK_DIR" --plugin-root "$PLUGIN_ROOT")" || die2 "harness-ladder resolve failed"
+PROFILE="$(printf '%s' "$RESOLVED" | jq -r '.profile')"
+DEFAULT_STAGES="$(printf '%s' "$RESOLVED" | jq -r '.profile_stages as $p | .stage_commands as $c
+  | [$p[] | $c[.] | select(. != null)] | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | join(",")')"
+STAGES_CSV="${STAGES_OPT:-$DEFAULT_STAGES}"
+[[ $STAGES_CSV =~ ^[a-z]+(,[a-z]+)*$ ]] || die2 "--stages must be a comma separated list of stage commands"
+OLD_IFS="$IFS"
+IFS=,
+STAGE_LIST=($STAGES_CSV)
+IFS="$OLD_IFS"
+for s in "${STAGE_LIST[@]}"; do
+  case "$s" in task | build | release) ;; *) die2 "unknown stage: $s (known: task, build, release)" ;; esac
+done
+
+# orchestrator step of each stage command: its ladder tier is the --model of the process
+model_for() {
+  local step m
+  if [ -n "$MODEL_OPT" ]; then echo "$MODEL_OPT"; return 0; fi
+  case "$1" in
+    task) step=plan.planner ;;
+    build) step=build.final-verifier ;;
+    release) step=release.close ;;
+  esac
+  m="$("$PBIN/harness-ladder" model "$step" --plugin-root "$PLUGIN_ROOT")" || die2 "harness-ladder model $step failed"
+  echo "$m"
+}
+M_TASK="" M_BUILD="" M_RELEASE=""
+for s in "${STAGE_LIST[@]}"; do
+  case "$s" in
+    task) M_TASK="$(model_for task)" ;;
+    build) M_BUILD="$(model_for build)" ;;
+    release) M_RELEASE="$(model_for release)" ;;
+  esac
+done
+stage_model() {
+  case "$1" in
+    task) echo "$M_TASK" ;;
+    build) echo "$M_BUILD" ;;
+    release) echo "$M_RELEASE" ;;
+  esac
+}
+
+# the stored session of an earlier run (--resume): read-only here
+RESUME_SID="" RESUME_STAGE="" RESUME_USED=no
+if [ "$RESUME" = yes ]; then
+  [ -f "$UD/session.json" ] || die2 "--resume needs a stored session ($UD/session.json is absent)"
+  RESUME_SID="$(jq -r '.session_id // empty' "$UD/session.json" 2>/dev/null || true)"
+  RESUME_STAGE="$(jq -r '.stage // empty' "$UD/session.json" 2>/dev/null || true)"
+  [[ $RESUME_SID =~ ^[A-Za-z0-9_-]+$ ]] || die2 "--resume: session.json holds no valid session id"
+fi
+
+state_get() { "$PBIN/harness-state" get "$TASK_DIR" "$1" 2>/dev/null || true; }
+
+# stage_done STAGE: the phase of a stage command is done when state.json says so
+stage_done() {
+  local st
+  case "$1" in
+    task)
+      st="$(state_get status)"
+      case "$st" in planned | executing | done) return 0 ;; esac
+      return 1
+      ;;
+    build)
+      [ "$(state_get phases.execution.status)" = done ] && return 0
+      [ "$(state_get status)" = done ]
+      ;;
+    release) [ "$(state_get status)" = done ] ;;
+  esac
+}
+
+stage_timeout() {
+  if [ -n "${HARNESS_RUN_STAGE_TIMEOUT_S:-}" ]; then echo "$HARNESS_RUN_STAGE_TIMEOUT_S"; return 0; fi
+  if [ "$1" = build ]; then echo 0; else echo 43200; fi
+}
+
+# build_cmd STAGE: sets PROMPT and the CMD array; used by the dry run and by the launch alike.
+build_cmd() {
+  local stage="$1"
+  # the task command takes the BRIEF as its first positional, so an existing task is addressed with --task;
+  # build and release take the task id as the first positional
+  if [ "$stage" = task ]; then
+    PROMPT="/harness:task --task $TASK_ID --unattended"
+  else
+    PROMPT="/harness:$stage $TASK_ID --unattended"
+  fi
+  if [ "$stage" = build ] && [ -n "$FROM_WAVE" ]; then PROMPT="$PROMPT --from-wave $FROM_WAVE"; fi
+  CMD=(claude -p "$PROMPT")
+  if [ -n "$PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$PLUGIN_DIR"; fi
+  CMD[${#CMD[@]}]=--model
+  CMD[${#CMD[@]}]="$(stage_model "$stage")"
+  rc_add_dir_args "$PLUGIN_ROOT"
+  CMD[${#CMD[@]}]=--permission-prompts
+  CMD[${#CMD[@]}]=none
+  CMD[${#CMD[@]}]=--allowedTools
+  CMD[${#CMD[@]}]="$RC_ALLOWED"
+  CMD[${#CMD[@]}]=--disallowedTools
+  CMD[${#CMD[@]}]="$RC_DENIED"
+  if [ -n "$PERM_MODE" ]; then CMD[${#CMD[@]}]=--permission-mode; CMD[${#CMD[@]}]="$PERM_MODE"; fi
+  RESUME_APPLIES=no
+  if [ "$RESUME" = yes ] && [ "$RESUME_USED" = no ] && [ "$RESUME_STAGE" = "$stage" ]; then
+    RESUME_APPLIES=yes
+    CMD[${#CMD[@]}]=--resume
+    CMD[${#CMD[@]}]="$RESUME_SID"
+  fi
+  CMD[${#CMD[@]}]=--output-format
+  CMD[${#CMD[@]}]=stream-json
+  CMD[${#CMD[@]}]=--verbose
+}
+
+# ---------------------------------------------------------------- the failed-task rule (decision D-3)
+
+failed_report() {
+  local phase
+  phase="$(jq -r '[(.phases // {}) | to_entries[] | select(.value.status == "failed" or .value.status == "fail") | .key][0] // "unknown"' "$STATE" 2>/dev/null || true)"
+  [ -n "$phase" ] || phase=unknown
+  printf 'task %s has status failed (failing phase: %s); the driver never resumes a failed task. Resuming is an owner action: harness-state set with status=executing and a decision entry, then rerun.' "$TASK_ID" "$phase"
+}
+task_is_failed() { [ -f "$STATE" ] && [ "$(state_get status)" = failed ]; }
+
+# ---------------------------------------------------------------- dry run (prints, creates nothing)
+
+if [ "$DRY" = yes ] && [ -z "$SIM" ]; then
+  if task_is_failed; then
+    echo "PLAN refused: $(failed_report)"
+    exit 1
+  fi
+  echo "PLAN task=$TASK_ID profile=$PROFILE stages=$STAGES_CSV"
+  if [ -n "$MAX_USD" ]; then
+    echo "PLAN cap: max_usd=$MAX_USD"
+  elif [ "$ALLOW_UNBUDGETED" = yes ]; then
+    echo "PLAN cap: unbudgeted (--allow-unbudgeted)"
+  else
+    echo "PLAN cap: none; a real run refuses to start without --max-usd, HARNESS_MAX_USD_PER_RUN or --allow-unbudgeted"
+  fi
+  echo "PLAN add-dir: $PLUGIN_ROOT"
+  echo "PLAN allowed: $RC_ALLOWED"
+  echo "PLAN denied: $RC_DENIED"
+  if [ "$METER" = yes ]; then
+    echo "PLAN metering: harness-verify budget-take $B_DIR --key $B_KEY --file $B_FILE before every claude launch (stage, retry, relaunch, probe)"
+  else
+    echo "PLAN metering: none"
+  fi
+  for s in "${STAGE_LIST[@]}"; do
+    if stage_done "$s"; then
+      echo "PLAN $s: done, skipped"
+    else
+      build_cmd "$s"
+      printf 'PLAN %s: model=%s cmd:' "$s" "$(stage_model "$s")"
+      printf ' %q' "${CMD[@]}"
+      printf '\n'
+    fi
+  done
+  exit 0
+fi
+
+# ---------------------------------------------------------------- one driver per task
+
+if [ "${HARNESS_RUN_LOCKED:-}" != 1 ] && [ -z "$SIM" ]; then
+  lrc=0
+  HARNESS_RUN_LOCKED=1 "$PBIN/harness-lock" driver --timeout 1 --scope "dir:$TASK_DIR/execution/locks" -- "$SELF" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} || lrc=$?
+  if [ "$lrc" = 75 ]; then
+    echo "harness-run: another driver is already running for $TASK_ID" >&2
+    exit 1
+  fi
+  exit "$lrc"
+fi
+
+mkdir -p "$UD"
+
+# ---------------------------------------------------------------- simulations (status files only)
+
+case "$SIM" in
+  auth-expired) rc_finish_auth research "simulated authentication failure" ;;
+  usage-limit)
+    rc_status_write WAITING-USAGE-LIMIT research "simulated usage limit" \
+      "resume_after: $(h_iso_from_epoch $(($(rc_now) + 3600)))" \
+      "limit_line: You've hit your session limit · resets (simulated)"
+    exit 0
+    ;;
+  parked) rc_park_append research "simulated park"; rc_finish_parked research "simulated park" ;;
+  failed) rc_finish_failed research "simulated failure" ;;
+esac
+
+# ---------------------------------------------------------------- real run
+
+if [ -e "$UD/STOP" ]; then
+  echo "harness-run: STOP file present, refusing to start" >&2
+  exit 20
+fi
+if task_is_failed; then
+  rc_finish_failed preflight "$(failed_report)"
+fi
+if ! h_have claude; then die2 "claude is not on PATH"; fi
+if [ "$METER" = yes ] && [ ! -x "$PBIN/harness-verify" ]; then die2 "harness-verify is missing, metering cannot run"; fi
+
+export CLAUDE_CODE_RETRY_WATCHDOG=1
+export CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS=900000
+export FLOW_TASK_DIR="$TASK_DIR"
+rm -f "$UD/NEEDS-OWNER" "$UD/stopfailure-auth.marker" "$UD/stopfailure-limit.marker"
+
+rc_log "driver start, task $TASK_ID, profile $PROFILE, stages $STAGES_CSV"
+
+RUN_USD="0"
+END_REASON=""
+INIT_OK=0
+STAGE_RC=0
+PROBE_CLASS=""
+PROBE_LINE=""
+
+check_stop() {
+  if [ -e "$UD/STOP" ]; then rc_finish_parked "${1:-driver}" "STOP file present"; fi
+}
+
+# sleep_for SECONDS STAGE: 60 s slices, STOP check, heartbeat at least every 5 minutes.
+sleep_for() {
+  local left="$1" step hb=0
+  while [ "$left" -gt 0 ]; do
+    check_stop "$2"
+    step=60
+    if [ "$left" -lt 60 ]; then step="$left"; fi
+    sleep "$step"
+    left=$((left - step))
+    hb=$((hb + step))
+    if [ "$hb" -ge 240 ]; then
+      if [ -f "$UD/STATUS.md" ]; then touch "$UD/STATUS.md"; fi
+      hb=0
+    fi
+  done
+}
+
+# terminate PID [FIRST]: FIRST (default INT), then TERM, then KILL, each followed by a grace period.
+terminate() {
+  local pid="$1" first="${2:-INT}" s i
+  for s in "$first" TERM KILL; do
+    kill -"$s" "$pid" 2>/dev/null || return 0
+    i=0
+    while [ "$i" -lt "$KILL_GRACE" ]; do
+      kill -0 "$pid" 2>/dev/null || return 0
+      sleep 1
+      i=$((i + 1))
+    done
+  done
+  return 0
+}
+
+# meter_take STAGE WHAT: the live-budget gate in front of every claude launch.
+meter_take() {
+  local line=""
+  if [ "$METER" != yes ]; then return 0; fi
+  if line="$(rc_meter_take "$B_DIR" "$B_KEY" "$B_FILE")"; then
+    rc_log "budget-take for $2: $line"
+    return 0
+  fi
+  rc_log "budget-take refused for $2: $line"
+  rc_finish_failed "$1" "live budget exhausted ($2 not launched): $line"
+}
+
+# account_cost STAGE FILE
+account_cost() {
+  local cost sid
+  cost="$(rc_result_cost "$2")"
+  if [ -z "$cost" ]; then return 0; fi
+  sid="$(rc_session_id "$2")"
+  RUN_USD="$(rc_usd_add "$RUN_USD" "$cost")"
+  rc_usage_append "$USAGE_TSV" "$TASK_ID" "$1" "$sid" "$cost"
+  rc_log "cost of $1: $cost USD, run total $RUN_USD"
+}
+
+check_cap() {
+  if [ -n "$MAX_USD" ] && rc_usd_ge "$RUN_USD" "$MAX_USD"; then
+    rc_finish_failed "$1" "USD cap reached: spent $RUN_USD of $MAX_USD (--max-usd or HARNESS_MAX_USD_PER_RUN)"
+  fi
+}
+
+# check_init FILE STAGE [PID]: the plugin-load assertion on the first system/init event.
+check_init() {
+  local ic=0 cause sid
+  cause="$(rc_init_check "$1")" || ic=$?
+  case "$ic" in
+    0)
+      INIT_OK=1
+      sid="$(rc_session_id "$1")"
+      if [ -n "$sid" ]; then rc_session_write "$2" "$sid"; fi
+      ;;
+    1) ;;
+    *)
+      if [ -n "${3:-}" ]; then
+        terminate "$3" TERM
+        wait "$3" 2>/dev/null || true
+      fi
+      rc_finish_failed "$2" "$cause"
+      ;;
+  esac
+}
+
+# waves.json helpers for the per-wave deadline
+waves_done() {
+  local n
+  n="$(state_get phases.execution.waves_done)"
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  echo "$n"
+}
+wave_budget_min() {
+  local f="$TASK_DIR/plan/waves.json" b
+  [ -f "$f" ] || return 0
+  b="$(jq -r --argjson i "$1" '[.waves[]? | select(.id == $i) | .time_budget_min][0] // empty' "$f" 2>/dev/null || true)"
+  case "$b" in '' | *[!0-9]*) return 0 ;; esac
+  echo "$b"
+}
+
+# launch_stage STAGE: runs the stage in a fresh process and watches it; sets STAGE_RC and END_REASON.
+launch_stage() {
+  local stage="$1" out err pid now start last tmo hb=0 stopping=0 res_seen=0 res_polls=0
+  local wave_idx="" wave_start=0 wave_budget="" cur
+  out="$UD/$stage.stdout.jsonl"
+  err="$UD/$stage.stderr.txt"
+  build_cmd "$stage"
+  if [ "$RESUME_APPLIES" = yes ]; then RESUME_USED=yes; fi
+  rm -f "$UD/stopfailure-auth.marker" "$UD/stopfailure-limit.marker"
+  rc_status_write RUNNING "$stage" "stage running"
+  rc_log "launch stage $stage"
+  tmo="$(stage_timeout "$stage")"
+  start="$(rc_now)"
+  END_REASON=""
+  INIT_OK=0
+  if [ "$stage" = build ]; then
+    wave_idx="$(waves_done)"
+    wave_start="$start"
+    wave_budget="$(wave_budget_min "$wave_idx")"
+  fi
+  (cd "$ROOT" && exec "${CMD[@]}") >"$out" 2>"$err" </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$POLL_S"
+    kill -0 "$pid" 2>/dev/null || break
+    now="$(rc_now)"
+    hb=$((hb + POLL_S))
+    if [ "$hb" -ge 240 ]; then
+      rc_status_write RUNNING "$stage" "stage running"
+      hb=0
+    fi
+    if [ "$stopping" = 0 ] && [ -e "$UD/STOP" ]; then
+      stopping=1
+      END_REASON=stop
+      rc_log "STOP requested, interrupting stage $stage"
+      terminate "$pid" INT
+      continue
+    fi
+    if [ "$INIT_OK" = 0 ]; then check_init "$out" "$stage" "$pid"; fi
+    if [ "$stopping" = 0 ] && [ "$res_seen" = 0 ] && rc_has_result "$out"; then res_seen=1; fi
+    if [ "$stopping" = 0 ] && [ "$res_seen" = 1 ]; then
+      res_polls=$((res_polls + 1))
+      if [ $((res_polls * POLL_S)) -ge "$RESULT_GRACE" ]; then
+        stopping=1
+        END_REASON=result-linger
+        rc_log "stage $stage kept running after its result event, terminating"
+        terminate "$pid" TERM
+        continue
+      fi
+    fi
+    if [ "$stopping" = 0 ]; then
+      last="$(h_mtime "$out" 2>/dev/null || echo "$now")"
+      if [ $((now - last)) -gt $((STUCK_MINUTES * 60)) ]; then
+        stopping=1
+        END_REASON=stuck
+        rc_log "stream silent for $STUCK_MINUTES minutes, interrupting stage $stage"
+        terminate "$pid" INT
+        continue
+      fi
+    fi
+    if [ "$stopping" = 0 ] && [ "$tmo" -gt 0 ] && [ $((now - start)) -gt "$tmo" ]; then
+      stopping=1
+      END_REASON=stage-timeout
+      rc_log "stage timeout of $tmo seconds reached, interrupting stage $stage"
+      terminate "$pid" INT
+      continue
+    fi
+    if [ "$stopping" = 0 ] && [ "$stage" = build ]; then
+      cur="$(waves_done)"
+      if [ "$cur" != "$wave_idx" ]; then
+        wave_idx="$cur"
+        wave_start="$now"
+        wave_budget="$(wave_budget_min "$wave_idx")"
+      fi
+      if [ -n "$wave_budget" ] && [ "$wave_budget" -gt 0 ] && [ $((now - wave_start)) -gt $((wave_budget * 60)) ]; then
+        stopping=1
+        END_REASON="wave-deadline:$wave_idx:$wave_budget"
+        rc_log "wave $wave_idx exceeded time_budget_min $wave_budget, interrupting stage $stage"
+        terminate "$pid" INT
+        continue
+      fi
+    fi
+  done
+  STAGE_RC=0
+  wait "$pid" || STAGE_RC=$?
+  if [ "$INIT_OK" = 0 ]; then check_init "$out" "$stage"; fi
+}
+
+# probe_claude: a minimal metered call after a usage-limit wait; sets PROBE_CLASS and PROBE_LINE.
+probe_claude() {
+  local rc=0 done_=no
+  meter_take preflight "post-wait probe"
+  h_timeout 120 claude -p "Reply with OK" --model haiku --output-format stream-json --verbose \
+    >"$UD/probe.stdout.jsonl" 2>"$UD/probe.stderr.txt" </dev/null || rc=$?
+  if [ "$rc" = 0 ]; then done_=yes; fi
+  PROBE_CLASS="$(rc_classify "$UD/probe.stdout.jsonl" "$UD/probe.stderr.txt" "$rc" "$done_" no)"
+  PROBE_LINE="$(rc_limit_line "$UD/probe.stdout.jsonl" "$UD/probe.stderr.txt")"
+  account_cost probe "$UD/probe.stdout.jsonl"
+  rc_log "probe result: $PROBE_CLASS"
+}
+
+# login_check: `claude auth status` is a local check, not a model call.
+login_check() {
+  local out rc=0 text
+  out="$(h_timeout 60 claude auth status 2>"$UD/auth.stderr.txt" </dev/null)" || rc=$?
+  text="$out
+$(cat "$UD/auth.stderr.txt" 2>/dev/null || true)"
+  if rc_has_auth_text "$text" || printf '%s' "$out" | jq -e '.loggedIn == false' >/dev/null 2>&1; then
+    rc_finish_auth preflight "login check reports that no valid login exists"
+  fi
+  rc_log "login check: exit $rc"
+}
+
+LIMIT_STARTED=0
+wait_usage_limit() {
+  local stage="$1" line="$2" idx=0 use_backoff=no iso resume now_s max_h mins
+  local backoff=(5 10 20 40 60)
+  max_h="$(printf '%s' "$RESOLVED" | jq -r '.usage_limit_max_wait_hours // empty')"
+  max_h="${max_h%%.*}"
+  case "$max_h" in *[!0-9]*) max_h="" ;; esac
+  if [ "$LIMIT_STARTED" = 0 ]; then LIMIT_STARTED="$(rc_now)"; fi
+  while true; do
+    now_s="$(rc_now)"
+    if [ "$use_backoff" = no ] && iso="$(rc_parse_reset "$line" "$now_s" 2>/dev/null)"; then
+      resume="$(h_epoch_from_iso "$iso")"
+    else
+      mins="${backoff[$idx]}"
+      resume=$((now_s + mins * 60))
+      if [ "$idx" -lt 4 ]; then idx=$((idx + 1)); fi
+    fi
+    if [ -n "$max_h" ] && [ $((resume - LIMIT_STARTED)) -gt $((max_h * 3600)) ]; then
+      rc_park_append "$stage" "usage limit wait exceeds usage_limit_max_wait_hours ($max_h)"
+      rc_finish_parked "$stage" "usage limit wait exceeded the owner maximum"
+    fi
+    rc_status_write WAITING-USAGE-LIMIT "$stage" "usage limit" \
+      "resume_after: $(h_iso_from_epoch "$resume")" "limit_line: $line"
+    rc_log "waiting for usage limit until $(h_iso_from_epoch "$resume")"
+    if [ "$resume" -gt "$now_s" ]; then sleep_for $((resume - now_s)) "$stage"; fi
+    probe_claude
+    case "$PROBE_CLASS" in
+      ok)
+        LIMIT_STARTED=0
+        return 0
+        ;;
+      usage-limit)
+        use_backoff=yes
+        if [ -n "$PROBE_LINE" ]; then line="$PROBE_LINE"; fi
+        ;;
+      auth-expired) rc_finish_auth "$stage" "login expired while waiting for the usage limit" ;;
+      *)
+        LIMIT_STARTED=0
+        return 0
+        ;;
+    esac
+  done
+}
+
+# preflight_stage STAGE: harness-preflight of the stage, run before every launch; non-zero stops the driver.
+preflight_stage() {
+  local pf prc=0 msg
+  case "$1" in
+    task) pf=prepare ;;
+    build) pf=build ;;
+    release) pf=release ;;
+  esac
+  "$PBIN/harness-preflight" --stage "$pf" --task "$TASK_ID" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" \
+    >"$UD/preflight.stdout.txt" 2>"$UD/preflight.stderr.txt" </dev/null || prc=$?
+  if [ "$prc" != 0 ]; then
+    msg="$(head -n 1 "$UD/preflight.stderr.txt" 2>/dev/null || true)"
+    rc_finish_failed "$1" "preflight refused stage $1 (exit $prc): $msg"
+  fi
+}
+
+login_check
+
+# ---------------------------------------------------------------- the stage loop
+
+for stage in "${STAGE_LIST[@]}"; do
+  if stage_done "$stage"; then continue; fi
+  attempt=0
+  while true; do
+    check_stop "$stage"
+    check_cap "$stage"
+    preflight_stage "$stage"
+    size_before="$(rc_fsize "$UD/PARKED.md")"
+    meter_take "$stage" "stage $stage launch"
+    launch_stage "$stage"
+    account_cost "$stage" "$UD/$stage.stdout.jsonl"
+    if [ "$END_REASON" = stop ]; then check_stop "$stage"; fi
+    size_after="$(rc_fsize "$UD/PARKED.md")"
+    grew=no
+    if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
+    pd=no
+    if stage_done "$stage"; then pd=yes; fi
+    case "$END_REASON" in
+      wave-deadline:*)
+        rest="${END_REASON#wave-deadline:}"
+        rc_park_append "$stage" "wave ${rest%%:*} exceeded time_budget_min ${rest##*:}"
+        rc_finish_parked "$stage" "wave ${rest%%:*} exceeded time_budget_min ${rest##*:}; the stage was stopped"
+        ;;
+    esac
+    class="$(rc_classify "$UD/$stage.stdout.jsonl" "$UD/$stage.stderr.txt" "$STAGE_RC" "$pd" "$grew" "$UD/stopfailure-auth.marker")"
+    rc_log "stage $stage ended: exit $STAGE_RC, class $class${END_REASON:+, reason $END_REASON}"
+    case "$class" in
+      ok) break ;;
+      parked) rc_finish_parked "$stage" "stage parked, see PARKED.md" ;;
+      auth-expired) rc_finish_auth "$stage" "authentication failure reported by the stage" ;;
+      usage-limit)
+        line="$(rc_limit_line "$UD/$stage.stdout.jsonl" "$UD/$stage.stderr.txt")"
+        wait_usage_limit "$stage" "$line"
+        ;;
+      *)
+        attempt=$((attempt + 1))
+        if [ "$attempt" -gt "$RETRY_BUDGET" ]; then
+          rc_finish_failed "$stage" "retry budget exhausted after $class${END_REASON:+ ($END_REASON)}"
+        fi
+        rc_status_write RUNNING "$stage" "retry $attempt of $RETRY_BUDGET after $class"
+        sleep_for $((60 * (1 << (attempt - 1)))) "$stage"
+        ;;
+    esac
+  done
+done
+
+rc_finish_done

@@ -1,0 +1,701 @@
+#!/usr/bin/env bash
+# harness-state: the only writer of a task's state.json, plus task id allocation.
+set -euo pipefail
+#
+#   harness-state init <task_dir> --task-id ID --isolation worktree|in-place [--branch B] [--worktree W]
+#   harness-state get <task_dir> <key>
+#   harness-state set <task_dir> <key>=V | <key>+=V | <key>?=V ... [--stage S] [--plugin-root R | --ladder FILE]
+#   harness-state step <task_dir> <step-id> done|skipped|deferred [--reason R] --stage S [--plugin-root R | --ladder FILE]
+#   harness-state check [<task_dir>] [--tasks-dir D] [--stale-hours N]
+#   harness-state decisions <task_dir> [--threshold N]
+#   harness-state prune --scratch <task_dir> [--apply] [--min-bytes N]
+#   harness-state alloc <tasks_dir> --slug S [--prefix P] [--number N]
+#
+# Keys are dotted paths. Values are parsed as JSON when valid, else kept as strings.
+# Writes are atomic (temp file plus rename) and serialised by a mkdir lock next to the file.
+# Moves of `status` and `phases.<name>.status` need --stage and are checked against the
+# `transitions` table of ladder.json (--ladder, else --plugin-root, else this script's plugin).
+# Exit codes: 0 ok, 1 check found problems or a lock was not obtained, 2 usage, 3 missing, 4 illegal.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+self_root="$(cd "$here/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$self_root/lib/portable.sh"
+if ! h_have python3; then
+  echo "harness-state: python3 is required" >&2
+  exit 2
+fi
+
+HS_SELF_ROOT="$self_root" exec python3 -I - "$@" <<'PY'
+import datetime
+import json
+import os
+import re
+import sys
+import time
+
+TASK_ID_RE = re.compile(r"^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$")
+STATUS_KEY_RE = re.compile(r"^phases\.[A-Za-z0-9_-]+\.status$")
+EXPR_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)(\+=|\?=|=)(.*)$", re.S)
+STEP_STATUSES = ("done", "skipped", "deferred")
+OPEN_PHASE = ("in_progress", "failed", "fail")
+COUNTER_NAMES = ("plan_critique_rounds", "spec_agent_iterations", "decisions", "live_attempts")
+LOCK_STALE_S = 120
+LOCK_WAIT_S = 30
+DEFAULT_SCRATCH_MIN = 50 * 1024 * 1024
+DEFAULT_STALE_HOURS = 12.0
+DEFAULT_DECISION_THRESHOLD = 10
+
+USAGE = """usage: harness-state <command> ...
+  init <task_dir> --task-id ID --isolation worktree|in-place [--branch B] [--worktree W]
+  get <task_dir> <key>
+  set <task_dir> <key>=V|<key>+=V|<key>?=V ... [--stage S] [--plugin-root R | --ladder FILE]
+  step <task_dir> <step-id> done|skipped|deferred [--reason R] --stage S [--plugin-root R | --ladder FILE]
+  check [<task_dir>] [--tasks-dir D] [--stale-hours N]
+  decisions <task_dir> [--threshold N]
+  prune --scratch <task_dir> [--apply] [--min-bytes N]
+  alloc <tasks_dir> --slug S [--prefix P] [--number N]"""
+
+
+def die(code, msg):
+    sys.stderr.write("harness-state: %s\n" % msg)
+    sys.exit(code)
+
+
+def usage(msg=None):
+    if msg:
+        sys.stderr.write("harness-state: %s\n" % msg)
+    sys.stderr.write(USAGE + "\n")
+    sys.exit(2)
+
+
+def now_epoch():
+    fake = os.environ.get("HARNESS_FAKE_NOW", "")
+    if fake:
+        if not fake.isdigit():
+            die(2, "HARNESS_FAKE_NOW must be an integer")
+        return int(fake)
+    return int(time.time())
+
+
+def iso(ts):
+    t = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_args(argv, valued, flags):
+    opts = {}
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in valued:
+            if i + 1 >= len(argv):
+                usage("option %s needs a value" % a)
+            opts[a] = argv[i + 1]
+            i += 2
+            continue
+        if a in flags:
+            opts[a] = True
+            i += 1
+            continue
+        if a == "--":
+            pos.extend(argv[i + 1:])
+            break
+        if a.startswith("--"):
+            usage("unknown option %s" % a)
+        pos.append(a)
+        i += 1
+    return opts, pos
+
+
+class Lock(object):
+    """mkdir lock: atomic on every filesystem the harness runs on, no flock needed."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        deadline = time.time() + LOCK_WAIT_S
+        while True:
+            try:
+                os.mkdir(self.path)
+                return self
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(self.path).st_mtime
+                except OSError:
+                    continue
+                if age > LOCK_STALE_S:
+                    try:
+                        os.rmdir(self.path)
+                    except OSError:
+                        pass
+                    continue
+                if time.time() > deadline:
+                    die(1, "could not obtain lock %s" % self.path)
+                time.sleep(0.02)
+            except OSError as e:
+                die(1, "cannot create lock %s: %s" % (self.path, e))
+
+    def __exit__(self, *exc):
+        try:
+            os.rmdir(self.path)
+        except OSError:
+            pass
+        return False
+
+
+def state_path(task_dir):
+    return os.path.join(task_dir, "state.json")
+
+
+def load_state(task_dir):
+    p = state_path(task_dir)
+    if not os.path.isfile(p):
+        die(3, "no state.json in %s" % task_dir)
+    with open(p, "rb") as fh:
+        raw = fh.read().decode("utf-8")
+    try:
+        obj = json.loads(raw)
+    except ValueError as e:
+        die(2, "state.json is not valid JSON: %s" % e)
+    if not isinstance(obj, dict):
+        die(2, "state.json is not a JSON object")
+    return obj, raw
+
+
+def dump_state(obj, raw):
+    ascii_only = True
+    if raw is not None:
+        ascii_only = all(ord(c) < 128 for c in raw)
+    text = json.dumps(obj, indent=2, sort_keys=False, ensure_ascii=ascii_only)
+    if raw is None or raw.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def write_state(task_dir, obj, raw):
+    p = state_path(task_dir)
+    tmp = "%s.tmp.%d" % (p, os.getpid())
+    with open(tmp, "wb") as fh:
+        fh.write(dump_state(obj, raw).encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+
+
+def lock_for(task_dir):
+    return Lock(os.path.join(task_dir, ".state.lock"))
+
+
+def split_key(key):
+    parts = key.split(".")
+    if "" in parts:
+        die(2, "bad key: %r" % key)
+    return parts
+
+
+def walk(node, parts):
+    """Resolve a dotted key against nested dicts. Step ids contain dots, so the longest
+    existing key wins at every level. Returns (resolved_keys, remaining_parts, current_node)."""
+    keys = []
+    rest = list(parts)
+    cur = node
+    while rest:
+        if not isinstance(cur, dict):
+            break
+        hit = None
+        for i in range(len(rest), 0, -1):
+            k = ".".join(rest[:i])
+            if k in cur and (i == len(rest) or isinstance(cur[k], dict)):
+                hit = (k, i)
+                break
+        if hit is None:
+            break
+        cur = cur[hit[0]]
+        keys.append(hit[0])
+        rest = rest[hit[1]:]
+    return keys, rest, cur
+
+
+def get_value(state, key):
+    keys, rest, cur = walk(state, split_key(key))
+    if rest:
+        return False, None
+    return True, cur
+
+
+def set_value(state, key, value):
+    keys, rest, cur = walk(state, split_key(key))
+    if not rest:
+        parent = state
+        for k in keys[:-1]:
+            parent = parent[k]
+        parent[keys[-1]] = value
+        return
+    if not isinstance(cur, dict):
+        die(2, "cannot set %s: %s is not an object" % (key, ".".join(keys)))
+    for seg in rest[:-1]:
+        nxt = {}
+        cur[seg] = nxt
+        cur = nxt
+    cur[rest[-1]] = value
+
+
+def reject_constant(name):
+    raise ValueError(name)
+
+
+def parse_value(text):
+    try:
+        return json.loads(text, parse_constant=reject_constant)
+    except ValueError:
+        return text
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def render(v):
+    if isinstance(v, str):
+        return v
+    return json.dumps(v, ensure_ascii=False)
+
+
+def load_ladder(opts):
+    p = opts.get("--ladder")
+    if not p:
+        root = opts.get("--plugin-root") or os.environ.get("HS_SELF_ROOT", "")
+        p = os.path.join(root, "ladder", "ladder.json")
+    if not os.path.isfile(p):
+        die(3, "ladder.json not found: %s" % p)
+    try:
+        with open(p, "rb") as fh:
+            lad = json.loads(fh.read().decode("utf-8"))
+    except ValueError as e:
+        die(2, "ladder.json is not valid JSON: %s" % e)
+    if not isinstance(lad, dict):
+        die(2, "ladder.json is not a JSON object")
+    return lad
+
+
+def is_status_key(key):
+    return key == "status" or bool(STATUS_KEY_RE.match(key))
+
+
+def check_transition(ladder, state, key, frm, to, stage, call_keys):
+    table = (ladder.get("transitions") or {}).get(key)
+    if table is None:
+        die(4, "illegal transition: no transition table for key %s (from=%s to=%s stage=%s)"
+            % (key, frm, to, stage))
+    if frm == to:
+        return
+    first_problem = None
+    for e in table:
+        if e.get("to") != to:
+            continue
+        if e.get("stage") not in (stage, "*"):
+            continue
+        ef = e.get("from")
+        if ef != "*" and ef != frm:
+            continue
+        problem = None
+        for rk in e.get("requires_keys") or []:
+            present, val = get_value(state, rk)
+            if not present or val is None:
+                problem = "illegal transition: key=%s from=%s to=%s stage=%s requires key %s, which is not set" % (
+                    key, frm, to, stage, rk)
+                break
+        if problem is None:
+            for fk in e.get("forbid") or []:
+                if fk in call_keys:
+                    problem = "illegal transition: key=%s from=%s to=%s stage=%s must not be combined with a write to %s" % (
+                        key, frm, to, stage, fk)
+                    break
+        if problem is None:
+            return
+        if first_problem is None:
+            first_problem = problem
+    if first_problem is not None:
+        die(4, first_problem)
+    die(4, "illegal transition: key=%s from=%s to=%s stage=%s" % (key, frm, to, stage))
+
+
+def parse_expr(arg):
+    m = EXPR_RE.match(arg)
+    if not m:
+        usage("bad expression %r (want key=value, key+=value or key?=value)" % arg)
+    key, op, val = m.group(1), m.group(2), m.group(3)
+    split_key(key)
+    return key, op, parse_value(val)
+
+
+def cmd_set(argv):
+    opts, pos = parse_args(argv, ("--stage", "--plugin-root", "--ladder"), ())
+    if len(pos) < 2:
+        usage("set needs a task dir and at least one expression")
+    task_dir = pos[0]
+    exprs = [parse_expr(a) for a in pos[1:]]
+    call_keys = set(k for k, _, _ in exprs)
+    ladder = None
+    with lock_for(task_dir):
+        state, raw = load_state(task_dir)
+        for key, op, val in exprs:
+            present, cur = get_value(state, key)
+            if op == "?=" and present:
+                continue
+            if op == "+=":
+                if is_status_key(key):
+                    usage("+= is not allowed on %s" % key)
+                if not present:
+                    new = val if is_number(val) else [val]
+                elif isinstance(cur, list):
+                    new = cur + [val]
+                elif is_number(cur) and is_number(val):
+                    new = cur + val
+                else:
+                    die(2, "cannot += on %s: current value and operand do not fit" % key)
+            else:
+                new = val
+            if is_status_key(key):
+                stage = opts.get("--stage")
+                if not stage:
+                    usage("%s needs --stage <stage-id>" % key)
+                if ladder is None:
+                    ladder = load_ladder(opts)
+                check_transition(ladder, state, key, cur if present else None, new, stage, call_keys)
+            set_value(state, key, new)
+        write_state(task_dir, state, raw)
+    return 0
+
+
+def cmd_get(argv):
+    opts, pos = parse_args(argv, (), ())
+    if len(pos) != 2:
+        usage("get needs <task_dir> <key>")
+    state, _ = load_state(pos[0])
+    present, val = get_value(state, pos[1])
+    if not present:
+        sys.exit(3)
+    sys.stdout.write(render(val) + "\n")
+    return 0
+
+
+def cmd_init(argv):
+    opts, pos = parse_args(argv, ("--task-id", "--isolation", "--branch", "--worktree"), ())
+    if len(pos) != 1:
+        usage("init needs <task_dir>")
+    task_dir = pos[0]
+    tid = opts.get("--task-id", "")
+    iso_mode = opts.get("--isolation", "")
+    if not TASK_ID_RE.match(tid):
+        usage("--task-id must match ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$")
+    if iso_mode not in ("worktree", "in-place"):
+        usage("--isolation must be worktree or in-place")
+    branch = opts.get("--branch") or None
+    worktree = opts.get("--worktree") or None
+    if iso_mode == "in-place" and (branch or worktree):
+        usage("--branch and --worktree are null in in-place mode")
+    if not os.path.isdir(task_dir):
+        die(3, "task dir not found: %s" % task_dir)
+    counters = {}
+    for name in COUNTER_NAMES:
+        counters[name] = 0
+    state = {
+        "task_id": tid,
+        "created": iso(now_epoch()),
+        "status": "planning",
+        "isolation": iso_mode,
+        "branch": branch,
+        "worktree": worktree,
+        "phases": {},
+        "steps": {},
+        "counters": counters,
+    }
+    with lock_for(task_dir):
+        if os.path.exists(state_path(task_dir)):
+            die(4, "state.json already exists in %s; init never overwrites" % task_dir)
+        write_state(task_dir, state, None)
+    return 0
+
+
+def cmd_step(argv):
+    opts, pos = parse_args(argv, ("--reason", "--stage", "--plugin-root", "--ladder"), ())
+    if len(pos) != 3:
+        usage("step needs <task_dir> <step-id> done|skipped|deferred")
+    task_dir, sid, status = pos
+    if status not in STEP_STATUSES:
+        usage("step status must be done, skipped or deferred")
+    stage = opts.get("--stage")
+    if not stage:
+        usage("step needs --stage <stage-id>")
+    reason = opts.get("--reason")
+    if status in ("skipped", "deferred") and not reason:
+        usage("--reason is mandatory for %s" % status)
+    ladder = load_ladder(opts)
+    row = None
+    for s in ladder.get("steps") or []:
+        if s.get("id") == sid:
+            row = s
+            break
+    if row is None:
+        die(4, "refused step record: %s is not a step id of ladder.json" % sid)
+    if row.get("retired"):
+        die(4, "refused step record: %s is retired" % sid)
+    allowed = (row.get("stage"), row.get("runs_in"))
+    if stage not in [a for a in allowed if a]:
+        die(4, "refused step record: %s belongs to stage %s (runs in %s), not %s" % (
+            sid, row.get("stage"), row.get("runs_in") or row.get("stage"), stage))
+    skippable = row.get("skippable")
+    never = ((ladder.get("never_skip") or {}).get("steps")) or []
+    if status == "skipped":
+        if sid in never:
+            die(4, "refused step record: %s is a never-skip step" % sid)
+        if skippable in ("no", "defer"):
+            why = "is recorded as deferred, not skipped" if skippable == "defer" else "is skippable: no"
+            die(4, "refused step record: %s %s" % (sid, why))
+    if status == "deferred" and skippable != "defer":
+        die(4, "refused step record: %s is skippable: %s, only a skippable: defer step may be deferred" % (
+            sid, skippable))
+    record = {"status": status, "reason": reason or "", "stage": stage, "at": iso(now_epoch())}
+    with lock_for(task_dir):
+        state, raw = load_state(task_dir)
+        steps = state.get("steps")
+        if steps is None:
+            steps = {}
+            state["steps"] = steps
+        if not isinstance(steps, dict):
+            die(4, "state.json key steps is not an object")
+        steps[sid] = record
+        write_state(task_dir, state, raw)
+    return 0
+
+
+def phase_status(phases, name):
+    p = phases.get(name) if isinstance(phases, dict) else None
+    return p.get("status") if isinstance(p, dict) else None
+
+
+def inspect_state(state, task_dir, stale_s, now):
+    lines = []
+    if not isinstance(state, dict):
+        return ["INCONSISTENT: state.json is not an object"]
+    status = state.get("status")
+    phases = state.get("phases")
+    if not isinstance(phases, dict):
+        phases = {}
+    if not isinstance(status, str):
+        lines.append("INCONSISTENT: no top-level status")
+    open_phases = sorted(n for n in phases if phase_status(phases, n) in OPEN_PHASE)
+    steps = state.get("steps")
+    close = steps.get("release.close") if isinstance(steps, dict) else None
+    released = phase_status(phases, "flow_release") == "done" or (
+        isinstance(close, dict) and close.get("status") == "done")
+    if status == "done" and open_phases:
+        lines.append("INCONSISTENT: status is done but phase %s is %s" % (
+            open_phases[0], phase_status(phases, open_phases[0])))
+    if isinstance(status, str) and status != "done" and released:
+        lines.append("INCONSISTENT: release is closed but top-level status is %s" % status)
+    if status in ("planning", "planned") and phase_status(phases, "execution") in ("in_progress", "done"):
+        lines.append("INCONSISTENT: status is %s but phase execution is %s" % (
+            status, phase_status(phases, "execution")))
+    running = sorted(n for n in phases if phase_status(phases, n) == "in_progress")
+    if running:
+        try:
+            idle = now - os.stat(state_path(task_dir)).st_mtime
+        except OSError:
+            idle = 0
+        fresh = False
+        hb = os.path.join(task_dir, "execution", "unattended", "STATUS.md")
+        try:
+            fresh = (now - os.stat(hb).st_mtime) <= stale_s
+        except OSError:
+            fresh = False
+        if idle > stale_s and not fresh:
+            lines.append("STALE: phase %s in_progress, state.json idle %.1fh, no fresh unattended/STATUS.md" % (
+                ",".join(running), idle / 3600.0))
+    return lines
+
+
+def cmd_check(argv):
+    opts, pos = parse_args(argv, ("--tasks-dir", "--stale-hours"), ())
+    if len(pos) > 1:
+        usage("check takes at most one task dir")
+    try:
+        hours = float(opts.get("--stale-hours", DEFAULT_STALE_HOURS))
+    except ValueError:
+        usage("--stale-hours must be a number")
+    stale_s = hours * 3600.0
+    now = float(now_epoch())
+    dirs = []
+    if pos:
+        dirs.append(pos[0])
+    else:
+        base = opts.get("--tasks-dir") or ".tasks"
+        if not os.path.isdir(base):
+            die(3, "tasks dir not found: %s" % base)
+        for name in sorted(os.listdir(base)):
+            if name.startswith(("_", ".")):
+                continue
+            d = os.path.join(base, name)
+            if os.path.isfile(state_path(d)):
+                dirs.append(d)
+    problems = 0
+    for d in dirs:
+        name = os.path.basename(os.path.normpath(d))
+        try:
+            state, _ = load_state(d)
+        except SystemExit:
+            sys.stdout.write("INCONSISTENT %s: state.json missing or unreadable\n" % name)
+            problems += 1
+            continue
+        for line in inspect_state(state, d, stale_s, now):
+            kind, rest = line.split(":", 1)
+            sys.stdout.write("%s %s:%s\n" % (kind, name, rest))
+            problems += 1
+    if problems:
+        sys.exit(1)
+    sys.stdout.write("ok: %d task(s) checked\n" % len(dirs))
+    return 0
+
+
+def cmd_decisions(argv):
+    opts, pos = parse_args(argv, ("--threshold",), ())
+    if len(pos) != 1:
+        usage("decisions needs <task_dir>")
+    task_dir = pos[0]
+    if not os.path.isdir(task_dir):
+        die(3, "task dir not found: %s" % task_dir)
+    try:
+        threshold = int(opts.get("--threshold", DEFAULT_DECISION_THRESHOLD))
+    except ValueError:
+        usage("--threshold must be an integer")
+    path = os.path.join(task_dir, "execution", "decisions.md")
+    seen = set()
+    if os.path.isfile(path):
+        pat = re.compile(r"^(?:#{1,6}\s+|[-*]\s+)\*{0,2}D-([0-9]+)\b")
+        with open(path, "rb") as fh:
+            for line in fh.read().decode("utf-8", "replace").splitlines():
+                m = pat.match(line)
+                if m:
+                    seen.add(int(m.group(1)))
+    count = len(seen)
+    sys.stdout.write("%d\n" % count)
+    if count >= threshold:
+        sys.stderr.write(
+            "harness-state: %d decisions reach the re-plan threshold %d; stop the wave loop and propose a delta to the owner\n"
+            % (count, threshold))
+        sys.exit(1)
+    return 0
+
+
+def cmd_prune(argv):
+    opts, pos = parse_args(argv, ("--min-bytes",), ("--scratch", "--apply"))
+    if not opts.get("--scratch") or len(pos) != 1:
+        usage("prune needs --scratch <task_dir>")
+    task_dir = pos[0]
+    if not os.path.isdir(task_dir):
+        die(3, "task dir not found: %s" % task_dir)
+    try:
+        min_bytes = int(opts.get("--min-bytes", DEFAULT_SCRATCH_MIN))
+    except ValueError:
+        usage("--min-bytes must be an integer")
+    scratch = os.path.join(task_dir, "execution", "scratch")
+    total = 0
+    big = []
+    if os.path.isdir(scratch):
+        for dirpath, dirnames, filenames in os.walk(scratch, followlinks=False):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if not os.path.isfile(p) or os.path.islink(p):
+                    continue
+                total += st.st_size
+                if st.st_size > min_bytes:
+                    big.append((st.st_size, p))
+    for size, p in big:
+        sys.stdout.write("big %d %s\n" % (size, os.path.relpath(p, scratch)))
+    sys.stdout.write("total %d\n" % total)
+    if opts.get("--apply"):
+        for size, p in big:
+            os.remove(p)
+            sys.stdout.write("removed %s\n" % os.path.relpath(p, scratch))
+    return 0
+
+
+def cmd_alloc(argv):
+    opts, pos = parse_args(argv, ("--prefix", "--slug", "--number"), ())
+    if len(pos) != 1:
+        usage("alloc needs <tasks_dir>")
+    prefix = opts.get("--prefix", "PERS")
+    slug = opts.get("--slug", "")
+    if not re.match(r"^[A-Za-z]+$", prefix):
+        usage("--prefix must be letters only")
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", slug):
+        usage("--slug must be lowercase kebab-case")
+    number = opts.get("--number")
+    if number is not None and not number.isdigit():
+        usage("--number must be a non-negative integer")
+    tasks_dir = pos[0]
+    os.makedirs(tasks_dir, exist_ok=True)
+    num_re = re.compile("^" + re.escape(prefix) + "-([0-9]+)-")
+    with Lock(os.path.join(tasks_dir, ".alloc.lock")):
+        used = set()
+        for name in os.listdir(tasks_dir):
+            m = num_re.match(name)
+            if m:
+                used.add(int(m.group(1)))
+        n = int(number) if number is not None else (max(used) + 1 if used else 1)
+        for _ in range(100000):
+            if n in used:
+                n += 1
+                continue
+            tid = "%s-%03d-%s" % (prefix, n, slug)
+            if not TASK_ID_RE.match(tid):
+                die(2, "assembled task id is invalid: %s" % tid)
+            try:
+                os.mkdir(os.path.join(tasks_dir, tid))
+            except FileExistsError:
+                n += 1
+                continue
+            if not TASK_ID_RE.match(tid):
+                die(2, "assembled task id is invalid: %s" % tid)
+            sys.stdout.write(tid + "\n")
+            return 0
+    die(1, "no free task number found")
+
+
+COMMANDS = {
+    "init": cmd_init,
+    "get": cmd_get,
+    "set": cmd_set,
+    "step": cmd_step,
+    "check": cmd_check,
+    "decisions": cmd_decisions,
+    "prune": cmd_prune,
+    "alloc": cmd_alloc,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+    fn = COMMANDS.get(argv[0])
+    if fn is None:
+        usage("unknown command %s" % argv[0])
+    try:
+        rc = fn(argv[1:])
+    except BrokenPipeError:
+        rc = 0
+    sys.exit(rc or 0)
+
+
+main(sys.argv[1:])
+PY

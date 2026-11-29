@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-preflight: the deterministic gate every stage command, the UserPromptExpansion hook and the
+# unattended driver run before any model reasoning. There is no skip flag; the only owner bypass is the
+# environment variable HARNESS_PREFLIGHT=off, which prints a loud line and writes a decision entry.
+#
+# Usage: harness-preflight --stage <prepare|research|spec|plan|build|release|any> [--task ID]
+#                          --plugin-root R [--cwd DIR] [--in-place] [--session-model M]
+#                          [--ensure-isolation] [--hook]
+# The only user-controlled value that ever reaches argv is a TASK_ID, validated against
+# ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$ before anything else is done with it (exit 11). There is no option that
+# takes free text.
+#
+# Checks, in order, stopping at the first failure with one cause line on stderr:
+#   1. project root (harness-root)                          exit 14
+#   2. a valid, fresh capability file (harness-doctor)      exit 10, names /harness:setup
+#   3. runtime profile (host or sbx) and its profile pack
+#   4. only with --task: the TASK_ID regex (exit 11), then the stage `requires` of the ladder and, when
+#      `audit_prev` is set, the CUMULATIVE step ledger audit of every earlier stage of the resolved
+#      profile (harness-ladder audit --through <previous stage>)    exit 12
+#   5. only with --task: isolation. Stage prepare with --ensure-isolation creates the task directory,
+#      the worktree .worktrees/<TASK_ID> (git repository with a commit) or records in-place, writes
+#      state.json and the prepare step records; every other stage validates the recorded worktree  exit 13
+#   6. drift warnings (plugin version differs from state, session model differs from the ladder tier);
+#      they never fail
+# Without --task the stage runs checks 1-3 only and prints an empty TASK_ID= (decision D-1: injection
+# lines carry no task id). Stage `any` with --task only needs the task's state.json. Stage `prepare`
+# with --task but without --ensure-isolation validates the id and creates nothing.
+# The ladder tier of a stage is the model of its first step whose tier is not haiku (haiku steps are
+# mechanical housekeeping); a session model whose name does not contain that tier gets a WARN.
+#
+# --hook reads one UserPromptExpansion JSON payload from stdin as data. Slash command harness:task maps
+# to stage prepare, harness:build to build, harness:release to release (a missing or malformed TASK_ID
+# for build or release, or a malformed --task value, blocks). Every other command exits 0 at once so
+# /harness:setup and /harness:doctor can create the capability file. In hook mode every failure and every
+# internal error exits 2 (the legacy guard pattern), and a successful run prints nothing on stdout.
+#
+# stdout (not in hook mode): HARNESS_ROOT=, TASK_ID=, TASK_DIR=, WORKTREE=, PROFILE=, LADDER_PROFILE=,
+# ISOLATION=, PLUGIN_VERSION=, LEDGER=, optional NOTE and WARN lines, then "--- PROFILE PACK ---" and the
+# content of <plugin-root>/profiles/<profile>.md.
+# Exit codes: 0 ok, 2 usage or hook block, 10 capabilities, 11 bad TASK_ID, 12 state precondition or
+# incomplete ledger, 13 isolation, 14 project root refused.
+# This script never reads the capability file itself (only through harness-doctor) and never writes
+# outside <root>/.tasks and the worktree.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+SELF_ROOT="$(cd "$here/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$SELF_ROOT/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/capabilities.sh
+. "$SELF_ROOT/lib/capabilities.sh"
+
+HOOK=0
+for a in "$@"; do
+  if [ "$a" = "--hook" ]; then HOOK=1; fi
+done
+if [ "$HOOK" = 1 ]; then
+  # Fail closed: any internal error, unreadable stdin or missing tool blocks instead of allowing.
+  set -E
+  trap 'exit 2' ERR
+  trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then exit 2; fi' EXIT
+fi
+
+TASK_RE='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
+
+usage() {
+  cat >&2 <<'EOF'
+usage: harness-preflight --stage <prepare|research|spec|plan|build|release|any> [--task ID] --plugin-root R
+                         [--cwd DIR] [--in-place] [--session-model M] [--ensure-isolation] [--hook]
+EOF
+}
+
+# fail <code> <message>: one cause line on stderr; hook mode always exits 2.
+fail() {
+  local code="$1"
+  shift
+  echo "harness-preflight: $*" >&2
+  if [ "$HOOK" = 1 ]; then exit 2; fi
+  exit "$code"
+}
+
+STAGE=""
+TASK=""
+PLUGIN_ROOT=""
+CWD_ARG=""
+IN_PLACE=0
+SESSION_MODEL=""
+ENSURE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stage | --task | --plugin-root | --cwd | --session-model)
+      if [ $# -lt 2 ]; then
+        usage
+        fail 2 "$1 needs a value"
+      fi
+      case "$1" in
+        --stage) STAGE="$2" ;;
+        --task) TASK="$2" ;;
+        --plugin-root) PLUGIN_ROOT="$2" ;;
+        --cwd) CWD_ARG="$2" ;;
+        --session-model) SESSION_MODEL="$2" ;;
+      esac
+      shift 2
+      ;;
+    --in-place)
+      IN_PLACE=1
+      shift
+      ;;
+    --ensure-isolation)
+      ENSURE=1
+      shift
+      ;;
+    --hook) shift ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      fail 2 "unknown argument: $1"
+      ;;
+  esac
+done
+
+[ -n "$PLUGIN_ROOT" ] || PLUGIN_ROOT="$SELF_ROOT"
+if [ ! -d "$PLUGIN_ROOT" ]; then fail 2 "plugin root is not a directory: $PLUGIN_ROOT"; fi
+PLUGIN_ROOT="$(h_realpath "$PLUGIN_ROOT")"
+
+valid_task() { # id
+  [[ "$1" =~ $TASK_RE ]]
+}
+
+# ---- hook payload: stage, task id and cwd come from the JSON as data -------------------------------
+IFS= read -r -d '' HOOK_PY <<'PY' || true
+import json
+import re
+import sys
+
+TASK_RE = re.compile(r"^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$")
+GATED = {"task": "prepare", "build": "build", "release": "release"}
+
+
+def block(msg):
+    sys.stderr.write("harness-preflight: " + msg + "\n")
+    sys.exit(2)
+
+
+try:
+    d = json.loads(sys.stdin.read())
+except ValueError:
+    block("hook payload is not valid JSON")
+if not isinstance(d, dict):
+    block("hook payload is not a JSON object")
+name = d.get("command_name")
+prompt = d.get("prompt")
+args = d.get("command_args")
+if not isinstance(name, str) or not name:
+    if not isinstance(prompt, str) or not prompt.startswith("/"):
+        block("hook payload names no slash command")
+    parts = prompt[1:].split(None, 1)
+    if not parts:
+        block("hook payload names no slash command")
+    name = parts[0]
+    if not isinstance(args, str):
+        args = parts[1] if len(parts) > 1 else ""
+if not isinstance(args, str):
+    if isinstance(prompt, str) and prompt.startswith("/"):
+        parts = prompt[1:].split(None, 1)
+        args = parts[1] if len(parts) > 1 else ""
+    else:
+        args = ""
+name = name.lstrip("/")
+if not name.startswith("harness:"):
+    print("ACTION=skip")
+    sys.exit(0)
+cmd = name[len("harness:"):]
+if cmd not in GATED:
+    print("ACTION=skip")
+    sys.exit(0)
+tokens = args.split()
+task = ""
+explicit = False
+for i, tok in enumerate(tokens):
+    if tok == "--task":
+        explicit = True
+        task = tokens[i + 1] if i + 1 < len(tokens) else ""
+        break
+    if tok.startswith("--task="):
+        explicit = True
+        task = tok[len("--task="):]
+        break
+if not explicit and tokens and TASK_RE.match(tokens[0]):
+    task = tokens[0]
+if explicit and not TASK_RE.match(task):
+    block("malformed --task value in the arguments of /harness:" + cmd)
+if cmd in ("build", "release") and not TASK_RE.match(task):
+    block("/harness:" + cmd + " needs a TASK_ID (missing or malformed)")
+cwd = d.get("cwd")
+print("ACTION=gate")
+print("STAGE=" + GATED[cmd])
+print("TASK=" + task)
+if isinstance(cwd, str) and cwd and "\n" not in cwd:
+    print("CWD=" + cwd)
+PY
+
+if [ "$HOOK" = 1 ]; then
+  hook_out="$(python3 -I -c "$HOOK_PY")" || exit 2
+  action=""
+  while IFS= read -r line; do
+    case "$line" in
+      ACTION=*) action="${line#ACTION=}" ;;
+      STAGE=*) STAGE="${line#STAGE=}" ;;
+      TASK=*) TASK="${line#TASK=}" ;;
+      CWD=*) if [ -z "$CWD_ARG" ]; then CWD_ARG="${line#CWD=}"; fi ;;
+    esac
+  done <<EOF
+$hook_out
+EOF
+  case "$action" in
+    skip) exit 0 ;;
+    gate) ;;
+    *) exit 2 ;;
+  esac
+  ENSURE=0
+fi
+
+case "$STAGE" in
+  prepare | research | spec | plan | build | release | any) ;;
+  "")
+    usage
+    fail 2 "--stage is required"
+    ;;
+  *)
+    usage
+    fail 2 "unknown stage: $STAGE"
+    ;;
+esac
+
+# The task id is validated before anything else is done with it.
+if [ -n "$TASK" ] && ! valid_task "$TASK"; then
+  fail 11 "TASK_ID does not match ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+\$ (the value is treated as data and was not used)"
+fi
+if [ "$ENSURE" = 1 ]; then
+  if [ "$STAGE" != prepare ] || [ -z "$TASK" ]; then
+    fail 2 "--ensure-isolation needs --stage prepare and --task"
+  fi
+fi
+
+# ---- check 1: project root ---------------------------------------------------------------------------
+CWD="${CWD_ARG:-$PWD}"
+root_args=(--cwd "$CWD")
+if [ "$ENSURE" = 1 ]; then root_args[${#root_args[@]}]=--ensure; fi
+rc=0
+ROOT="$("$SELF_ROOT/bin/harness-root" "${root_args[@]}")" || rc=$?
+if [ "$rc" -ne 0 ] || [ -z "$ROOT" ]; then
+  fail 14 "project root refused or not found (cwd: $CWD)"
+fi
+TASK_DIR=""
+if [ -n "$TASK" ]; then TASK_DIR="$ROOT/.tasks/$TASK"; fi
+
+PLUGIN_VERSION="$(cap_plugin_version "$PLUGIN_ROOT")"
+
+# ---- owner bypass --------------------------------------------------------------------------------------
+bypass_note() {
+  local td="$1" f n
+  [ -d "$td" ] || return 0
+  mkdir -p "$td/execution"
+  f="$td/execution/decisions.md"
+  n=0
+  if [ -f "$f" ]; then n="$(grep -c '^## D-' "$f" || true)"; fi
+  n=$((n + 1))
+  if [ ! -f "$f" ]; then printf '# Decisions (%s)\n' "${td##*/}" >"$f"; fi
+  printf '\n## D-%s - Preflight bypassed (HARNESS_PREFLIGHT=off)\n\n- Date: %s\n- Stage: %s\n- Effect: capability, state, ledger and isolation checks were skipped for this invocation by the owner.\n' \
+    "$n" "$(h_iso_from_epoch "$(h_epoch_now)")" "$STAGE" >>"$f"
+}
+
+if [ "${HARNESS_PREFLIGHT:-}" = "off" ]; then
+  loud="PREFLIGHT BYPASSED: HARNESS_PREFLIGHT=off; the capability, state, ledger and isolation checks were skipped"
+  bypass_note "$TASK_DIR"
+  if [ "$HOOK" = 1 ]; then
+    echo "$loud" >&2
+    exit 0
+  fi
+  echo "$loud"
+  echo "HARNESS_ROOT=$ROOT"
+  echo "TASK_ID=$TASK"
+  echo "TASK_DIR=$TASK_DIR"
+  exit 0
+fi
+
+# ---- check 2: capability file ---------------------------------------------------------------------------
+rc=0
+"$SELF_ROOT/bin/harness-doctor" --require --project-root "$ROOT" --plugin-root "$PLUGIN_ROOT" >/dev/null || rc=$?
+if [ "$rc" -ne 0 ]; then
+  fail 10 "the capability file is absent, stale, from another host or its tools changed; run /harness:setup"
+fi
+
+# ---- check 3: profile ---------------------------------------------------------------------------------------
+rc=0
+PROFILE="$("$SELF_ROOT/bin/harness-doctor" --profile --project-root "$ROOT" --plugin-root "$PLUGIN_ROOT" 2>/dev/null)" || rc=$?
+case "$PROFILE" in
+  host | sbx) ;;
+  *) fail 10 "could not resolve the runtime profile (got: ${PROFILE:-nothing}); run /harness:setup" ;;
+esac
+
+WARNS=""
+add_warn() { WARNS="$WARNS${WARNS:+
+}WARN $*"; }
+
+ISOLATION=""
+WORKTREE_PATH=""
+LADDER_PROFILE=""
+LEDGER=""
+NOTE=""
+
+state_get() { # key: prints the value, empty when absent or null
+  local v
+  v="$("$SELF_ROOT/bin/harness-state" get "$TASK_DIR" "$1" 2>/dev/null)" || return 1
+  [ "$v" != "null" ] || return 1
+  printf '%s\n' "$v"
+}
+
+# validate_isolation: sets ISOLATION and WORKTREE_PATH from the recorded state (exit 13 on a problem).
+validate_isolation() {
+  local iso wt
+  iso="$(state_get isolation)" || fail 13 "no isolation recorded in state.json of $TASK; run /harness:task so stage prepare records it"
+  case "$iso" in
+    worktree)
+      wt="$(state_get worktree)" || fail 13 "state.json records worktree isolation but no worktree path"
+      case "$wt" in
+        /*) ;;
+        *) wt="$ROOT/$wt" ;;
+      esac
+      [ -d "$wt" ] || fail 13 "the recorded worktree does not exist: $wt"
+      ISOLATION=worktree
+      WORKTREE_PATH="$wt"
+      ;;
+    in-place)
+      ISOLATION=in-place
+      WORKTREE_PATH="$ROOT"
+      ;;
+    *) fail 13 "unknown isolation value in state.json: $iso" ;;
+  esac
+}
+
+# ---- check 4: stage preconditions -----------------------------------------------------------------------------
+IFS= read -r -d '' REQ_PY <<'PY' || true
+import json
+import os
+import sys
+
+lad_path, task_dir, stage = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def stop(msg):
+    print(msg)
+    sys.exit(1)
+
+
+try:
+    with open(lad_path, "r", encoding="utf-8") as fh:
+        lad = json.load(fh)
+except (OSError, ValueError):
+    stop("cannot read the ladder at " + lad_path)
+row = None
+for s in lad.get("stages", []):
+    if s.get("id") == stage:
+        row = s
+if row is None:
+    stop("stage " + stage + " is not in the ladder")
+try:
+    with open(os.path.join(task_dir, "state.json"), "r", encoding="utf-8") as fh:
+        state = json.load(fh)
+except (OSError, ValueError):
+    stop("state.json is missing or unreadable in " + task_dir)
+if not isinstance(state, dict):
+    stop("state.json is not a JSON object")
+req = row.get("requires") or {}
+want = req.get("state") or {}
+allowed = want.get("status")
+if allowed and state.get("status") not in allowed:
+    stop("state status is %r, stage %s needs one of %s" % (state.get("status"), stage, ",".join(allowed)))
+for key in want.get("keys") or []:
+    cur = state
+    for part in key.split("."):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    if cur is None:
+        stop("state key " + key + " is not set")
+phases = state.get("phases") if isinstance(state.get("phases"), dict) else {}
+for name, val in (want.get("phases") or {}).items():
+    ph = phases.get(name)
+    cur = ph.get("status") if isinstance(ph, dict) else None
+    if cur != val:
+        stop("phase %s is %r, stage %s needs %r" % (name, cur, stage, val))
+for rel in req.get("files") or []:
+    if not os.path.exists(os.path.join(task_dir, rel)):
+        stop("required file is missing: " + rel)
+print("audit_prev=" + ("1" if req.get("audit_prev") else "0"))
+PY
+
+check_requires() {
+  local out rc=0 resolved prev audit_prev first line
+  if [ ! -f "$TASK_DIR/state.json" ]; then
+    fail 12 "no state.json for $TASK under $ROOT/.tasks"
+  fi
+  out="$(python3 -I -c "$REQ_PY" "$PLUGIN_ROOT/ladder/ladder.json" "$TASK_DIR" "$STAGE")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail 12 "state precondition for stage $STAGE not met: ${out%%$'\n'*}"
+  fi
+  audit_prev="${out#audit_prev=}"
+  rc=0
+  resolved="$("$SELF_ROOT/bin/harness-ladder" resolve --task-dir "$TASK_DIR" --plugin-root "$PLUGIN_ROOT" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail 12 "cannot resolve the ladder settings: ${resolved%%$'\n'*}"
+  fi
+  LADDER_PROFILE="$(printf '%s' "$resolved" | jq -r '.profile')"
+  prev="$(printf '%s' "$resolved" | jq -r --arg s "$STAGE" '.profile_stages as $p | ($p | index($s)) as $i | if $i == null then "NONE" elif $i == 0 then "" else $p[$i - 1] end')"
+  if [ "$prev" = "NONE" ]; then
+    fail 12 "stage $STAGE is not part of the $LADDER_PROFILE profile of this task"
+  fi
+  if [ "$audit_prev" = "1" ] && [ -n "$prev" ]; then
+    rc=0
+    out="$("$SELF_ROOT/bin/harness-ladder" audit --task-dir "$TASK_DIR" --through "$prev" --plugin-root "$PLUGIN_ROOT" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      first=""
+      while IFS= read -r line; do
+        case "$line" in
+          AUDIT-NOT-APPLICABLE* | AUDIT-NA*) ;;
+          AUDIT-*)
+            first="$line"
+            break
+            ;;
+        esac
+      done <<EOF
+$out
+EOF
+      [ -n "$first" ] || first="${out%%$'\n'*}"
+      fail 12 "$first (step ledger incomplete through stage $prev)"
+    fi
+    LEDGER="$(printf '%s\n' "$out" | tail -n 1)"
+  fi
+}
+
+# ---- check 5: isolation creation (stage prepare only) -------------------------------------------------------------
+ensure_isolation() {
+  local wt mode branch_ok cur out rc=0
+  if [ ! -d "$ROOT/.tasks" ]; then fail 13 "$ROOT/.tasks does not exist"; fi
+  if [ ! -d "$TASK_DIR" ]; then mkdir "$TASK_DIR"; fi
+  if [ -f "$TASK_DIR/state.json" ]; then
+    validate_isolation
+  else
+    mode=in-place
+    wt="$ROOT/.worktrees/$TASK"
+    if [ "$IN_PLACE" != 1 ] && h_have git && git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      cur="$(git -C "$ROOT" symbolic-ref -q --short HEAD 2>/dev/null || true)"
+      if [ "$cur" = "$TASK" ]; then
+        NOTE="the current checkout already is branch $TASK; recording in-place isolation"
+      else
+        mode=worktree
+      fi
+    fi
+    if [ "$mode" = worktree ]; then
+      if [ -d "$wt" ]; then
+        git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || fail 13 "$wt exists but is not a git worktree"
+      else
+        branch_ok=0
+        if git -C "$ROOT" show-ref --verify -q "refs/heads/$TASK"; then branch_ok=1; fi
+        rc=0
+        if [ "$branch_ok" = 1 ]; then
+          out="$(git -C "$ROOT" worktree add "$wt" "$TASK" 2>&1)" || rc=$?
+        else
+          out="$(git -C "$ROOT" worktree add -b "$TASK" "$wt" 2>&1)" || rc=$?
+        fi
+        if [ "$rc" -ne 0 ]; then fail 13 "git worktree add failed: ${out%%$'\n'*}"; fi
+      fi
+      rc=0
+      "$SELF_ROOT/bin/harness-state" init "$TASK_DIR" --task-id "$TASK" --isolation worktree --branch "$TASK" --worktree "$wt" >/dev/null || rc=$?
+    else
+      if [ -z "$NOTE" ]; then NOTE="no git repository with a commit (or --in-place); isolation is in-place and build snapshots each wave under execution/snapshots/ as the rollback path"; fi
+      rc=0
+      "$SELF_ROOT/bin/harness-state" init "$TASK_DIR" --task-id "$TASK" --isolation in-place >/dev/null || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then fail 13 "harness-state init failed for $TASK"; fi
+    validate_isolation
+  fi
+  rc=0
+  "$SELF_ROOT/bin/harness-state" set "$TASK_DIR" "plugin_version?=$PLUGIN_VERSION" >/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then fail 13 "harness-state could not record the plugin version"; fi
+  local sid
+  for sid in prepare.preflight prepare.isolation; do
+    if ! "$SELF_ROOT/bin/harness-state" get "$TASK_DIR" "steps.$sid" >/dev/null 2>&1; then
+      rc=0
+      "$SELF_ROOT/bin/harness-state" step "$TASK_DIR" "$sid" done --stage prepare --plugin-root "$PLUGIN_ROOT" \
+        --reason "recorded by harness-preflight" >/dev/null || rc=$?
+      if [ "$rc" -ne 0 ]; then fail 13 "harness-state could not record step $sid"; fi
+    fi
+  done
+}
+
+case "$STAGE" in
+  any)
+    if [ -n "$TASK" ] && [ ! -f "$TASK_DIR/state.json" ]; then
+      fail 12 "no state.json for $TASK under $ROOT/.tasks"
+    fi
+    ;;
+  prepare)
+    if [ "$ENSURE" = 1 ]; then ensure_isolation; fi
+    ;;
+  *)
+    if [ -n "$TASK" ]; then
+      check_requires
+      validate_isolation
+    fi
+    ;;
+esac
+
+# ---- check 6: drift -------------------------------------------------------------------------------------------------
+if [ -n "$TASK" ] && [ -f "$TASK_DIR/state.json" ]; then
+  rec="$(state_get plugin_version)" || rec=""
+  if [ -n "$rec" ] && [ "$rec" != "$PLUGIN_VERSION" ] && [ "$PLUGIN_VERSION" != unknown ]; then
+    add_warn "plugin version drift: state.json records $rec, the installed plugin is $PLUGIN_VERSION"
+  fi
+fi
+if [ -n "$SESSION_MODEL" ] && [ "$STAGE" != any ]; then
+  tier=""
+  rc=0
+  steps_args=(steps --stage "$STAGE" --plugin-root "$PLUGIN_ROOT")
+  if [ -n "$LADDER_PROFILE" ]; then steps_args[${#steps_args[@]}]=--profile; steps_args[${#steps_args[@]}]="$LADDER_PROFILE"; fi
+  step_ids="$("$SELF_ROOT/bin/harness-ladder" "${steps_args[@]}" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    for sid in $step_ids; do
+      m="$("$SELF_ROOT/bin/harness-ladder" model "$sid" --plugin-root "$PLUGIN_ROOT" 2>/dev/null)" || m=""
+      if [ -n "$m" ] && [ "$m" != haiku ]; then
+        tier="$m"
+        break
+      fi
+    done
+  fi
+  if [ -n "$tier" ]; then
+    lm="$(printf '%s' "$SESSION_MODEL" | tr '[:upper:]' '[:lower:]')"
+    case "$lm" in
+      *"$tier"*) ;;
+      *) add_warn "session model $SESSION_MODEL differs from the ladder tier $tier for stage $STAGE (a typed session cannot be pinned; restart with --model $tier)" ;;
+    esac
+  fi
+fi
+
+# ---- output -------------------------------------------------------------------------------------------------------------
+if [ "$HOOK" = 1 ]; then
+  if [ -n "$WARNS" ]; then printf '%s\n' "$WARNS" >&2; fi
+  exit 0
+fi
+echo "HARNESS_ROOT=$ROOT"
+echo "TASK_ID=$TASK"
+echo "TASK_DIR=$TASK_DIR"
+echo "WORKTREE=$WORKTREE_PATH"
+echo "PROFILE=$PROFILE"
+echo "LADDER_PROFILE=$LADDER_PROFILE"
+echo "ISOLATION=$ISOLATION"
+echo "PLUGIN_VERSION=$PLUGIN_VERSION"
+echo "LEDGER=$LEDGER"
+if [ -n "$NOTE" ]; then echo "NOTE $NOTE"; fi
+if [ -n "$WARNS" ]; then printf '%s\n' "$WARNS"; fi
+echo "--- PROFILE PACK ---"
+if [ -f "$PLUGIN_ROOT/profiles/$PROFILE.md" ]; then
+  cat "$PLUGIN_ROOT/profiles/$PROFILE.md"
+else
+  echo "(no profile pack at profiles/$PROFILE.md)"
+  echo "WARN profile pack profiles/$PROFILE.md is missing from the plugin" >&2
+fi
+exit 0
