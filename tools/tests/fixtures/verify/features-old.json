@@ -1,0 +1,4 @@
+{"features": [
+  {"id": "F-1", "description": "first", "steps": ["a", "b"], "passes": false},
+  {"id": "F-2", "description": "second", "steps": ["c"], "passes": false}
+]}
