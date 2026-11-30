@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Stub xcrun for the iOS driver tests: answers from simctl-devices.json and devicectl-devices.json and
+# never touches Xcode, a simulator or a device. Simulator state changes (boot, shutdown) live in an
+# overlay file in HARNESS_DRIVER_STATE_DIR; every call is appended to xcrun-stub.calls there.
+# Failure switches: HARNESS_STUB_FIND_FAIL=1 (--find fails), HARNESS_STUB_LIST_BAD=1 (garbage list output),
+# HARNESS_STUB_DEVICECTL_FAIL=1 (devicectl list fails), HARNESS_STUB_BOOT_HANG=1 (bootstatus never returns).
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+
+SD="${HARNESS_DRIVER_STATE_DIR:-}"
+OVERLAY=""
+CALLS=""
+if [ -n "$SD" ] && [ -d "$SD" ]; then
+  OVERLAY="$SD/xcrun-stub.sims"
+  CALLS="$SD/xcrun-stub.calls"
+fi
+if [ -n "$CALLS" ]; then
+  printf '%s\n' "$*" >>"$CALLS"
+fi
+
+# sims_json: the fixture with the overlay applied (last line per udid wins).
+sims_json() {
+  python3 -I -c '
+import json, os, sys
+doc = json.load(open(sys.argv[1]))
+ov = {}
+if sys.argv[2] and os.path.exists(sys.argv[2]):
+    for line in open(sys.argv[2]):
+        parts = line.split()
+        if len(parts) == 2:
+            ov[parts[0]] = parts[1]
+for lst in doc["devices"].values():
+    for d in lst:
+        if d["udid"] in ov:
+            d["state"] = ov[d["udid"]]
+print(json.dumps(doc, indent=2))
+' "$here/simctl-devices.json" "$OVERLAY"
+}
+
+# state_of <udid>: current state of a fixture simulator, empty when unknown.
+state_of() {
+  sims_json | python3 -I -c '
+import json, sys
+for lst in json.load(sys.stdin)["devices"].values():
+    for d in lst:
+        if d["udid"] == sys.argv[1]:
+            print(d["state"])
+' "$1"
+}
+
+set_state() {
+  if [ -z "$OVERLAY" ]; then
+    echo "xcrun stub: HARNESS_DRIVER_STATE_DIR is needed to change a simulator" >&2
+    exit 1
+  fi
+  printf '%s %s\n' "$1" "$2" >>"$OVERLAY"
+}
+
+need_state() { # udid wanted
+  local st
+  st="$(state_of "$1")"
+  if [ -z "$st" ]; then
+    echo "Invalid device: $1" >&2
+    exit 1
+  fi
+  if [ "$st" != "$2" ]; then
+    echo "Unable to change device in current state: $st" >&2
+    exit 164
+  fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  --find)
+    if [ "${HARNESS_STUB_FIND_FAIL:-}" = 1 ] || [ "${2:-}" != simctl ]; then
+      echo "xcrun: error: unable to find utility \"${2:-}\"" >&2
+      exit 1
+    fi
+    echo "/stub/usr/bin/simctl"
+    ;;
+  xcodebuild)
+    printf 'Xcode 99.1\nBuild version 99A100\n'
+    ;;
+  simctl)
+    sub="${2:-}"
+    case "$sub" in
+      list)
+        if [ "${HARNESS_STUB_LIST_BAD:-}" = 1 ]; then
+          echo "not json at all"
+        else
+          sims_json
+        fi
+        ;;
+      boot)
+        need_state "${3:-}" Shutdown
+        set_state "$3" Booted
+        ;;
+      bootstatus)
+        if [ "${HARNESS_STUB_BOOT_HANG:-}" = 1 ]; then
+          sleep 30
+        fi
+        echo "Status=Booted"
+        ;;
+      shutdown)
+        need_state "${3:-}" Booted
+        set_state "$3" Shutdown
+        ;;
+      install | launch)
+        need_state "${3:-}" Booted
+        if [ "$sub" = launch ]; then echo "${4:-app}: 4242"; fi
+        ;;
+      io)
+        need_state "${3:-}" Booted
+        [ "${4:-}" = screenshot ] || { echo "xcrun stub: only screenshot is supported" >&2; exit 2; }
+        out="${!#}"
+        printf 'PNG-STUB\n' >"$out"
+        ;;
+      spawn)
+        need_state "${3:-}" Booted
+        printf '2026-01-01 00:00:00.000 I stub[1:1] stub log line one\n2026-01-01 00:00:01.000 I stub[1:1] stub log line two\n'
+        ;;
+      *)
+        echo "xcrun stub: unsupported simctl command: $sub" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  devicectl)
+    if [ "${2:-} ${3:-}" = "list devices" ]; then
+      if [ "${HARNESS_STUB_DEVICECTL_FAIL:-}" = 1 ]; then
+        echo "devicectl: unavailable" >&2
+        exit 1
+      fi
+      [ "${4:-}" = -j ] && [ -n "${5:-}" ] || { echo "xcrun stub: devicectl list devices needs -j <file>" >&2; exit 2; }
+      cat "$here/devicectl-devices.json" >"$5"
+    elif [ "${2:-} ${3:-} ${4:-}" = "device install app" ] || [ "${2:-} ${3:-} ${4:-}" = "device process launch" ]; then
+      echo "stub: done"
+    else
+      echo "xcrun stub: unsupported devicectl command: $*" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "xcrun stub: unsupported command: $*" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# Structure and behaviour tests for tools/e2e/shadow-run.sh. No model call is ever made: a fake claude on PATH
+# records every invocation, and the script is run only without --live (the --live runs below are all refused
+# before any call). TASK_DIR points at a scratch task directory; the real task directory is never read.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+S="$root/tools/e2e/shadow-run.sh"
+BASH_BIN="${BASH:-bash}"
+work="$(t_tmpdir)"
+
+has() { # label pattern file: fixed-string presence
+  if grep -qF -- "$2" "$3"; then t_assert_eq 0 0 "$1"; else t_assert_eq present absent "$1 [$2]"; fi
+}
+hasre() { # label ERE file
+  if grep -qE -- "$2" "$3"; then t_assert_eq 0 0 "$1"; else t_assert_eq present absent "$1 [$2]"; fi
+}
+lineno() { # fixed-string file [from-line]: first matching line number at or after from-line, 0 when none
+  grep -nF -- "$1" "$2" | awk -F: -v from="${3:-1}" '$1 >= from {print $1; exit}' | { read -r n || n=0; echo "${n:-0}"; }
+}
+
+# ---- syntax and static structure
+t_assert_exit 0 "$BASH_BIN" -n "$S"
+t_assert_exit 0 bash "$root/tools/check-portability.sh" "$S"
+for label in doctor-write-require V11-offline V11-hook-offline ledger-audit-build-preflight-12 ledger-audit-cumulative-12 \
+  D9-plan-in-spec-window D8-close-line light-profile-closes session-model-warn ladder-check ladder-check-strict plugins-validate \
+  core-without-testing-plugin core-with-testing-plugin pool-smoke-loopback parity real-driver-probes; do
+  has "label $label" "$label" "$S"
+done
+has "conformance label pattern" 'conformance-$n' "$S"
+has "all four conformance runs" 'for n in loopback android ios web' "$S"
+has "driver run stages" '--stages task,build,release' "$S"
+has "live.md guard message" "live.md exists: a live run is never repeated automatically" "$S"
+has "--no-legacy branch" "--no-legacy" "$S"
+has "owner precondition" "OWNER-CLAUDEMD-REVIEWED" "$S"
+has "budget-take present" "budget-take" "$S"
+has "driver budget options" "--budget-file" "$S"
+has "driver budget task dir" "--budget-task-dir" "$S"
+has "driver budget key" "--budget-key p40" "$S"
+has "driver dollar cap" "--max-usd" "$S"
+bare='--[b]are'
+skip='dangerously-[s]kip-permissions'
+if grep -nE -- "$bare|$skip" "$S" >/dev/null; then t_assert_eq clean found "forbidden claude flag"; else t_assert_eq 0 0 "no forbidden claude flag"; fi
+
+# the live section: budget-take comes before the one direct claude invocation
+take="$(lineno 'budget-take "$TD" --key p40' "$S")"
+call="$(lineno 'claude --plugin-dir' "$S")"
+if [ "$take" -gt 0 ] && [ "$call" -gt "$take" ]; then t_assert_eq 0 0 "budget-take precedes the claude call"; else t_assert_eq ordered "take=$take call=$call" "budget-take precedes the claude call"; fi
+t_assert_eq 1 "$(grep -c 'claude --plugin-dir' "$S")" "exactly one direct claude invocation"
+
+# h_timeout is a shell function and cannot be started through env (a live call once failed that way)
+if grep -nE 'env[^|;&]*h_timeout' "$S" >/dev/null; then t_assert_eq clean found "h_timeout is not started through env"; else t_assert_eq 0 0 "h_timeout is not started through env"; fi
+# the driver and the direct claude call run without the caller's ambient WORKTREE and TASK_DIR
+t_assert_eq 2 "$(grep -cE 'env -u WORKTREE -u TASK_DIR HARNESS_HOME=.*HARNESS_RUN_STAGE_TIMEOUT_S' "$S" || true)" "the driver (live run and resume) is started with WORKTREE and TASK_DIR removed"
+has "resume mode flag" '--live-resume)' "$S"
+has "resume stages" '--stages build,release' "$S"
+has "resume marker" 'LIVE-RESUME-USED' "$S"
+has "resume labels" 'driver-run-light-resume-build' "$S"
+has "resume labels release" 'driver-run-light-resume-release' "$S"
+# the marker is written before the driver is started
+mk="$(lineno 'live_line "LIVE-RESUME-USED' "$S")"
+dr="$(lineno 'bash "$P/bin/harness-run" --task "$id" --stages build,release' "$S")"
+if [ "$mk" -gt 0 ] && [ "$dr" -gt "$mk" ]; then t_assert_eq 0 0 "the resume marker precedes the driver start"; else t_assert_eq ordered "mk=$mk dr=$dr" "the resume marker precedes the driver start"; fi
+t_assert_eq 1 "$(grep -cE 'unset WORKTREE TASK_DIR && export HARNESS_HOME' "$S" || true)" "the direct claude subshell unsets WORKTREE and TASK_DIR"
+# stream helpers on an empty stream print nothing (a missing result must not look like a result)
+helpers="$work/helpers.sh"
+awk '/^s_(init|result|cost|tool_uses)\(\)/' "$S" >"$helpers"
+: >"$work/empty.jsonl"
+t_assert_eq "" "$(. "$helpers"; s_result "$work/empty.jsonl")" "no result event on an empty stream"
+t_assert_eq 0 "$(. "$helpers"; s_cost "$work/empty.jsonl")" "cost 0 on an empty stream"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"x","plugins":[]}' '{"type":"result","total_cost_usd":0.25,"num_turns":3}' >"$work/two.jsonl"
+t_assert_eq 0.25 "$(. "$helpers"; s_cost "$work/two.jsonl")" "cost of the result event"
+t_assert_eq 0 "$(. "$helpers"; s_tool_uses "$work/two.jsonl")" "no tool_use in a stream without assistant events"
+
+# the light-profile-closes block: owner-checks, budget, audit before the record, the record, audit after, status
+blk="$work/block.txt"
+awk '/^chk_light_closes\(\) \{/{f=1} f{print} f && /^}/{exit}' "$S" >"$blk"
+t_assert_eq yes "$([ -s "$blk" ] && echo yes || echo no)" "light-profile-closes block extracted"
+a="$(lineno 'harness-verify owner-checks "$d"' "$blk")"
+b="$(lineno 'harness-verify budget "$d"' "$blk" "$a")"
+c="$(lineno 'harness-ladder audit --task-dir "$d" --stage release' "$blk" "$b")"
+r="$(lineno 'release.close done --reason close --stage release' "$blk" "$c")"
+d2="$(lineno 'harness-ladder audit --task-dir "$d" --stage release' "$blk" "$((r + 1))")"
+st="$(lineno 'status=done phases.flow_release.status=done --stage release' "$blk" "$d2")"
+if [ "$a" -gt 0 ] && [ "$b" -gt "$a" ] && [ "$c" -gt "$b" ] && [ "$r" -gt "$c" ] && [ "$d2" -gt "$r" ] && [ "$st" -gt "$d2" ]; then
+  t_assert_eq 0 0 "close order in the fixture"
+else
+  t_assert_eq ordered "a=$a b=$b c=$c r=$r d=$d2 s=$st" "close order in the fixture"
+fi
+has "owner-checks spelled for the gate greps" 'harness-verify owner-checks' "$S"
+hasre "budget spelled for the gate greps" 'harness-verify budget( |$)' "$S"
+
+# no write target outside the shadow directory and the scratch dirs
+if grep -nE '>>?[[:space:]]*"?\$(TD|WT|P|PT|PROJ_ROOT)/' "$S" >/dev/null; then
+  t_assert_eq clean found "no redirection into the task, worktree or plugin directories"
+else
+  t_assert_eq 0 0 "no redirection into the task, worktree or plugin directories"
+fi
+
+# ---- behaviour with a fake claude that records its invocations
+fakebin="$work/fakebin"
+mkdir -p "$fakebin"
+cat >"$fakebin/claude" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_CLAUDE_LOG"
+case "${1:-}" in
+  --version | -v) echo "2.1.322 (Claude Code)" ;;
+  auth) echo '{"loggedIn": true}' ;;
+  plugin) echo "validated (fake)" ;;
+esac
+exit 0
+FAKE
+chmod +x "$fakebin/claude"
+export FAKE_CLAUDE_LOG="$work/claude.log"
+: >"$FAKE_CLAUDE_LOG"
+
+mk_td() { # name with-owner-lines(yes|no) with-review(yes|no)
+  local td="$work/$1/.tasks/ABC-001-fixture-task"
+  mkdir -p "$td/research" "$td/execution"
+  if [ "$3" = yes ]; then printf 'OWNER-CLAUDEMD-REVIEWED: test\n' >"$td/research/answers.md"; else printf 'nothing\n' >"$td/research/answers.md"; fi
+  if [ "$2" = yes ]; then printf 'LIVE-CLAUDE-CALLS: p01=1 p40=2 usd40=1 p44=1\n' >>"$td/research/answers.md"; fi
+  printf '{"hosts": {"h": 3}, "attempts_allowed": 4, "attempts_used": 1, "source": "fixture"}\n' >"$td/execution/live-budget.json"
+  printf '%s\n' "$td"
+}
+sha() { shasum -a 256 <"$1" | awk '{print $1}'; }
+
+TD1="$(mk_td one yes yes)"
+mkdir -p "$TD1/execution/shadow"
+printf 'PASS V9: fixture line one cost_usd=0.01\nPASS V11-live: fixture line two\nNOTE V11-live: a note line\n' >"$TD1/execution/shadow/live.md"
+before="$(sha "$TD1/execution/shadow/live.md")"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD1" "$BASH_BIN" "$S" 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "offline run exits 0"
+t_assert_eq "$before" "$(sha "$TD1/execution/shadow/live.md")" "an offline run leaves live.md byte-identical"
+t_assert_eq yes "$([ -s "$TD1/execution/shadow/report.md" ] && echo yes || echo no)" "report.md assembled"
+t_assert_eq yes "$([ -s "$TD1/execution/shadow/offline.md" ] && echo yes || echo no)" "offline.md written"
+t_assert_eq yes "$([ -s "$TD1/execution/shadow/parity.md" ] && echo yes || echo no)" "parity.md written"
+miss=0
+while IFS= read -r l; do
+  if [ -n "$l" ] && ! grep -qxF -- "$l" "$TD1/execution/shadow/report.md"; then miss=$((miss + 1)); fi
+done <"$TD1/execution/shadow/live.md"
+t_assert_eq 0 "$miss" "report.md carries every live.md line verbatim"
+t_assert_contains "$(cat "$TD1/execution/shadow/report.md")" "READY FOR CUTOVER:" "report ends with a verdict"
+t_assert_contains "$OUT" "PASS V11-offline" "offline labels printed"
+t_assert_contains "$OUT" "PASS light-profile-closes" "light profile closes in the fixture"
+t_assert_contains "$OUT" "PASS ledger-audit-cumulative-12" "cumulative audit reaches back to research"
+# zero model turns: only local plugin validation and version probes reached the fake claude
+turns=0
+while IFS= read -r l; do
+  case "$l" in
+    "plugin validate"* | "--version"* | "-v"* | "auth status"*) ;;
+    "") ;;
+    *) turns=$((turns + 1)) ;;
+  esac
+done <"$FAKE_CLAUDE_LOG"
+t_assert_eq 0 "$turns" "no model-turn invocation without --live"
+if grep -qE '(^| )(-p|--print)( |$)' "$FAKE_CLAUDE_LOG"; then t_assert_eq none found "no print-mode call recorded"; else t_assert_eq 0 0 "no print-mode call recorded"; fi
+t_assert_eq no "$([ -e "$TD1/execution/shadow/calls.txt" ] && echo yes || echo no)" "no calls.txt without live calls"
+t_assert_eq 1 "$(jq -r '.attempts_used' "$TD1/execution/live-budget.json")" "attempts_used untouched"
+# scratch directories of the offline section are removed again
+t_assert_eq 0 "$(find "$TD1/execution/shadow" -maxdepth 1 -name 'off.*' | wc -l | tr -d ' ')" "offline scratch directory removed"
+
+# ---- --live is refused when live.md exists, and nothing is invoked
+n_before="$(wc -l <"$FAKE_CLAUDE_LOG" | tr -d ' ')"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD1" "$BASH_BIN" "$S" --live 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "--live with an existing live.md exits 1"
+t_assert_contains "$OUT" "live.md exists: a live run is never repeated automatically" "guard message"
+t_assert_eq "$n_before" "$(wc -l <"$FAKE_CLAUDE_LOG" | tr -d ' ')" "the refused --live invoked nothing"
+t_assert_eq "$before" "$(sha "$TD1/execution/shadow/live.md")" "the refused --live left live.md untouched"
+
+# ---- --live without the owner line: refused with DEFERRED lines, no live.md, nothing invoked
+TD2="$(mk_td two no yes)"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD2" "$BASH_BIN" "$S" --live 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "--live without LIVE-CLAUDE-CALLS exits 1"
+t_assert_contains "$OUT" "DEFERRED (owner-consent): bash tools/e2e/shadow-run.sh --live # V11-live" "deferred line printed"
+t_assert_eq no "$([ -e "$TD2/execution/shadow/live.md" ] && echo yes || echo no)" "no live.md was created"
+t_assert_eq "$n_before" "$(wc -l <"$FAKE_CLAUDE_LOG" | tr -d ' ')" "nothing invoked without the owner line"
+
+# ---- missing owner review marker: nothing written
+TD3="$(mk_td three yes no)"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD3" "$BASH_BIN" "$S" 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "missing OWNER-CLAUDEMD-REVIEWED exits 1"
+t_assert_contains "$OUT" "blocked-owner-claudemd-review" "blocked message"
+t_assert_eq no "$([ -e "$TD3/execution/shadow" ] && echo yes || echo no)" "nothing written when the precondition fails"
+
+# ---- --live-resume: refusals and the append-only behaviour (a fake claude, no model call)
+mk_resume() { # name state-status: a task dir whose live.md describes an earlier run with a preserved scratch project
+  local td k
+  td="$(mk_td "$1" yes yes)"
+  mkdir -p "$td/execution/shadow"
+  k="$(cd "$td/execution/shadow" && pwd -P)/live.AbC123"
+  mkdir -p "$k/project/.tasks/ABC-001-fixture-task"
+  printf '{"task_id": "ABC-001-fixture-task", "status": "%s", "steps": {}}\n' "$2" >"$k/project/.tasks/ABC-001-fixture-task/state.json"
+  printf 'PASS V9: earlier line cost_usd=0.01\nPASS V11-live: earlier line two\nFAIL driver-run-light: interrupted in build cost_usd=0.5\nNOTE driver-run-light: scratch project %s\n' "$k/project" >"$td/execution/shadow/live.md"
+  printf '%s\n' "$td"
+}
+model_turns() { # model-turn invocations recorded so far (local validation and version probes do not count)
+  local t=0 l
+  while IFS= read -r l; do
+    case "$l" in
+      "plugin validate"* | "--version"* | "-v"* | "auth status"* | "") ;;
+      *) t=$((t + 1)) ;;
+    esac
+  done <"$FAKE_CLAUDE_LOG"
+  echo "$t"
+}
+# no live.md: refused with exit 2, nothing written, nothing invoked
+TD5="$(mk_td five yes yes)"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD5" "$BASH_BIN" "$S" --live-resume 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "--live-resume without live.md exits 2"
+t_assert_contains "$OUT" "live.md is absent" "refusal names the missing live.md"
+t_assert_eq no "$([ -e "$TD5/execution/shadow" ] && echo yes || echo no)" "a refused resume writes nothing"
+# the task of the preserved project is done: refused
+TD6="$(mk_resume six done)"
+b6="$(sha "$TD6/execution/shadow/live.md")"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD6" "$BASH_BIN" "$S" --live-resume 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "--live-resume on a done task exits 2"
+t_assert_contains "$OUT" "already done" "refusal names the done task"
+t_assert_eq "$b6" "$(sha "$TD6/execution/shadow/live.md")" "a refused resume leaves live.md untouched"
+# an exhausted budget: the marker and DEFERRED lines are appended, earlier lines stay byte-identical, nothing is invoked
+TD7="$(mk_resume seven executing)"
+printf 't1 p40 attempt=1 used=1/4 host=h\nt2 p40 attempt=2 used=2/4 host=h\n' >"$TD7/execution/shadow/calls.txt"
+cp "$TD7/execution/shadow/live.md" "$work/live7.before"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD7" "$BASH_BIN" "$S" --live-resume 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "--live-resume with p40 exhausted exits 1"
+t_assert_contains "$(cat "$TD7/execution/shadow/live.md")" "LIVE-RESUME-USED" "the marker was appended"
+t_assert_contains "$(cat "$TD7/execution/shadow/live.md")" "DEFERRED (owner-consent): bash tools/e2e/shadow-run.sh --live-resume # driver-run-light-resume-build" "the budget refusal is recorded"
+t_assert_eq "$(cat "$work/live7.before")" "$(head -n "$(grep -c '' "$work/live7.before")" "$TD7/execution/shadow/live.md")" "earlier live.md lines are byte-identical after the append"
+t_assert_eq 1 "$(grep -c '^LIVE-RESUME-USED' "$TD7/execution/shadow/live.md")" "exactly one marker"
+t_assert_eq 0 "$(model_turns)" "the budget refusal made no model-turn invocation"
+miss=0
+while IFS= read -r l; do
+  if [ -n "$l" ] && ! grep -qxF -- "$l" "$TD7/execution/shadow/report.md"; then miss=$((miss + 1)); fi
+done <"$TD7/execution/shadow/live.md"
+t_assert_eq 0 "$miss" "report.md carries every live.md line including the resume lines"
+t_assert_contains "$(cat "$TD7/execution/shadow/report.md")" "READY FOR CUTOVER: no" "a FAIL line keeps the verdict at no"
+# a second resume is refused once the marker exists
+a7="$(sha "$TD7/execution/shadow/live.md")"
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD7" "$BASH_BIN" "$S" --live-resume 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "a second --live-resume exits 2"
+t_assert_contains "$OUT" "LIVE-RESUME-USED" "refusal names the marker"
+t_assert_eq "$a7" "$(sha "$TD7/execution/shadow/live.md")" "the refused second resume left live.md untouched"
+t_assert_eq 0 "$(model_turns)" "no model-turn invocation by the refused second resume"
+# an offline replay keeps the resume lines
+RC=0
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD7" "$BASH_BIN" "$S" 2>&1)" || RC=$?
+t_assert_eq "$a7" "$(sha "$TD7/execution/shadow/live.md")" "an offline replay leaves the appended live.md byte-identical"
+# report verdict: PASS resume lines supersede the interrupted driver line
+TD8="$(mk_resume eight executing)"
+printf 'LIVE-RESUME-USED: t\nPASS driver-run-light-resume-build: fixture\nPASS driver-run-light-resume-release: fixture\n' >>"$TD8/execution/shadow/live.md"
+OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD8" "$BASH_BIN" "$S" 2>&1)" || true
+t_assert_contains "$(cat "$TD8/execution/shadow/report.md")" "READY FOR CUTOVER: yes" "PASS resume lines supersede the interrupted driver line"
+
+# ---- usage errors
+RC=0
+OUT="$(TASK_DIR="$TD1" "$BASH_BIN" "$S" --bogus 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "unknown option exits 2"
+RC=0
+OUT="$(env -u TASK_DIR "$BASH_BIN" "$S" 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "missing TASK_DIR exits 2"
+
+t_summary

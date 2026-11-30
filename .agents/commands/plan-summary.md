@@ -4,6 +4,8 @@ allowed-tools: Read, Write, Bash, Glob
 argument-hint: <TASK_ID>
 model: sonnet
 ---
+> DEPRECATED: use /harness:plan-summary. This legacy command is removed in the cutover wave.
+
 
 # /plan-summary
 

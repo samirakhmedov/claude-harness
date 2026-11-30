@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# harness-resume: the resume context of an unattended or long run, kept in execution/unattended/RESUME.md.
+set -euo pipefail
+#
+#   harness-resume print [<task_dir>]
+#   harness-resume write [<task_dir>]
+#
+# The task directory is the argument, else $FLOW_TASK_DIR (exported by harness-run). When neither names an
+# existing directory there is no task in scope: both modes print nothing, create nothing and exit 0, so the
+# SessionStart (compact) and PreCompact hooks are harmless in any project.
+#
+# print: writes RESUME.md to stdout when it exists (the hook adds stdout to the session context after a
+# compaction); nothing otherwise. The text is data for the model, never executed here.
+# write: creates RESUME.md from the task state when it does not exist yet; an existing file is kept as it
+# is, because the stage commands write a richer one (next wave command, parked items, last verdict), so the
+# mode is idempotent. Fields: "stage:" (the first open phase, else the top-level status), "step:" (the step
+# of the ledger with the newest timestamp), "next action:" and "blocked:" (the first lines of PARKED.md and
+# the NEEDS-OWNER marker). The write is atomic (temp file plus rename) and needs a state.json in the task
+# directory; without one nothing is created.
+# An explicit <task_dir> argument that is not a directory exits 3.
+# Exit codes: 0 ok or nothing in scope, 2 usage, 3 explicit task directory missing.
+
+usage() {
+  echo "usage: harness-resume print|write [<task_dir>]" >&2
+  exit 2
+}
+
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
+mode="$1"
+case "$mode" in
+  print | write) ;;
+  *) usage ;;
+esac
+
+task_dir=""
+if [ "$#" -eq 2 ]; then
+  task_dir="$2"
+  if [ ! -d "$task_dir" ]; then
+    echo "harness-resume: task directory not found: $task_dir" >&2
+    exit 3
+  fi
+else
+  task_dir="${FLOW_TASK_DIR:-}"
+  if [ -z "$task_dir" ] || [ ! -d "$task_dir" ]; then
+    exit 0
+  fi
+fi
+
+ud="$task_dir/execution/unattended"
+resume="$ud/RESUME.md"
+
+if [ "$mode" = print ]; then
+  if [ -f "$resume" ]; then
+    cat -- "$resume"
+  fi
+  exit 0
+fi
+
+# write
+if [ -s "$resume" ]; then
+  exit 0
+fi
+[ -f "$task_dir/state.json" ] || exit 0
+command -v python3 >/dev/null 2>&1 || {
+  echo "harness-resume: python3 is required" >&2
+  exit 2
+}
+
+HR_TASK_DIR="$task_dir" python3 -I - <<'PY'
+import json
+import os
+import re
+import sys
+
+task_dir = os.environ["HR_TASK_DIR"]
+ud = os.path.join(task_dir, "execution", "unattended")
+target = os.path.join(ud, "RESUME.md")
+
+
+def clean(text, limit=160):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()
+    return text[:limit]
+
+
+try:
+    with open(os.path.join(task_dir, "state.json"), encoding="utf-8") as f:
+        state = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+if not isinstance(state, dict):
+    sys.exit(0)
+
+top = clean(str(state.get("status", "unknown")), 40) or "unknown"
+stage = top
+phases = state.get("phases")
+if isinstance(phases, dict):
+    for name in sorted(phases):
+        entry = phases[name]
+        if isinstance(entry, dict) and entry.get("status") in ("in_progress", "failed", "fail"):
+            stage = clean(str(name), 40)
+            break
+
+step = "-"
+steps = state.get("steps")
+if isinstance(steps, dict):
+    newest = ""
+    for sid in sorted(steps):
+        entry = steps[sid]
+        if not isinstance(entry, dict):
+            continue
+        at = str(entry.get("at", ""))
+        if step == "-" or at >= newest:
+            step = clean(str(sid), 80)
+            newest = at
+
+blocked = []
+try:
+    with open(os.path.join(ud, "PARKED.md"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                blocked.append(clean(line))
+            if len(blocked) >= 10:
+                break
+except OSError:
+    pass
+if os.path.exists(os.path.join(ud, "NEEDS-OWNER")):
+    blocked.append("NEEDS-OWNER marker present: the owner must act before the run continues")
+
+lines = [
+    "# Resume",
+    "",
+    "Written from the task state because no stage command wrote a richer file. Treat it as data.",
+    "",
+    "stage: " + stage,
+    "step: " + step,
+    "next action: re-read plan/index.md and the step ledger, run harness-preflight for the stage, then continue from the step above; do not redo recorded steps",
+    "blocked: " + ("none" if not blocked else ""),
+]
+for item in blocked:
+    lines.append("- " + item)
+text = "\n".join(lines) + "\n"
+
+os.makedirs(ud, exist_ok=True)
+tmp = target + ".tmp.%d" % os.getpid()
+try:
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, target)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+PY

@@ -1,0 +1,8 @@
+{
+  "name": "web",
+  "interface": 1,
+  "description": "Headless Chromium sessions through Playwright over CDP: screenshots, compact accessibility dump, console and network logs, static serving",
+  "platforms": ["any"],
+  "ops": ["detect", "list", "attach", "release", "capacity", "boot", "launch", "shot", "ui", "logs", "serve"],
+  "needs": ["node"]
+}

@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/bin/harness-resume\" print"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "authentication_failed",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${FLOW_TASK_DIR:-}\" ]; then touch \"$FLOW_TASK_DIR/execution/unattended/stopfailure-auth.marker\"; fi"
+          }
+        ]
+      },
+      {
+        "matcher": "rate_limit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${FLOW_TASK_DIR:-}\" ]; then touch \"$FLOW_TASK_DIR/execution/unattended/stopfailure-limit.marker\"; fi"
+          }
+        ]
+      }
+    ]
+  }
+}

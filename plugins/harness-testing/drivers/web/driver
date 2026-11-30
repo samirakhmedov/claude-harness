@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# Web driver (interface 1): headless Chromium sessions ("devices" web-1, web-2, ...) driven through
+# Playwright over CDP. Every browser operation runs web-runner.js once (connectOverCDP, work, exit), so a
+# session is just a detached Chromium with a remote-debugging port recorded in the state dir.
+# Usage: driver <op> [args]. Ops: detect list attach release capacity boot launch shot ui logs serve.
+# `install` is not declared (exit 3): a page needs no installation.
+# Exit codes: 0 ok, 1 op failed, 2 usage, 3 op not declared, 10 unreachable, 11 timeout, 12 unusable host.
+# Environment:
+#   HARNESS_DRIVER_STATE_DIR   required for every op except detect (writable)
+#   HARNESS_WEB_MAX            session ceiling for boot and capacity (default 3)
+#   HARNESS_WEB_CDP_URL        an existing browser started with remote debugging, for example
+#                              http://127.0.0.1:9222; it appears as the session web-cdp and is never
+#                              launched, closed or killed by this driver
+#   HARNESS_PLAYWRIGHT_DIR     extra directory searched for the playwright package
+#   HARNESS_WEB_RUNNER         executable replacing `node web-runner.js` (tests); detect then asks its `ping`
+#   HARNESS_WEB_NODE           node binary (default: node)
+#   HARNESS_WEB_BOOT_TIMEOUT   seconds boot waits for Chromium to answer (default 30)
+# Nothing is installed by this driver; the owner installs Playwright (see HINT below).
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../../lib/portable.sh"
+
+KNOWN_OPS="detect list attach release capacity boot install launch shot ui logs serve"
+HINT="run: npm i -D playwright && npx playwright install chromium (owner action)"
+EXT_ID="web-cdp"
+
+die_usage() {
+  echo "web: $*" >&2
+  exit 2
+}
+
+is_uint() {
+  case "${1-}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+declared_ops() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for op in json.load(fh).get("ops", []):
+        print(op)
+' "$here/driver.json"
+}
+
+op="${1:-}"
+[ -n "$op" ] || die_usage "missing op"
+shift
+case " $KNOWN_OPS " in
+  *" $op "*) ;;
+  *) die_usage "unknown op: $op" ;;
+esac
+declared="$(declared_ops)"
+case "
+$declared
+" in
+  *"
+$op
+"*) ;;
+  *)
+    echo "web: op not declared in driver.json: $op" >&2
+    exit 3
+    ;;
+esac
+
+need_no_args() {
+  [ $# -eq 0 ] || die_usage "$op takes no arguments (got: $1)"
+}
+
+NODE="${HARNESS_WEB_NODE:-node}"
+if [ -n "${HARNESS_WEB_RUNNER:-}" ]; then
+  RUNNER=("$HARNESS_WEB_RUNNER")
+else
+  RUNNER=("$NODE" "$here/web-runner.js")
+fi
+
+ROUT=""
+RRC=0
+# run_runner <secs> <runner-op> [args...]: stdout in ROUT, status in RRC; stderr passes through.
+run_runner() {
+  local secs="$1"
+  shift
+  RRC=0
+  ROUT="$(h_timeout "$secs" "${RUNNER[@]}" "$@" </dev/null)" || RRC=$?
+}
+
+# json_field <key>: prints a string field of the JSON object on stdin, empty when absent or invalid.
+json_field() {
+  python3 -I -c '
+import json, sys
+try:
+    v = json.load(sys.stdin).get(sys.argv[1], "")
+except Exception:
+    v = ""
+print(v if isinstance(v, str) else "")
+' "$1"
+}
+
+USABLE=false
+REASON=""
+VERSION=""
+# detect_host: fills USABLE, REASON and VERSION. Read-only.
+detect_host() {
+  local major="" why=""
+  USABLE=false
+  VERSION=""
+  if [ -z "${HARNESS_WEB_RUNNER:-}" ]; then
+    if ! command -v "$NODE" >/dev/null 2>&1; then
+      REASON="node not found; install Node.js 18 or newer, then $HINT"
+      return 0
+    fi
+    major="$("$NODE" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+    if ! is_uint "$major" || [ "$major" -lt 18 ]; then
+      REASON="node 18 or newer is required (found: ${major:-unknown}); $HINT"
+      return 0
+    fi
+  fi
+  run_runner 12 ping
+  if [ "$RRC" -eq 0 ]; then
+    USABLE=true
+    REASON="headless Chromium is available through Playwright over CDP"
+    VERSION="$(printf '%s\n' "$ROUT" | json_field version)"
+    return 0
+  fi
+  why="$(printf '%s\n' "$ROUT" | json_field reason)"
+  [ -n "$why" ] || why="the Playwright runner did not answer"
+  REASON="$why; $HINT"
+}
+
+if [ "$op" = detect ]; then
+  need_no_args "$@"
+  detect_host
+  USABLE_V="$USABLE" REASON_V="$REASON" VERSION_V="$VERSION" python3 -I -c '
+import json, os
+d = {"usable": os.environ["USABLE_V"] == "true", "reason": os.environ["REASON_V"]}
+if os.environ["VERSION_V"]:
+    d["version"] = os.environ["VERSION_V"]
+d["platforms"] = ["any"]
+print(json.dumps(d))
+'
+  exit 0
+fi
+
+detect_host
+if [ "$USABLE" != true ]; then
+  echo "web: driver unusable on this host: $REASON" >&2
+  exit 12
+fi
+
+STATE="${HARNESS_DRIVER_STATE_DIR:-}"
+[ -n "$STATE" ] || die_usage "HARNESS_DRIVER_STATE_DIR is not set"
+SESS="$STATE/web"
+MAX="${HARNESS_WEB_MAX:-3}"
+is_uint "$MAX" || die_usage "HARNESS_WEB_MAX must be a non-negative integer"
+CDP_ENV="${HARNESS_WEB_CDP_URL:-}"
+
+check_id() {
+  case "${1-}" in
+    '' | -* | *[!A-Za-z0-9._-]*) die_usage "bad session id: ${1-}" ;;
+  esac
+}
+
+# known_session <id>: true for a recorded browser session, or the external web-cdp one.
+known_session() {
+  if [ "$1" = "$EXT_ID" ]; then
+    [ -n "$CDP_ENV" ]
+    return
+  fi
+  [ -f "$SESS/$1/cdp" ]
+}
+
+cdp_of() {
+  if [ "$1" = "$EXT_ID" ]; then
+    printf '%s\n' "$CDP_ENV"
+  else
+    cat "$SESS/$1/cdp"
+  fi
+}
+
+probe_cdp() {
+  run_runner 8 probe "$1"
+  [ "$RRC" -eq 0 ]
+}
+
+# require_online <id>: exit 10 when the session is unknown or its browser does not answer.
+require_online() {
+  if ! known_session "$1" || ! probe_cdp "$(cdp_of "$1")"; then
+    echo "web: session unreachable: $1" >&2
+    exit 10
+  fi
+}
+
+pid_alive() {
+  kill -0 "$1" 2>/dev/null
+}
+
+# pid_matches <pid> <needle>: true when the process command line contains the needle, so a recycled pid
+# of an unrelated process is never signalled.
+pid_matches() {
+  local cmd
+  cmd="$(ps -p "$1" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    *"$2"*) return 0 ;;
+  esac
+  return 1
+}
+
+# stop_recorded <pidfile> <needle>: stops the process recorded by this driver and forgets it.
+stop_recorded() {
+  local f="$1" pid="" i=0
+  [ -f "$f" ] || return 0
+  pid="$(cat "$f" 2>/dev/null || true)"
+  rm -f "$f"
+  is_uint "$pid" || return 0
+  pid_alive "$pid" || return 0
+  pid_matches "$pid" "$2" || return 0
+  kill "$pid" 2>/dev/null || true
+  while [ "$i" -lt 20 ] && pid_alive "$pid"; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if pid_alive "$pid"; then kill -9 "$pid" 2>/dev/null || true; fi
+}
+
+# start_bg <pidfile> cmd...: detached background process; its pid is recorded.
+start_bg() {
+  local f="$1"
+  shift
+  nohup "$@" >/dev/null 2>&1 </dev/null &
+  echo "$!" >"$f"
+}
+
+free_port() {
+  python3 -I -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+'
+}
+
+# port_answers <port>: true when something accepts connections on 127.0.0.1:port.
+port_answers() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# live_count: browser sessions started by this driver whose process is alive.
+live_count() {
+  local d p n=0
+  for d in "$SESS"/web-*/; do
+    [ -f "${d}own" ] && [ -f "${d}pid" ] || continue
+    p="$(cat "${d}pid" 2>/dev/null || true)"
+    if is_uint "$p" && pid_alive "$p"; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+
+# ensure_collector <id>: starts the console and network collector once per session.
+ensure_collector() {
+  local d="$SESS/$1" p="" i=0
+  mkdir -p "$d"
+  if [ -f "$d/collector.pid" ]; then
+    p="$(cat "$d/collector.pid" 2>/dev/null || true)"
+    if is_uint "$p" && pid_alive "$p"; then return 0; fi
+  fi
+  : >>"$d/console.log"
+  start_bg "$d/collector.pid" "${RUNNER[@]}" logs "$(cdp_of "$1")" "$d/console.log"
+  # the collector writes its first lines (or at least creates the file) right after connecting
+  while [ "$i" -lt 30 ] && [ ! -s "$d/console.log" ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+case "$op" in
+  list)
+    need_no_args "$@"
+    for d in "$SESS"/web-*/; do
+      [ -f "${d}cdp" ] || continue
+      id="${d%/}"
+      id="${id##*/}"
+      [ "$id" != "$EXT_ID" ] || continue
+      state=offline
+      if probe_cdp "$(cat "${d}cdp")"; then state=online; fi
+      printf '%s\t%s\tHeadless Chromium on %s\n' "$id" "$state" "$(cat "${d}cdp")"
+    done
+    if [ -n "$CDP_ENV" ]; then
+      state=offline
+      if probe_cdp "$CDP_ENV"; then state=online; fi
+      printf '%s\t%s\tExternal browser %s\n' "$EXT_ID" "$state" "$CDP_ENV"
+    fi
+    ;;
+  capacity)
+    need_no_args "$@"
+    have="$(live_count)"
+    if [ "$have" -ge "$MAX" ]; then
+      echo 0
+    else
+      echo $((MAX - have))
+    fi
+    ;;
+  attach)
+    [ $# -eq 1 ] || die_usage "usage: attach <id>"
+    check_id "$1"
+    require_online "$1"
+    echo "$1"
+    ;;
+  boot)
+    spec=chromium
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --spec)
+          [ $# -ge 2 ] || die_usage "--spec needs a value"
+          spec="$2"
+          shift 2
+          ;;
+        *) die_usage "usage: boot [--spec chromium]" ;;
+      esac
+    done
+    [ "$spec" = chromium ] || die_usage "unsupported --spec: $spec (only chromium)"
+    if [ "$(live_count)" -ge "$MAX" ]; then
+      echo "web: no capacity left (HARNESS_WEB_MAX=$MAX)" >&2
+      exit 1
+    fi
+    mkdir -p "$SESS"
+    n=1
+    while [ -e "$SESS/web-$n" ]; do n=$((n + 1)); done
+    id="web-$n"
+    d="$SESS/$id"
+    mkdir -p "$d"
+    port="$(free_port)"
+    secs="${HARNESS_WEB_BOOT_TIMEOUT:-30}"
+    is_uint "$secs" || die_usage "HARNESS_WEB_BOOT_TIMEOUT must be a non-negative integer"
+    RRC=0
+    ROUT="$(HARNESS_WEB_BOOT_TIMEOUT="$secs" h_timeout $((secs + 10)) "${RUNNER[@]}" launch-browser "$d/profile" "$port" </dev/null)" || RRC=$?
+    if [ "$RRC" -ne 0 ]; then
+      rm -rf "$d"
+      echo "web: could not start Chromium (runner exit $RRC)" >&2
+      case "$RRC" in
+        11 | 124) exit 11 ;;
+        *) exit 1 ;;
+      esac
+    fi
+    pid="$(printf '%s\n' "$ROUT" | tail -n 1)"
+    is_uint "$pid" || {
+      rm -rf "$d"
+      echo "web: runner did not report a browser pid" >&2
+      exit 1
+    }
+    echo "$pid" >"$d/pid"
+    echo "$port" >"$d/port"
+    echo 1 >"$d/own"
+    echo "http://127.0.0.1:$port" >"$d/cdp"
+    ensure_collector "$id"
+    echo "$id"
+    ;;
+  launch)
+    [ $# -eq 2 ] || die_usage "usage: launch <id> <url>"
+    check_id "$1"
+    case "$2" in
+      http://* | https://* | file://* | about:*) ;;
+      *) die_usage "launch needs an http://, https://, file:// or about: URL" ;;
+    esac
+    require_online "$1"
+    run_runner "${HARNESS_DRIVER_TIMEOUT:-60}" navigate "$(cdp_of "$1")" "$2"
+    [ "$RRC" -eq 0 ] || {
+      echo "web: navigate failed (runner exit $RRC)" >&2
+      exit 1
+    }
+    ;;
+  shot)
+    [ $# -ge 2 ] || die_usage "usage: shot <id> <outfile> [--width W]"
+    id="$1"
+    out="$2"
+    shift 2
+    width=0
+    if [ $# -gt 0 ]; then
+      [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: shot <id> <outfile> [--width W]"
+      width="$2"
+    fi
+    check_id "$id"
+    case "$out" in
+      */*) [ -d "${out%/*}" ] || die_usage "output directory does not exist: ${out%/*}" ;;
+    esac
+    require_online "$id"
+    run_runner "${HARNESS_DRIVER_TIMEOUT:-60}" screenshot "$(cdp_of "$id")" "$out" "$width"
+    if [ "$RRC" -ne 0 ] || [ ! -s "$out" ]; then
+      echo "web: screenshot failed (runner exit $RRC)" >&2
+      exit 1
+    fi
+    ;;
+  ui)
+    [ $# -eq 1 ] || die_usage "usage: ui <id>"
+    check_id "$1"
+    require_online "$1"
+    run_runner "${HARNESS_DRIVER_TIMEOUT:-60}" snapshot "$(cdp_of "$1")"
+    [ "$RRC" -eq 0 ] || {
+      echo "web: accessibility snapshot failed (runner exit $RRC)" >&2
+      exit 1
+    }
+    printf '%s\n' "$ROUT"
+    ;;
+  logs)
+    [ $# -ge 1 ] || die_usage "usage: logs <id> [--since EPOCH]"
+    id="$1"
+    shift
+    since=0
+    if [ $# -gt 0 ]; then
+      [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: logs <id> [--since EPOCH]"
+      since="$2"
+    fi
+    check_id "$id"
+    require_online "$id"
+    ensure_collector "$id"
+    awk -v since="$since" '$1 + 0 >= since + 0 { print }' "$SESS/$id/console.log"
+    ;;
+  serve)
+    [ $# -eq 2 ] || die_usage "usage: serve <id> <dir>"
+    check_id "$1"
+    [ -d "$2" ] || die_usage "not a directory: $2"
+    require_online "$1"
+    d="$SESS/$1"
+    mkdir -p "$d"
+    stop_recorded "$d/serve.pid" http.server
+    port="$(free_port)"
+    root="$(h_realpath "$2")"
+    start_bg "$d/serve.pid" python3 -I -m http.server --bind 127.0.0.1 --directory "$root" "$port"
+    i=0
+    while [ "$i" -lt 50 ] && ! port_answers "$port"; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if ! port_answers "$port"; then
+      stop_recorded "$d/serve.pid" http.server
+      echo "web: static server did not start" >&2
+      exit 1
+    fi
+    echo "http://127.0.0.1:$port/" | tee "$d/serve.url"
+    ;;
+  release)
+    [ $# -eq 1 ] || die_usage "usage: release <id>"
+    check_id "$1"
+    d="$SESS/$1"
+    if [ -d "$d" ]; then
+      stop_recorded "$d/collector.pid" web-runner
+      stop_recorded "$d/serve.pid" http.server
+      if [ -f "$d/own" ]; then
+        # best effort: close pages politely, then stop the browser this driver started
+        run_runner 8 close "$(cat "$d/cdp")" || true
+        stop_recorded "$d/pid" "--user-data-dir=$d/profile"
+      fi
+      rm -rf "$d"
+    fi
+    ;;
+esac

@@ -1,0 +1,50 @@
+{
+  "task_id": "ABC-001-legacy-all-done",
+  "created": "2026-01-05T10:00:00Z",
+  "status": "executing",
+  "isolation": "in-place",
+  "branch": null,
+  "worktree": null,
+  "phases": {
+    "flow_init": {
+      "status": "done",
+      "skipped": true
+    },
+    "research": {
+      "status": "done",
+      "iter": 1,
+      "spec_path": "research/spec.md"
+    },
+    "planning": {
+      "status": "done",
+      "iter": 1,
+      "plan_index": "plan/index.md"
+    },
+    "critique": {
+      "status": "pass",
+      "iter": 1
+    },
+    "execution": {
+      "status": "done",
+      "waves_total": 3,
+      "waves_done": 3
+    },
+    "verification": {
+      "status": "pass",
+      "iter": 1
+    },
+    "flow_build": {
+      "status": "done",
+      "iter": 1
+    },
+    "flow_release": {
+      "status": "done",
+      "iter": 1
+    }
+  },
+  "zz_unknown": {
+    "b": 1,
+    "a": 2
+  },
+  "custom_note": "caf\u00e9 kept"
+}

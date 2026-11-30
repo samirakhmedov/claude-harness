@@ -1,0 +1,3 @@
+harness-status: 0 task(s)
+pool: testing plugin not registered
+night report: none

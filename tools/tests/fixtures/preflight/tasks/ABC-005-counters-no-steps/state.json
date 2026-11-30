@@ -1,0 +1,25 @@
+{
+  "task_id": "ABC-005-counters-no-steps",
+  "created": "2026-01-01T00:00:00Z",
+  "status": "planned",
+  "isolation": "worktree",
+  "branch": "ABC-005-counters-no-steps",
+  "worktree": ".worktrees/ABC-005-counters-no-steps",
+  "phases": {
+    "research": {
+      "status": "done"
+    },
+    "planning": {
+      "status": "done"
+    },
+    "critique": {
+      "status": "pass"
+    }
+  },
+  "counters": {
+    "plan_critique_rounds": 1,
+    "spec_agent_iterations": 0,
+    "decisions": 0,
+    "live_attempts": 0
+  }
+}

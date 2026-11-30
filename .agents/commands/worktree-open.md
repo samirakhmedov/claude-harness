@@ -4,6 +4,8 @@ allowed-tools: Bash, Read
 argument-hint: --branch <name> | --task <TASK_ID>
 model: haiku
 ---
+> DEPRECATED: use /harness:worktree-open. This legacy command is removed in the cutover wave.
+
 
 # /worktree-open
 

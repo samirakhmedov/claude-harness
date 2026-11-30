@@ -1,0 +1,1432 @@
+{
+  "schema": 1,
+  "defaults": {
+    "mode": "full",
+    "profile": "light",
+    "skip": [],
+    "max_parallel": 2,
+    "critic_cap": 2,
+    "allow_high_risk": false,
+    "unattended": false,
+    "uat": "defer",
+    "usage_limit_max_wait_hours": null
+  },
+  "modes": {
+    "full": {
+      "skip": []
+    },
+    "lean": {
+      "skip": [
+        "init.harness",
+        "init.needs",
+        "init.bundle",
+        "init.critic",
+        "research.topic.sources",
+        "research.topic.resources",
+        "research.topic.planning-approach",
+        "research.topic.specialists",
+        "research.critic",
+        "spec.code-style",
+        "spec.maintenance",
+        "spec.design",
+        "spec.lint-rules",
+        "spec.agile",
+        "spec.critic",
+        "build.verify-each-wave",
+        "build.critic",
+        "release.retro",
+        "release.critic"
+      ]
+    }
+  },
+  "profiles": {
+    "light": {
+      "stages": [
+        "prepare",
+        "research",
+        "plan",
+        "build",
+        "release"
+      ]
+    },
+    "full": {
+      "stages": [
+        "prepare",
+        "research",
+        "spec",
+        "plan",
+        "build",
+        "release"
+      ]
+    }
+  },
+  "never_skip": {
+    "steps": [
+      "prepare.preflight",
+      "prepare.isolation",
+      "research.topic.stack",
+      "research.topic.testing",
+      "research.researcher",
+      "spec.requirements",
+      "spec.testing",
+      "spec.architecture",
+      "plan.planner",
+      "plan.critique",
+      "build.final-verifier",
+      "build.snapshots",
+      "build.executors",
+      "build.owner-checks",
+      "release.close"
+    ],
+    "always_on": [
+      "task-id-regex",
+      "preflight",
+      "state-writes",
+      "handoffs",
+      "safety-rules",
+      "live-call-budget",
+      "plan-defect-rules",
+      "fail-closed-gates"
+    ]
+  },
+  "preflight_mode": "inject+hook",
+  "stages": [
+    {
+      "id": "init",
+      "command": null,
+      "order": 0,
+      "requires": {
+        "state": {},
+        "files": [],
+        "audit_prev": false
+      },
+      "produces": [],
+      "handoff": null,
+      "assumption": "Retired stage kept only so legacy step records stay readable; new tasks never enter it."
+    },
+    {
+      "id": "prepare",
+      "command": "task",
+      "order": 1,
+      "requires": {
+        "state": {},
+        "files": [],
+        "audit_prev": false
+      },
+      "produces": [
+        "task.md",
+        "state.json"
+      ],
+      "handoff": null,
+      "assumption": "Assumes a task cannot be trusted to start from a prepared environment unless code creates the task directory, state and isolation first."
+    },
+    {
+      "id": "research",
+      "command": "task",
+      "order": 2,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "keys": [
+            "isolation"
+          ]
+        },
+        "files": [
+          "task.md",
+          "state.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": [
+        "research/spec.md"
+      ],
+      "handoff": "handoff/research.md",
+      "assumption": "Assumes the model plans badly without gathered facts, so research precedes any plan."
+    },
+    {
+      "id": "spec",
+      "command": "task",
+      "order": 3,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "keys": [
+            "isolation"
+          ]
+        },
+        "files": [
+          "task.md",
+          "handoff/research.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": [
+        "research/spec.md",
+        "specs/"
+      ],
+      "handoff": "handoff/spec.md",
+      "assumption": "Assumes large work needs written specifications before planning; the light profile omits this stage."
+    },
+    {
+      "id": "plan",
+      "command": "task",
+      "order": 4,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "phases": {
+            "research": "done"
+          }
+        },
+        "files": [
+          "task.md",
+          "research/spec.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": [
+        "plan/index.md",
+        "plan/waves.json"
+      ],
+      "handoff": null,
+      "assumption": "Assumes the model cannot hold a large change in one pass, so a critiqued plan with parallel waves precedes any implementation."
+    },
+    {
+      "id": "build",
+      "command": "build",
+      "order": 5,
+      "requires": {
+        "state": {
+          "status": [
+            "planned",
+            "executing"
+          ],
+          "phases": {
+            "critique": "pass"
+          }
+        },
+        "files": [
+          "plan/index.md",
+          "plan/waves.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": [
+        "execution/executor-log.md",
+        "verification/verification.md"
+      ],
+      "handoff": "handoff/build.md",
+      "assumption": "Assumes executors need isolation and an independent verifier, so implementation runs per wave and ends at one completion gate."
+    },
+    {
+      "id": "release",
+      "command": "release",
+      "order": 6,
+      "requires": {
+        "state": {
+          "status": [
+            "executing"
+          ],
+          "phases": {
+            "execution": "done"
+          }
+        },
+        "files": [
+          "verification/verification.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": [
+        "handoff/release.md"
+      ],
+      "handoff": "handoff/release.md",
+      "assumption": "Assumes done is declared too early unless one closing stage audits the whole ledger first."
+    }
+  ],
+  "steps": [
+    {
+      "id": "prepare.preflight",
+      "stage": "prepare",
+      "order": 10,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Assumes the model will not reliably check its own preconditions (root, capabilities, task id, state), so a script runs them first and aborts the command on failure.",
+      "legacy": null,
+      "note": "deterministic preflight before any model reasoning"
+    },
+    {
+      "id": "prepare.isolation",
+      "stage": "prepare",
+      "order": 20,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "state.json"
+      ],
+      "assumption": "Assumes the model cannot be trusted to pick or record the isolation mode, so a script detects git state and writes it before research.",
+      "legacy": null,
+      "note": "creates or validates the worktree, or records in-place"
+    },
+    {
+      "id": "init.scope",
+      "stage": "init",
+      "order": 10,
+      "owner": "agent",
+      "agent": "fl-scoper",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/00-scope.md"
+      ],
+      "assumption": "Assumes the model cannot size a brief reliably unprompted, so a scoper fixes the depth tier and topic list before research starts.",
+      "legacy": null,
+      "note": "replaced by default tier `light` plus a one-line scope when skipped",
+      "runs_in": "prepare"
+    },
+    {
+      "id": "init.harness",
+      "stage": "init",
+      "order": 20,
+      "owner": "command",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Retired: assumed a separate harness profile had to be proposed before research; the single-environment path needs none.",
+      "legacy": null,
+      "note": "retired, no replacement",
+      "retired": true
+    },
+    {
+      "id": "init.needs",
+      "stage": "init",
+      "order": 30,
+      "owner": "command",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Retired: assumed the owner approves a needs list before work starts; the policy list now replaces that approval.",
+      "legacy": null,
+      "note": "retired, no replacement",
+      "retired": true
+    },
+    {
+      "id": "init.bundle",
+      "stage": "init",
+      "order": 40,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Retired: assumed context had to be copied into an import directory for a second environment; one environment needs no copy.",
+      "legacy": null,
+      "note": "retired, no replacement",
+      "retired": true
+    },
+    {
+      "id": "init.critic",
+      "stage": "init",
+      "order": 50,
+      "owner": "agent",
+      "agent": null,
+      "model": "opus",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Retired: assumed the init stage needed its own critic gate; the stage no longer exists.",
+      "legacy": null,
+      "note": "retired, no replacement",
+      "retired": true
+    },
+    {
+      "id": "research.topic.sources",
+      "stage": "research",
+      "order": 20,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip-unless-needed",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/01-sources.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": ""
+    },
+    {
+      "id": "research.topic.resources",
+      "stage": "research",
+      "order": 30,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip-unless-needed",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/03-resources.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": ""
+    },
+    {
+      "id": "research.topic.planning-approach",
+      "stage": "research",
+      "order": 40,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip-unless-needed",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/05-planning-approach.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": ""
+    },
+    {
+      "id": "research.topic.specialists",
+      "stage": "research",
+      "order": 50,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip-unless-needed",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/06-specialists.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": ""
+    },
+    {
+      "id": "research.topic.stack",
+      "stage": "research",
+      "order": 60,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/02-stack.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": "feeds the spec profile table"
+    },
+    {
+      "id": "research.topic.testing",
+      "stage": "research",
+      "order": 70,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/07-testing.md"
+      ],
+      "assumption": "Assumes one parameterised topic agent researches this topic better in a clean context than the orchestrator in a shared one.",
+      "legacy": "flow-research",
+      "note": "feeds `specs/testing.md`"
+    },
+    {
+      "id": "research.qa",
+      "stage": "research",
+      "order": 80,
+      "owner": "command",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "assumptions",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "research/answers.md"
+      ],
+      "assumption": "Assumes the model cannot judge which question is blocking, so questions are batched neutrally and non-blocking ones become recorded assumptions.",
+      "legacy": "flow-research",
+      "note": "non-blocking questions become assumptions (section 17 park rules)"
+    },
+    {
+      "id": "research.critic",
+      "stage": "research",
+      "order": 90,
+      "owner": "agent",
+      "agent": "fl-critic",
+      "model": "opus",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "critique/research.md"
+      ],
+      "assumption": "Assumes the producing session overrates its own research, so a separate stronger critic tries to falsify its top claims.",
+      "legacy": "flow-research",
+      "note": ""
+    },
+    {
+      "id": "research.researcher",
+      "stage": "research",
+      "order": 10,
+      "owner": "agent",
+      "agent": "wf-researcher",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/spec.md"
+      ],
+      "assumption": "Assumes a single researcher pass is enough for a small task, so the topic fan-out and the spec stage are skipped on the light profile.",
+      "legacy": "plan-task",
+      "note": "light-profile research: one researcher writes the spec"
+    },
+    {
+      "id": "spec.requirements",
+      "stage": "spec",
+      "order": 10,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/requirements.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": "becomes spec section 2"
+    },
+    {
+      "id": "spec.testing",
+      "stage": "spec",
+      "order": 20,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/testing.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": "becomes spec section 4"
+    },
+    {
+      "id": "spec.architecture",
+      "stage": "spec",
+      "order": 30,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/architecture.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": "becomes spec section 5"
+    },
+    {
+      "id": "spec.code-style",
+      "stage": "spec",
+      "order": 40,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/code-style.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": ""
+    },
+    {
+      "id": "spec.maintenance",
+      "stage": "spec",
+      "order": 50,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/maintenance.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": ""
+    },
+    {
+      "id": "spec.design",
+      "stage": "spec",
+      "order": 60,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/design.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": ""
+    },
+    {
+      "id": "spec.lint-rules",
+      "stage": "spec",
+      "order": 70,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "specs/lint-rules.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": "the verifier then records \"linter skipped\""
+    },
+    {
+      "id": "spec.agile",
+      "stage": "spec",
+      "order": 80,
+      "owner": "agent",
+      "agent": "fl-spec",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "plan/agile.md"
+      ],
+      "assumption": "Assumes a dedicated spec writer working from a topic file keeps this document consistent with the research better than free-form drafting.",
+      "legacy": "flow-spec",
+      "note": "`plan/agile.md`"
+    },
+    {
+      "id": "spec.critic",
+      "stage": "spec",
+      "order": 90,
+      "owner": "agent",
+      "agent": "fl-critic",
+      "model": "opus",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "critique/spec.md"
+      ],
+      "assumption": "Assumes spec writers miss cross-document contradictions, so a separate critic reads all specs against the rubric.",
+      "legacy": "flow-spec",
+      "note": "the plan critique (`plan.critique`) still runs"
+    },
+    {
+      "id": "plan.planner",
+      "stage": "plan",
+      "order": 10,
+      "owner": "agent",
+      "agent": "wf-planner",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "research/spec.md"
+        ]
+      },
+      "produces": [
+        "plan/index.md",
+        "plan/waves.json"
+      ],
+      "assumption": "Assumes the model cannot hold a large change in one pass, so work is cut into atomic parts with disjoint files and parallel waves.",
+      "legacy": "plan-task",
+      "note": "produces `waves.json`"
+    },
+    {
+      "id": "plan.critique",
+      "stage": "plan",
+      "order": 20,
+      "owner": "agent",
+      "agent": "wf-critique",
+      "model": "opus",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "plan/waves.json"
+        ]
+      },
+      "produces": [
+        "critique/critique.md"
+      ],
+      "assumption": "Assumes the planner misses atomicity, overlap and wave defects in its own output, so a stronger model checks the plan before any code is written.",
+      "legacy": "plan-task",
+      "note": "atomicity and waves check"
+    },
+    {
+      "id": "build.verify-each-wave",
+      "stage": "build",
+      "order": 30,
+      "owner": "agent",
+      "agent": "wf-verifier",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "execution/executor-log.md"
+        ]
+      },
+      "produces": [
+        "verification/wave-*.md"
+      ],
+      "assumption": "Assumes defects compound across waves, so a verifier and linter check each wave before the next one starts.",
+      "legacy": "execute-task",
+      "note": "on in `full`, off in `lean`"
+    },
+    {
+      "id": "build.final-verifier",
+      "stage": "build",
+      "order": 70,
+      "owner": "agent",
+      "agent": "wf-verifier",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "execution/executor-log.md"
+        ]
+      },
+      "produces": [
+        "verification/verification.md"
+      ],
+      "assumption": "Assumes executors report success they did not achieve, so an independent verifier re-runs every gate and is the only completion gate.",
+      "legacy": "execute-task",
+      "note": "the only completion gate"
+    },
+    {
+      "id": "build.snapshots",
+      "stage": "build",
+      "order": 10,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "plan/waves.json"
+        ]
+      },
+      "produces": [
+        "execution/snapshots/"
+      ],
+      "assumption": "Assumes an executor can damage files when nothing isolates it, so in-place runs archive each wave first as the manual rollback path.",
+      "legacy": "execute-task",
+      "note": "in-place rollback path (section 6)",
+      "applies_when": {
+        "isolation": "in-place"
+      }
+    },
+    {
+      "id": "build.critic",
+      "stage": "build",
+      "order": 80,
+      "owner": "agent",
+      "agent": "fl-critic",
+      "model": "opus",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "critique/build.md"
+      ],
+      "assumption": "Assumes the build session overrates its own result, so a separate critic checks the stage against the rubric.",
+      "legacy": "flow-build",
+      "note": "the verifier already gates"
+    },
+    {
+      "id": "build.executors",
+      "stage": "build",
+      "order": 20,
+      "owner": "agent",
+      "agent": "wf-executor",
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "plan/waves.json"
+        ]
+      },
+      "produces": [
+        "execution/executor-log.md"
+      ],
+      "assumption": "Assumes a small model executes one atomic, fully specified part reliably; judgement-heavy parts are escalated to a stronger model.",
+      "legacy": "execute-task",
+      "note": "one executor per plan part, parallel within a wave"
+    },
+    {
+      "id": "build.pre-verify",
+      "stage": "build",
+      "order": 40,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "yes",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "plan/waves.json"
+        ]
+      },
+      "produces": [],
+      "assumption": "Assumes cheap deterministic gates catch most defects before the costly verifier runs, so scripts run them first.",
+      "legacy": null,
+      "note": "cheap deterministic gates before the verifier"
+    },
+    {
+      "id": "build.owner-checks",
+      "stage": "build",
+      "order": 50,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "execution/owner-checks.md"
+      ],
+      "assumption": "Assumes an owner-decided review or check is silently dropped under time pressure, so a script requires each listed check to run or be deferred with a command.",
+      "legacy": null,
+      "note": "owner-decided checks must run or be deferred with a command"
+    },
+    {
+      "id": "build.device-test",
+      "stage": "build",
+      "order": 60,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "conditional",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "execution/executor-log.md"
+        ]
+      },
+      "produces": [
+        "execution/device-test.md"
+      ],
+      "assumption": "Assumes behaviour on a real device or emulator cannot be proven by static gates, so a driver-backed tester runs only when a usable driver exists; the core never requires it.",
+      "legacy": null,
+      "note": "skipped with DEFERRED when no usable driver is advertised or the testing plugin is absent; the core never requires it",
+      "applies_when": {
+        "driver_usable": true
+      }
+    },
+    {
+      "id": "release.e2e",
+      "stage": "release",
+      "order": 10,
+      "owner": "agent",
+      "agent": "fl-release",
+      "model": "sonnet",
+      "skippable": "conditional",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "verification/verification.md"
+        ]
+      },
+      "produces": [
+        "release/e2e.md"
+      ],
+      "assumption": "Assumes unit-level gates miss integration failures, so deterministic end-to-end checks run when the spec defines them.",
+      "legacy": "flow-release",
+      "note": "kept when the spec has an E2E check; otherwise DEFERRED"
+    },
+    {
+      "id": "release.uat",
+      "stage": "release",
+      "order": 20,
+      "owner": "agent",
+      "agent": "fl-release",
+      "model": "sonnet",
+      "skippable": "defer",
+      "lean": "defer",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "verification/verification.md"
+        ]
+      },
+      "produces": [
+        "release/uat.md"
+      ],
+      "assumption": "Assumes only the owner can accept behaviour, so a checklist is filled and unattended runs record every row as not tested.",
+      "legacy": "flow-release",
+      "note": "unattended: all rows `not tested`, DEFERRED with the checklist"
+    },
+    {
+      "id": "release.retro",
+      "stage": "release",
+      "order": 30,
+      "owner": "agent",
+      "agent": "fl-release",
+      "model": "sonnet",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "verification/verification.md"
+        ]
+      },
+      "produces": [
+        "release/retro.md"
+      ],
+      "assumption": "Assumes the same mistakes repeat unless lessons are written down, so a retrospective proposes a few concrete edits.",
+      "legacy": "flow-release",
+      "note": ""
+    },
+    {
+      "id": "release.critic",
+      "stage": "release",
+      "order": 40,
+      "owner": "agent",
+      "agent": "fl-critic",
+      "model": "opus",
+      "skippable": "yes",
+      "lean": "skip",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "critique/release.md"
+      ],
+      "assumption": "Assumes the release session overrates its own checks, so a separate critic reviews the stage against the rubric.",
+      "legacy": "flow-release",
+      "note": ""
+    },
+    {
+      "id": "release.close",
+      "stage": "release",
+      "order": 90,
+      "owner": "command",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "verification/verification.md"
+        ]
+      },
+      "produces": [
+        "handoff/release.md"
+      ],
+      "assumption": "Assumes a task is declared done too early, so one closing step checks owner checks and budget, records itself, audits the release ledger and only then moves the status to done.",
+      "legacy": null,
+      "note": "closing step of both profiles; the only step that moves top-level status to done"
+    }
+  ],
+  "transitions": {
+    "status": [
+      {
+        "from": null,
+        "to": "planning",
+        "stage": "prepare"
+      },
+      {
+        "from": "planning",
+        "to": "planned",
+        "stage": "plan"
+      },
+      {
+        "from": "planned",
+        "to": "executing",
+        "stage": "build"
+      },
+      {
+        "from": "executing",
+        "to": "done",
+        "stage": "release"
+      },
+      {
+        "from": "*",
+        "to": "failed",
+        "stage": "*"
+      }
+    ],
+    "phases.research.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "research",
+        "requires_keys": [
+          "isolation"
+        ]
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "research"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "research"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "research",
+        "requires_keys": [
+          "isolation"
+        ]
+      }
+    ],
+    "phases.planning.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "plan"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "plan"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "plan"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "plan"
+      }
+    ],
+    "phases.critique.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "plan"
+      },
+      {
+        "from": "in_progress",
+        "to": "pass",
+        "stage": "plan"
+      },
+      {
+        "from": "in_progress",
+        "to": "fail",
+        "stage": "plan"
+      },
+      {
+        "from": "fail",
+        "to": "in_progress",
+        "stage": "plan"
+      }
+    ],
+    "phases.execution.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "build",
+        "forbid": [
+          "status"
+        ]
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "build"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "build"
+      }
+    ],
+    "phases.verification.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "pass",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "pass_with_deferred",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "fail",
+        "stage": "build"
+      },
+      {
+        "from": "fail",
+        "to": "in_progress",
+        "stage": "build"
+      }
+    ],
+    "phases.flow_research.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "research",
+        "requires_keys": [
+          "isolation"
+        ]
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "research"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "research"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "research",
+        "requires_keys": [
+          "isolation"
+        ]
+      }
+    ],
+    "phases.flow_spec.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "spec"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "spec"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "spec"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "spec"
+      }
+    ],
+    "phases.flow_build.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "build"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "build"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "build"
+      }
+    ],
+    "phases.flow_release.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "release"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "release"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "release"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "release"
+      }
+    ]
+  }
+}

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake claude for tools/tests/test-run.sh. It never contacts anything: it replays fixture streams.
+# Environment: STUB_FIXTURES (fixture dir), STUB_LOG (launch log), STUB_SEQ (space separated scenario per
+# launch, the last one repeats), STUB_TASK_DIR and STUB_UD (task and unattended dirs), STUB_METER_FILE
+# (counter file to sample), STUB_CLOCK_FILE and STUB_CLOCK_BASE (fake clock the scenarios may move), STUB_AUTH.
+fx="${STUB_FIXTURES:?}"
+log="${STUB_LOG:?}"
+
+if [ "${1:-}" = auth ]; then
+  printf 'auth %s\n' "$*" >>"$log.auth"
+  if [ "${STUB_AUTH:-ok}" = out ]; then echo '{"loggedIn": false}'; else echo '{"loggedIn": true}'; fi
+  exit 0
+fi
+
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = -p ]; then prompt="$a"; fi
+  prev="$a"
+done
+
+meter=0
+if [ -n "${STUB_METER_FILE:-}" ] && [ -f "$STUB_METER_FILE" ]; then
+  meter="$(wc -l <"$STUB_METER_FILE" | tr -d ' ')"
+fi
+
+emit() { cat "$fx/$1"; }
+
+if [ "$prompt" = "Reply with OK" ]; then
+  printf 'probe meter=%s args=%s\n' "$meter" "$*" >>"$log"
+  emit init-ok.jsonl
+  emit result-ok.jsonl
+  exit 0
+fi
+
+n=1
+if [ -f "$log.n" ]; then n=$(($(cat "$log.n") + 1)); fi
+printf '%s\n' "$n" >"$log.n"
+scenario=ok
+i=0
+for w in ${STUB_SEQ:-ok}; do
+  i=$((i + 1))
+  scenario="$w"
+  if [ "$i" -ge "$n" ]; then break; fi
+done
+printf 'launch n=%s scenario=%s meter=%s args=%s\n' "$n" "$scenario" "$meter" "$*" >>"$log"
+
+mark_done() {
+  local f="${STUB_TASK_DIR:?}/state.json" expr
+  case "$prompt" in
+    "/harness:task "*) expr='.status = "planned"' ;;
+    "/harness:build "*) expr='.phases.execution.status = "done"' ;;
+    "/harness:release "*) expr='.status = "done"' ;;
+    *) return 0 ;;
+  esac
+  jq "$expr" "$f" >"$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# linger SECONDS_TO_ADD: move the fake clock, then wait; a TERM puts the clock back and ends the stub.
+linger() {
+  local sp
+  if [ -n "${STUB_CLOCK_FILE:-}" ]; then printf '%s\n' $((STUB_CLOCK_BASE + $1)) >"$STUB_CLOCK_FILE"; fi
+  /bin/sleep 30 &
+  sp=$!
+  trap 'kill "$sp" 2>/dev/null || true; if [ -n "${STUB_CLOCK_FILE:-}" ]; then printf "%s\n" "$STUB_CLOCK_BASE" >"$STUB_CLOCK_FILE"; fi; exit 143' TERM
+  wait "$sp" || true
+  exit 143
+}
+
+case "$scenario" in
+  ok)
+    emit init-ok.jsonl
+    emit result-ok.jsonl
+    mark_done
+    exit 0
+    ;;
+  ok-linger)
+    emit init-ok.jsonl
+    emit result-ok.jsonl
+    mark_done
+    exec /bin/sleep 30
+    ;;
+  ok-nodone)
+    emit init-ok.jsonl
+    emit result-ok.jsonl
+    exit 0
+    ;;
+  parked)
+    emit init-ok.jsonl
+    emit result-ok.jsonl
+    printf 'blocking question\n' >>"${STUB_UD:?}/PARKED.md"
+    exit 0
+    ;;
+  auth)
+    emit init-ok.jsonl
+    emit result-auth.jsonl
+    exit 1
+    ;;
+  limit)
+    emit init-ok.jsonl
+    emit result-limit.jsonl
+    exit 1
+    ;;
+  transient)
+    emit init-ok.jsonl
+    emit result-transient.jsonl
+    exit 1
+    ;;
+  failed)
+    emit init-ok.jsonl
+    emit result-failed.jsonl
+    exit 1
+    ;;
+  noplugin)
+    emit init-no-plugin.jsonl
+    exec /bin/sleep 30
+    ;;
+  pluginerr)
+    emit init-plugin-errors.jsonl
+    exec /bin/sleep 30
+    ;;
+  hang)
+    emit init-ok.jsonl
+    linger 360000
+    ;;
+  wave)
+    emit init-ok.jsonl
+    linger 2700
+    ;;
+  slow)
+    emit init-ok.jsonl
+    linger 300
+    ;;
+  stop)
+    emit init-ok.jsonl
+    : >"${STUB_UD:?}/STOP"
+    exec /bin/sleep 30
+    ;;
+  *)
+    echo "stub claude: unknown scenario $scenario" >&2
+    exit 99
+    ;;
+esac

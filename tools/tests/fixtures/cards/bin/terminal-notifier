@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake notifier for tools/tests/test-cards.sh: logs its argument vector, shows nothing.
+printf '%s\n' "$*" >>"${STUB_NOTIFY_LOG:?}"
+exit 0

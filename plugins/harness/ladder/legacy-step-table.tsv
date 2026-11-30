@@ -1,0 +1,32 @@
+init.scope	init	yes	keep	replaced by default tier `light` plus a one-line scope when skipped
+init.harness	init	yes	skip	the sbx path needs no harness profile
+init.needs	init	yes	skip	the policy list replaces the approval
+init.bundle	init	yes	skip	legacy copy step
+init.critic	init	yes	skip	gate for a stage that no longer exists
+research.topic.sources	research	yes	skip unless needed	
+research.topic.resources	research	yes	skip unless needed	
+research.topic.planning-approach	research	yes	skip unless needed	
+research.topic.specialists	research	yes	skip unless needed	
+research.topic.stack	research	no	keep	feeds the spec profile table
+research.topic.testing	research	no	keep	feeds `specs/testing.md`
+research.qa	research	yes	assumptions	non-blocking questions become assumptions (section 17 park rules)
+research.critic	research	yes	skip	
+spec.requirements	spec	no	keep	becomes spec section 2
+spec.testing	spec	no	keep	becomes spec section 4
+spec.architecture	spec	no	keep	becomes spec section 5
+spec.code-style	spec	yes	skip	
+spec.maintenance	spec	yes	skip	
+spec.design	spec	yes	skip	
+spec.lint-rules	spec	yes	skip	the verifier then records "linter skipped"
+spec.agile	spec	yes	skip	`plan/agile.md`
+spec.critic	spec	yes	skip	the plan critique (`plan.critique`) still runs
+plan.planner	plan	no	keep	produces `waves.json`
+plan.critique	plan	no	keep	atomicity and waves check
+build.verify-each-wave	build	yes	skip	on in `full`, off in `lean`
+build.final-verifier	build	no	keep	the only completion gate
+build.snapshots	build	no	keep	in-place rollback path (section 6)
+build.critic	build	yes	skip	the verifier already gates
+release.e2e	release	conditional	keep	kept when the spec has an E2E check; otherwise DEFERRED
+release.uat	release	defer	defer	unattended: all rows `not tested`, DEFERRED with the checklist
+release.retro	release	yes	skip	
+release.critic	release	yes	skip	

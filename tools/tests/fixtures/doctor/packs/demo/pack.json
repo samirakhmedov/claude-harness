@@ -1,0 +1,8 @@
+{
+  "name": "demo",
+  "detect": "test -f marker.txt",
+  "probes": [
+    {"id": "has-marker", "command": "test -f marker.txt", "kind": "bool"},
+    {"id": "demo-version", "command": "echo demo 1.2.3", "kind": "version"}
+  ]
+}

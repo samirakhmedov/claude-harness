@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "measured_utc": "2026-01-05T10:00:00Z",
+  "host_id": "5b9f1c0c1e0b4f4f8d7c3a2b6e9d0a1f5b9f1c0c1e0b4f4f8d7c3a2b6e9d0a1f",
+  "profile": "host",
+  "os": "darwin",
+  "os_version": "15.1",
+  "arch": "arm64",
+  "shell": {
+    "bash_version": "3.2.57(1)-release"
+  },
+  "tools": {
+    "bash": {"present": true, "path": "/bin/bash", "version": "3.2.57"},
+    "git": {"present": true, "path": "/usr/bin/git", "version": "2.39.5"},
+    "python3": {"present": true, "path": "/usr/bin/python3", "version": "3.12.1"},
+    "jq": {"present": true, "path": "/usr/bin/jq", "version": "1.7.1"},
+    "node": {"present": true, "path": "/usr/local/bin/node", "version": "22.1.0"},
+    "claude": {"present": true, "path": "/usr/local/bin/claude", "version": "2.1.322"},
+    "gh": {"present": false, "path": null},
+    "brew": {"present": true, "path": "/opt/homebrew/bin/brew", "version": "4.4.0"},
+    "docker": {"present": true, "path": "/opt/homebrew/bin/docker", "version": "27.0.1"},
+    "tmux": {"present": false, "path": null},
+    "shellcheck": {"present": false, "path": null},
+    "timeout": {"present": true, "path": "/usr/bin/timeout"},
+    "shasum": {"present": true, "path": "/usr/bin/shasum"},
+    "sbx": {"present": false, "path": null},
+    "adb": {"present": true, "path": "/opt/homebrew/bin/adb"}
+  },
+  "capabilities": {
+    "docker_daemon": false,
+    "network_github": null,
+    "git_ssh_github": null,
+    "loopback_ephemeral": true
+  },
+  "claude": {
+    "version": "2.1.322",
+    "plugin_version": "0.1.0"
+  },
+  "drivers": {
+    "fake-usable": {"usable": true, "reason": "fake driver ready", "platforms": ["any"], "version": "1.0"},
+    "fake-unusable": {"usable": false, "reason": "fake tool missing", "platforms": ["any"]}
+  },
+  "packs": {
+    "demo": {
+      "detected": true,
+      "probes": {
+        "has-marker": {"ok": true, "value": "true"},
+        "demo-version": {"ok": true, "value": "1.2.3"}
+      }
+    }
+  },
+  "ttl_seconds": 86400
+}

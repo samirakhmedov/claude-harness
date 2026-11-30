@@ -4,6 +4,8 @@ allowed-tools: WebSearch, WebFetch, Write, Read, Bash
 argument-hint: <question> [--task <TASK_ID>]
 model: sonnet
 ---
+> DEPRECATED: use /harness:web-research. This legacy command is removed in the cutover wave.
+
 
 # web-research
 

@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# harness-doctor: measures the host, selects the runtime profile and owns the capability file.
+set -euo pipefail
+# Usage: harness-doctor <mode> [options]
+#   check                  read-only OK/WARN/FAIL rows; exit 1 when a row FAILs
+#   write                  measure and write host-capabilities.json atomically; prints its path
+#   --json                 print the capability file (with --require: only when it is valid)
+#   --profile              print host or sbx
+#   --require              exit 0 when the file is valid, fresh and from this host, else exit 10
+#   --snapshot <task_dir>  re-measure and write <task_dir>/execution/host-capabilities.md
+#   --discover             write <project>/.tasks/_harness/project-profile.json (needs --project-root)
+#   validate <file>        check a capability file against the schema (unknown keys are errors)
+# Options: --data-dir D   --project-root D   --plugin-root D   --net (probe network capabilities)
+# Data directory: --data-dir > HARNESS_HOME > $HOME/.claude/harness. The file is host-capabilities.json.
+# Profile: sbx iff the sandbox marker is set, SANDBOX_NAME is non-empty and uname -s is Linux, else host;
+# HARNESS_PROFILE overrides (logged). This script is the only place in the plugin that reads the marker.
+# Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE.
+# Exit codes: 0 ok, 1 FAIL rows or invalid file, 2 usage, 10 capability file not usable (run /harness:setup).
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+SELF_ROOT="$(cd "$here/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$SELF_ROOT/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/capabilities.sh
+. "$SELF_ROOT/lib/capabilities.sh"
+# shellcheck source=plugins/harness/lib/drivers-scan.sh
+. "$SELF_ROOT/lib/drivers-scan.sh"
+
+die() {
+  echo "harness-doctor: $*" >&2
+  exit 2
+}
+
+usage() {
+  cat <<'EOF'
+usage: harness-doctor check|write|--json|--profile|--require|--snapshot <task_dir>|--discover|validate <file>
+       options: --data-dir D  --project-root D  --plugin-root D  --net
+EOF
+}
+
+HD_TMP=""
+cleanup() {
+  case "$HD_TMP" in
+    */harness-doctor.??????*) rm -rf "$HD_TMP" ;;
+  esac
+}
+trap cleanup EXIT
+
+need_tmp() {
+  if [ -z "$HD_TMP" ]; then
+    HD_TMP="$(h_mktemp_dir harness-doctor)"
+  fi
+}
+
+compute_profile() {
+  local u="${HARNESS_FAKE_UNAME_S:-}"
+  if [ -n "${HARNESS_PROFILE:-}" ]; then
+    case "$HARNESS_PROFILE" in
+      host | sbx) ;;
+      *) die "HARNESS_PROFILE must be host or sbx, got: $HARNESS_PROFILE" ;;
+    esac
+    echo "harness-doctor: profile override HARNESS_PROFILE=$HARNESS_PROFILE" >&2
+    echo "$HARNESS_PROFILE"
+    return 0
+  fi
+  [ -n "$u" ] || u="$(uname -s)"
+  if [ "${IS_SANDBOX:-}" = "1" ] && [ -n "${SANDBOX_NAME:-}" ] && [ "$u" = "Linux" ]; then
+    echo sbx
+  else
+    echo host
+  fi
+}
+
+mode=""
+data_dir_arg=""
+project_root=""
+plugin_root_arg=""
+net=0
+want_json=0
+want_require=0
+snapshot_dir=""
+validate_file=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    check | write)
+      [ -z "$mode" ] || die "only one mode allowed: $mode and $1"
+      mode="$1"
+      shift
+      ;;
+    validate)
+      [ -z "$mode" ] || die "only one mode allowed: $mode and $1"
+      mode=validate
+      [ $# -ge 2 ] || die "validate needs a file"
+      validate_file="$2"
+      shift 2
+      ;;
+    --profile)
+      [ -z "$mode" ] || die "only one mode allowed: $mode and $1"
+      mode=profile
+      shift
+      ;;
+    --discover)
+      [ -z "$mode" ] || die "only one mode allowed: $mode and $1"
+      mode=discover
+      shift
+      ;;
+    --snapshot)
+      [ -z "$mode" ] || die "only one mode allowed: $mode and $1"
+      mode=snapshot
+      [ $# -ge 2 ] || die "--snapshot needs a task directory"
+      snapshot_dir="$2"
+      shift 2
+      ;;
+    --require)
+      want_require=1
+      shift
+      ;;
+    --json)
+      want_json=1
+      shift
+      ;;
+    --net)
+      net=1
+      shift
+      ;;
+    --data-dir | --project-root | --plugin-root)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --data-dir) data_dir_arg="$2" ;;
+        --project-root) project_root="$2" ;;
+        --plugin-root) plugin_root_arg="$2" ;;
+      esac
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+if [ -z "$mode" ]; then
+  if [ "$want_require" = 1 ]; then
+    mode=require
+  elif [ "$want_json" = 1 ]; then
+    mode=json
+  else
+    usage >&2
+    exit 2
+  fi
+fi
+
+plugin_root="${plugin_root_arg:-$SELF_ROOT}"
+
+# measure <net>: writes tools.tsv, caps.tsv, drivers.json, packs.json and measured.json into HD_TMP.
+measure() {
+  local netflag="$1" profile data
+  need_tmp
+  profile="$(compute_profile)"
+  data="$(cap_data_dir "$data_dir_arg")"
+  cap_measure_tools "$HD_TMP/tools.tsv"
+  cap_measure_caps "$HD_TMP/caps.tsv" "$netflag"
+  drv_scan "$project_root" "$data" "$HD_TMP/driver-state" >"$HD_TMP/drivers.json" 2>"$HD_TMP/drivers.warn"
+  cap_run_packs "$plugin_root" "$project_root" >"$HD_TMP/packs.json" 2>"$HD_TMP/packs.warn"
+  cap_assemble "$profile" "$(h_iso_from_epoch "$(h_epoch_now)")" "$(cap_host_id)" "$(h_os)" "$(cap_os_version)" \
+    "$(h_arch)" "$BASH_VERSION" "$(cap_plugin_version "$plugin_root_arg")" \
+    "$HD_TMP/tools.tsv" "$HD_TMP/caps.tsv" "$HD_TMP/drivers.json" "$HD_TMP/packs.json" >"$HD_TMP/measured.json"
+}
+
+relay_warnings() {
+  local line
+  for f in "$HD_TMP/drivers.warn" "$HD_TMP/packs.warn"; do
+    [ -s "$f" ] || continue
+    while IFS= read -r line; do
+      echo "WARN $line" >&2
+    done <"$f"
+  done
+}
+
+cap_file_path() {
+  printf '%s/%s\n' "$(cap_data_dir "$data_dir_arg")" "$CAP_FILE_NAME"
+}
+
+row() { # status name detail
+  printf '%s %s: %s\n' "$1" "$2" "$3"
+}
+
+cmd_check() {
+  local fails=0 line name rest present path ver req key val counts usable unusable total file why
+  measure "$net"
+  while IFS= read -r line; do
+    name="${line%%$'\t'*}"
+    rest="${line#*$'\t'}"
+    present="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    path="${rest%%$'\t'*}"
+    ver="${rest#*$'\t'}"
+    case " $CAP_REQUIRED_TOOLS " in
+      *" $name "*) req=1 ;;
+      *) req=0 ;;
+    esac
+    if [ "$present" = 1 ]; then
+      row OK "$name" "${ver:-version unknown} ($path)"
+    elif [ "$req" = 1 ]; then
+      row FAIL "$name" "not found; the harness cannot run without it"
+      fails=$((fails + 1))
+    else
+      row WARN "$name" "not found"
+    fi
+    if [ "$name" = claude ] && [ "$present" = 1 ]; then
+      if [ -n "$ver" ] && cap_version_ge "$ver" "$CAP_MIN_CLAUDE"; then
+        row OK claude-version "$ver (minimum $CAP_MIN_CLAUDE for hook onFailure)"
+      else
+        row WARN claude-version "${ver:-unknown} is below the minimum $CAP_MIN_CLAUDE (hook onFailure); update Claude Code"
+      fi
+    fi
+  done <"$HD_TMP/tools.tsv"
+  row OK profile "$(compute_profile)"
+  while IFS= read -r line; do
+    key="${line%%$'\t'*}"
+    val="${line#*$'\t'}"
+    case "$val" in
+      true) row OK "$key" yes ;;
+      false) row WARN "$key" "no (dependent checks are DEFERRED)" ;;
+      *) row OK "$key" "not probed (pass --net)" ;;
+    esac
+  done <"$HD_TMP/caps.tsv"
+  counts="$(drv_counts "$HD_TMP/drivers.json")"
+  usable="${counts%% *}"
+  unusable="${counts#* }"
+  total=$((usable + unusable))
+  if [ "$total" -eq 0 ]; then
+    row WARN drivers "testing plugin not registered; device tests are DEFERRED"
+  else
+    row OK drivers "$usable usable, $unusable unusable (DEFERRED)"
+  fi
+  if [ -s "$HD_TMP/drivers.warn" ]; then
+    while IFS= read -r line; do
+      row WARN drivers "$line"
+    done <"$HD_TMP/drivers.warn"
+  fi
+  if [ -s "$HD_TMP/packs.warn" ]; then
+    while IFS= read -r line; do
+      row WARN packs "$line"
+    done <"$HD_TMP/packs.warn"
+  fi
+  file="$(cap_file_path)"
+  if why="$(cap_require_status "$file")"; then
+    row OK capability-file "valid and fresh"
+  else
+    row WARN capability-file "$why; run /harness:setup"
+  fi
+  if [ "$fails" -gt 0 ]; then
+    echo "harness-doctor: $fails FAIL row(s)" >&2
+    return 1
+  fi
+  return 0
+}
+
+cmd_write() {
+  local data file tmp
+  measure "$net"
+  relay_warnings
+  data="$(cap_data_dir "$data_dir_arg")"
+  file="$data/$CAP_FILE_NAME"
+  mkdir -p "$data"
+  tmp="$data/.$CAP_FILE_NAME.tmp.$$"
+  cp "$HD_TMP/measured.json" "$tmp"
+  if ! cap_validate "$tmp" >&2; then
+    rm -f "$tmp"
+    echo "harness-doctor: measured document failed its own schema" >&2
+    return 1
+  fi
+  mv -f "$tmp" "$file"
+  echo "$file"
+}
+
+cmd_require() {
+  local file why
+  file="$(cap_file_path)"
+  if why="$(cap_require_status "$file")"; then
+    if [ "$want_json" = 1 ]; then cat "$file"; fi
+    return 0
+  fi
+  echo "harness-doctor: capability file $why; run /harness:setup" >&2
+  return 10
+}
+
+cmd_json() {
+  local file
+  file="$(cap_file_path)"
+  if [ ! -f "$file" ]; then
+    echo "harness-doctor: capability file absent; run /harness:setup" >&2
+    return 10
+  fi
+  cat "$file"
+}
+
+cmd_snapshot() {
+  local out
+  [ -d "$snapshot_dir" ] || die "task directory does not exist: $snapshot_dir"
+  measure 0
+  relay_warnings
+  mkdir -p "$snapshot_dir/execution"
+  out="$snapshot_dir/execution/host-capabilities.md"
+  cap_snapshot_md "$HD_TMP/measured.json" "${snapshot_dir##*/}" >"$HD_TMP/snapshot.md"
+  cp "$HD_TMP/snapshot.md" "$out"
+  echo "$out"
+}
+
+IFS= read -r -d '' DISCOVER_PY <<'PY' || true
+import glob, json, os, shutil, sys
+
+root, now = sys.argv[1], sys.argv[2]
+SKIP = (".git", "node_modules", ".tasks", ".worktrees")
+
+def avail(tool):
+    return True if tool is None else shutil.which(tool) is not None
+
+rows = []
+
+def add(category, rel, tool, count=None):
+    row = {"category": category, "file": rel, "tool": tool, "available": avail(tool)}
+    if count is not None:
+        row["count"] = count
+    rows.append(row)
+
+def present(pattern):
+    return sorted(os.path.basename(p) for p in glob.glob(os.path.join(root, pattern)) if os.path.isfile(p))
+
+MANIFESTS = [
+    ("package.json", "npm"), ("pyproject.toml", "python3"), ("requirements*.txt", "python3"),
+    ("Cargo.toml", "cargo"), ("go.mod", "go"), ("pom.xml", "mvn"), ("build.gradle*", "gradle"),
+    ("pubspec.yaml", "dart"), ("Gemfile", "bundle"), ("Makefile", "make"), ("justfile", "just"),
+    ("Dockerfile", "docker"),
+]
+LINT = [
+    (".eslintrc*", "eslint"), ("ruff.toml", "ruff"), (".golangci.*", "golangci-lint"),
+    ("analysis_options.yaml", "dart"), (".editorconfig", None), (".pre-commit-config.yaml", "pre-commit"),
+]
+CI = [
+    (".github/workflows/*.yml", None), (".github/workflows/*.yaml", None), (".gitlab-ci.yml", None),
+    ("azure-pipelines.yml", None), (".circleci/config.yml", None), ("Jenkinsfile", None), (".travis.yml", None),
+]
+DOCS = [
+    ("CLAUDE.md", None), ("AGENTS.md", None), ("README*", None), ("CONTRIBUTING*", None), ("docs/*.md", None),
+]
+
+def scan(category, table):
+    for pattern, tool in table:
+        base = os.path.dirname(pattern)
+        for name in present(pattern):
+            add(category, os.path.join(base, name) if base else name, tool)
+
+scan("manifest", MANIFESTS)
+shell = 0
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = [d for d in dirnames if d not in SKIP]
+    depth = os.path.relpath(dirpath, root).count(os.sep) + (0 if dirpath == root else 1)
+    if depth >= 2:
+        dirnames[:] = []
+    shell += sum(1 for f in filenames if f.endswith(".sh"))
+if shell:
+    add("manifest", "*.sh", "bash", shell)
+scan("lint", LINT)
+scan("ci", CI)
+scan("convention", DOCS)
+
+discovered = any(r["category"] in ("manifest", "lint", "ci") for r in rows)
+BUILTIN = [("test -f", "test"), ("bash -n", "bash"), ("jq empty", "jq"), ("python3 -m py_compile", "python3"), ("grep -q", "grep")]
+doc = {
+    "schema": 1,
+    "discovered_utc": now,
+    "rows": rows,
+    "gates_source": "discovered" if discovered else "builtin",
+    "builtin_gates": [{"command": c, "tool": t, "available": avail(t)} for c, t in BUILTIN],
+}
+out_dir = os.path.join(root, ".tasks", "_harness")
+os.makedirs(out_dir, exist_ok=True)
+target = os.path.join(out_dir, "project-profile.json")
+tmp = target + ".tmp.%d" % os.getpid()
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, target)
+print(target)
+PY
+
+cmd_discover() {
+  [ -n "$project_root" ] || die "--discover needs --project-root"
+  [ -d "$project_root" ] || die "project root does not exist: $project_root"
+  python3 -I -c "$DISCOVER_PY" "$project_root" "$(h_iso_from_epoch "$(h_epoch_now)")"
+}
+
+cmd_validate() {
+  local out
+  [ -f "$validate_file" ] || die "no such file: $validate_file"
+  if out="$(cap_validate "$validate_file")"; then
+    echo "OK valid capability file"
+    return 0
+  fi
+  printf '%s\n' "$out" >&2
+  return 1
+}
+
+case "$mode" in
+  profile) compute_profile ;;
+  check) cmd_check ;;
+  write) cmd_write ;;
+  require) cmd_require ;;
+  json) cmd_json ;;
+  snapshot) cmd_snapshot ;;
+  discover) cmd_discover ;;
+  validate) cmd_validate ;;
+  *) die "internal: unknown mode $mode" ;;
+esac

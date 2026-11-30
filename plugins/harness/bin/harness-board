@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# harness-board: optional file-based task board. One card = one markdown file under <board>/cards/,
+# so parallel worktrees rarely conflict. A card maps to one TASK_ID, one worktree, one branch.
+set -euo pipefail
+#
+#   harness-board init                                      create the board (idempotent)
+#   harness-board add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework]
+#   harness-board module <name> "<title>" [--deps A,B]      add a module card (lane _modules)
+#   harness-board move <ID> <status> [--note "why"]         validated transition, appends to the card log
+#   harness-board next [lane]                               print the ID to take next (exit 3 = none)
+#   harness-board show <ID> | list [lane] | render          render writes <board>/BOARD.md
+#
+# Board root: --board-dir DIR (anywhere on the command line), else $HARNESS_BOARD_DIR, else
+# <harness-root>/board (harness-root next to this script, else $PWD/board). The board exists only
+# after `init`; every other command refuses an uninitialised board.
+# Statuses: new planning critique implementation testing done blocked.
+#   Card flow:   new -> planning -> critique -> implementation -> testing -> done
+#   Module flow: new -> planning -> implementation -> testing -> done
+# A step forward is one status at a time; a step back to any earlier status is allowed (rework).
+# `blocked` is reachable from any open status and remembers the status in `prev`; a blocked card
+# can only return to `prev`. A card is ready when every dep exists and is done; a forward move
+# and `next` both require readiness.
+# `next` picks among ready cards in new|planning|critique|implementation|testing: furthest-along
+# status first, then type bug before every other type, then ID order. Modules are never picked.
+# Lane and card ids match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (lane names are user data).
+# Exit codes: 0 ok, 1 refused or board problem, 2 usage or invalid argument, 3 `next` found nothing.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+if ! h_have python3; then
+  echo "harness-board: python3 is required" >&2
+  exit 2
+fi
+
+board_dir="${HARNESS_BOARD_DIR:-}"
+rest=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --board-dir)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "harness-board: --board-dir needs a directory" >&2
+        exit 2
+      fi
+      board_dir="$2"
+      shift 2
+      ;;
+    *)
+      rest[${#rest[@]}]="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$board_dir" ]; then
+  if [ -x "$here/harness-root" ]; then
+    if ! proj="$("$here/harness-root")"; then
+      echo "harness-board: cannot resolve the project root (pass --board-dir)" >&2
+      exit 2
+    fi
+  else
+    proj="$PWD"
+  fi
+  board_dir="$proj/board"
+fi
+
+HB_ROOT="$board_dir" exec python3 -I - ${rest[@]+"${rest[@]}"} <<'PY'
+import os
+import re
+import sys
+import time
+
+root = os.environ["HB_ROOT"]
+CARDS = os.path.join(root, "cards")
+CARD_FLOW = ["new", "planning", "critique", "implementation", "testing", "done"]
+MOD_FLOW = ["new", "planning", "implementation", "testing", "done"]
+STATUSES = ["new", "planning", "critique", "implementation", "testing", "done", "blocked"]
+TYPES = ("task", "bug", "rework")
+MODULES = "_modules"
+KEYS = ["id", "title", "type", "module", "status", "prev", "deps", "lane"]
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+USAGE = """usage: harness-board [--board-dir DIR] <command> ...
+  init
+  add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework]
+  module <name> "<title>" [--deps A,B]
+  move <ID> <status> [--note "why"]
+  next [lane]
+  show <ID> | list [lane] | render"""
+
+
+def die(code, msg):
+    sys.stderr.write("harness-board: %s\n" % msg)
+    sys.exit(code)
+
+
+def usage(msg=None):
+    if msg:
+        sys.stderr.write("harness-board: %s\n" % msg)
+    sys.stderr.write(USAGE + "\n")
+    sys.exit(2)
+
+
+def stamp():
+    fake = os.environ.get("HARNESS_FAKE_NOW", "")
+    t = int(fake) if fake.isdigit() else time.time()
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(t))
+
+
+def flow(lane):
+    return MOD_FLOW if lane == MODULES else CARD_FLOW
+
+
+def check_id(value, what):
+    if not ID_RE.match(value):
+        die(2, "invalid %s %r (allowed: letters, digits, '.', '_', '-'; must start with a letter or digit)" % (what, value))
+    return value
+
+
+def check_text(value, what):
+    value = value.strip()
+    if not value or len(value) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        die(2, "%s must be one non-empty line of at most 200 characters" % what)
+    return value
+
+
+def split_deps(raw):
+    deps = [d for d in raw.split(",") if d]
+    for d in deps:
+        check_id(d, "dep id")
+    return deps
+
+
+def need_board():
+    if not os.path.isdir(CARDS):
+        die(1, "board not initialised at %s (run: harness-board init)" % root)
+
+
+def card_path(cid):
+    return os.path.join(CARDS, cid + ".md")
+
+
+def parse_card(path):
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    head = {}
+    end = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end = i
+            break
+        k, sep, v = lines[i].partition(":")
+        if sep:
+            head[k.strip()] = v.strip()
+    if end is None:
+        return None
+    body = "\n".join(lines[end + 1:])
+    head["deps"] = [d for d in head.get("deps", "").split(",") if d]
+    return head, body
+
+
+def write_card(path, head, body, create=False):
+    out = ["---"]
+    for k in KEYS:
+        v = head.get(k, "")
+        out.append("%s: %s" % (k, ",".join(v) if k == "deps" else v))
+    for k in sorted(head):
+        if k not in KEYS:
+            out.append("%s: %s" % (k, head[k]))
+    out.append("---")
+    text = "\n".join(out) + "\n" + body.rstrip("\n") + "\n"
+    if create:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def load_cards(lane=None):
+    """Valid cards keyed by id. A malformed card file is reported on stderr and skipped."""
+    out = {}
+    if not os.path.isdir(CARDS):
+        return out
+    for name in sorted(os.listdir(CARDS)):
+        if not name.endswith(".md") or name.startswith("."):
+            continue
+        path = os.path.join(CARDS, name)
+        parsed = parse_card(path)
+        ok = parsed is not None
+        if ok:
+            head, body = parsed
+            ok = (head.get("id") == name[:-3] and head.get("status") in STATUSES
+                  and head.get("type") in TYPES + ("module",)
+                  and (head.get("lane") == MODULES or ID_RE.match(head.get("lane", "")) is not None))
+        if not ok:
+            sys.stderr.write("harness-board: skipping malformed card %s\n" % name)
+            continue
+        if lane is None or head["lane"] == lane:
+            out[head["id"]] = (path, head, body)
+    return out
+
+
+def find(cid):
+    check_id(cid, "card id")
+    c = load_cards()
+    if cid not in c:
+        die(1, "no card %s" % cid)
+    return c[cid]
+
+
+def opts(args, allowed):
+    out = {}
+    i = 0
+    while i < len(args):
+        if args[i] not in allowed:
+            usage("unknown option %s" % args[i])
+        if i + 1 >= len(args):
+            usage("%s needs a value" % args[i])
+        out[args[i]] = args[i + 1]
+        i += 2
+    return out
+
+
+def ready(head, allc):
+    return all(d in allc and allc[d][1]["status"] == "done" for d in head["deps"])
+
+
+def new_card(lane, cid, title, deps, ctype, module):
+    check_id(cid, "card id")
+    title = check_text(title, "title")
+    if cid in deps:
+        die(2, "card %s cannot depend on itself" % cid)
+    if os.path.exists(card_path(cid)):
+        die(1, "%s exists" % cid)
+    head = {"id": cid, "title": title, "type": ctype, "module": module, "status": "new",
+            "prev": "", "deps": deps, "lane": lane}
+    body = "\n## Goal\n\n## Acceptance\n\n## Log\n- %s created\n" % stamp()
+    try:
+        write_card(card_path(cid), head, body, create=True)
+    except FileExistsError:
+        die(1, "%s exists" % cid)
+    print("added %s/%s" % (lane, cid))
+
+
+def cmd_init(args):
+    if args:
+        usage("init takes no arguments")
+    os.makedirs(CARDS, exist_ok=True)
+    render()
+
+
+def cmd_add(args):
+    if len(args) < 3:
+        usage("add needs <lane> <ID> \"<title>\"")
+    lane = check_id(args[0], "lane")
+    need_board()
+    o = opts(args[3:], ("--module", "--deps", "--type"))
+    ctype = o.get("--type", "task")
+    if ctype not in TYPES:
+        die(2, "invalid type %r (allowed: %s)" % (ctype, " ".join(TYPES)))
+    module = o.get("--module", "")
+    if module:
+        check_id(module, "module")
+    new_card(lane, args[1], args[2], split_deps(o.get("--deps", "")), ctype, module)
+
+
+def cmd_module(args):
+    if len(args) < 2:
+        usage("module needs <name> \"<title>\"")
+    need_board()
+    o = opts(args[2:], ("--deps",))
+    new_card(MODULES, args[0], args[1], split_deps(o.get("--deps", "")), "module", "")
+
+
+def cmd_move(args):
+    if len(args) < 2:
+        usage("move needs <ID> <status>")
+    cid, status = args[0], args[1]
+    check_id(cid, "card id")
+    if status not in STATUSES:
+        die(2, "unknown status %r (allowed: %s)" % (status, " ".join(STATUSES)))
+    need_board()
+    o = opts(args[2:], ("--note",))
+    path, head, body = find(cid)
+    cur = head["status"]
+    f = flow(head["lane"])
+    if status == "blocked":
+        if cur in ("done", "blocked"):
+            die(1, "cannot block %s from %s" % (cid, cur))
+        head["prev"] = cur
+    elif cur == "blocked":
+        if status != head.get("prev"):
+            die(1, "%s unblocks to %s, not %s" % (cid, head.get("prev"), status))
+        head["prev"] = ""
+    else:
+        if status not in f:
+            die(1, "status %s is not in the %s flow: %s" % (status, head["lane"], " -> ".join(f)))
+        i, j = f.index(cur), f.index(status)
+        if j == i:
+            die(1, "%s is already %s" % (cid, cur))
+        if j > i + 1:
+            die(1, "%s cannot skip %s -> %s" % (cid, cur, status))
+        if j > i and not ready(head, load_cards()):
+            die(1, "%s has unfinished deps %s" % (cid, ",".join(head["deps"])))
+    head["status"] = status
+    note = " ".join(o.get("--note", "").split())
+    entry = "- %s %s -> %s%s" % (stamp(), cur, status, ": " + note if note else "")
+    write_card(path, head, body.rstrip("\n") + "\n" + entry + "\n")
+    print("%s: %s -> %s" % (cid, cur, status))
+
+
+def cmd_next(args):
+    if len(args) > 1:
+        usage("next takes at most one lane")
+    lane = check_id(args[0], "lane") if args else None
+    need_board()
+    allc = load_cards()
+    pool = [h for _, h, _ in allc.values()
+            if h["lane"] != MODULES and (lane is None or h["lane"] == lane)
+            and h["status"] in CARD_FLOW[:-1] and ready(h, allc)]
+    if not pool:
+        sys.exit(3)
+    pool.sort(key=lambda h: (-CARD_FLOW.index(h["status"]), h["type"] != "bug", h["id"]))
+    print(pool[0]["id"])
+
+
+def cmd_show(args):
+    if len(args) != 1:
+        usage("show needs <ID>")
+    need_board()
+    with open(find(args[0])[0], encoding="utf-8") as fh:
+        sys.stdout.write(fh.read())
+
+
+def cmd_list(args):
+    if len(args) > 1:
+        usage("list takes at most one lane")
+    lane = check_id(args[0], "lane") if args else None
+    need_board()
+    for _, h, _ in load_cards(lane).values():
+        print("%-10s %-14s %-15s %s" % (h["lane"], h["id"], h["status"], h["title"]))
+
+
+def cell(text):
+    return text.replace("|", "\\|")
+
+
+def render():
+    allc = load_cards()
+    lanes = {}
+    for _, h, _ in allc.values():
+        lanes.setdefault(h["lane"], []).append(h)
+    out = ["# Board (%s)" % stamp(), ""]
+    if not lanes:
+        out += ["No cards yet.", ""]
+    for lane in sorted(lanes, key=lambda x: (x != MODULES, x)):
+        cols_names = flow(lane) + ["blocked"]
+        out += ["## %s" % ("Modules" if lane == MODULES else "Lane: " + lane), "",
+                "| " + " | ".join(cols_names) + " |", "|" + "---|" * len(cols_names)]
+        cols = []
+        for s in cols_names:
+            col = []
+            for h in lanes[lane]:
+                if h["status"] == s:
+                    waits = "" if s == "done" or ready(h, allc) else " (waits)"
+                    col.append(cell("%s %s%s" % (h["id"], h["title"], waits)))
+            cols.append(col)
+        for r in range(max(len(c) for c in cols) or 1):
+            out.append("| " + " | ".join(c[r] if r < len(c) else "" for c in cols) + " |")
+        out.append("")
+    target = os.path.join(root, "BOARD.md")
+    tmp = "%s.tmp.%d" % (target, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out))
+    os.replace(tmp, target)
+    print(target)
+
+
+def main(argv):
+    if not argv:
+        usage()
+    cmd, args = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        sys.stdout.write(USAGE + "\n")
+        return
+    if cmd == "init":
+        cmd_init(args)
+    elif cmd == "add":
+        cmd_add(args)
+    elif cmd == "module":
+        cmd_module(args)
+    elif cmd == "move":
+        cmd_move(args)
+    elif cmd == "next":
+        cmd_next(args)
+    elif cmd == "show":
+        cmd_show(args)
+    elif cmd == "list":
+        cmd_list(args)
+    elif cmd == "render":
+        need_board()
+        render()
+    else:
+        usage("unknown command %s" % cmd)
+
+
+main(sys.argv[1:])
+PY

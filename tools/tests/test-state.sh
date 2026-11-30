@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# Unit tests for plugins/harness/bin/harness-state. Reads only its own fixtures under
+# tools/tests/fixtures/state (never a real task directory) plus the shipped ladder.json for
+# one smoke check of the default ladder lookup.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+S="$root/plugins/harness/bin/harness-state"
+FX="$here/fixtures/state"
+LAD="$FX/ladder-mini.json"
+work="$(t_tmpdir)"
+
+RC=0
+OUT=""
+run() {
+  RC=0
+  OUT="$("$@" 2>&1)" || RC=$?
+}
+
+new_task() { # name -> prints task dir with a fresh state.json
+  local d="$work/$1"
+  mkdir -p "$d"
+  "$S" init "$d" --task-id "ABC-001-$1" --isolation worktree --branch "ABC-001-$1" --worktree ".worktrees/$1"
+  printf '%s\n' "$d"
+}
+
+# ---- init skeleton
+d="$(new_task skel)"
+t_assert_eq planning "$("$S" get "$d" status)" "init status"
+t_assert_eq worktree "$("$S" get "$d" isolation)" "init isolation"
+t_assert_eq "{}" "$("$S" get "$d" steps)" "init steps empty"
+t_assert_eq 0 "$("$S" get "$d" counters.plan_critique_rounds)" "counter plan_critique_rounds"
+t_assert_eq 0 "$("$S" get "$d" counters.spec_agent_iterations)" "counter spec_agent_iterations"
+t_assert_eq 0 "$("$S" get "$d" counters.decisions)" "counter decisions"
+t_assert_eq 0 "$("$S" get "$d" counters.live_attempts)" "counter live_attempts"
+case "$("$S" get "$d" created)" in
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) t__pass ;;
+  *) t__fail "created is not a UTC timestamp" ;;
+esac
+run "$S" init "$d" --task-id ABC-001-skel --isolation worktree
+t_assert_eq 4 "$RC" "init never overwrites"
+mkdir -p "$work/ip"
+run "$S" init "$work/ip" --task-id ABC-002-ip --isolation in-place
+t_assert_eq 0 "$RC" "init in-place"
+t_assert_eq null "$("$S" get "$work/ip" branch)" "in-place branch null"
+run "$S" init "$work/ip2" --task-id ABC-002-ip --isolation in-place
+t_assert_eq 3 "$RC" "init on a missing dir"
+mkdir -p "$work/bad"
+run "$S" init "$work/bad" --task-id bad_id --isolation worktree
+t_assert_eq 2 "$RC" "init refuses a malformed task id"
+
+# ---- get: absent key, scalars
+run "$S" get "$d" no.such.key
+t_assert_eq 3 "$RC" "absent key exits 3"
+run "$S" get "$work/nonexistent" status
+t_assert_eq 3 "$RC" "absent state.json exits 3"
+
+# ---- set, +=, ?=, JSON versus string
+"$S" set "$d" note=hello num=42 flag=true nothing=null lst='[1,2]' obj='{"a":1}' quoted='"7"'
+t_assert_eq hello "$("$S" get "$d" note)" "string value"
+t_assert_eq 42 "$("$S" get "$d" num)" "number value"
+t_assert_eq true "$("$S" get "$d" flag)" "bool value"
+t_assert_eq null "$("$S" get "$d" nothing)" "null value present"
+t_assert_eq "[1, 2]" "$("$S" get "$d" lst)" "list value"
+t_assert_eq 1 "$("$S" get "$d" obj.a)" "dotted read into an object"
+t_assert_eq 7 "$(python3 -I -c 'import json,sys; print(type(json.load(open(sys.argv[1]))["quoted"]).__name__ == "str" and 7)' "$d/state.json")" "quoted JSON stays a string"
+"$S" set "$d" num+=8 lst+=3 fresh+=5 freshlist+=x
+t_assert_eq 50 "$("$S" get "$d" num)" "+= adds numbers"
+t_assert_eq "[1, 2, 3]" "$("$S" get "$d" lst)" "+= appends to a list"
+t_assert_eq 5 "$("$S" get "$d" fresh)" "+= on an absent number"
+t_assert_eq '["x"]' "$("$S" get "$d" freshlist)" "+= on an absent non-number makes a list"
+"$S" set "$d" note?=other novel?=first
+t_assert_eq hello "$("$S" get "$d" note)" "?= keeps an existing value"
+t_assert_eq first "$("$S" get "$d" novel)" "?= sets an absent key"
+run "$S" set "$d" note+=1
+t_assert_eq 2 "$RC" "+= on a string is refused"
+"$S" set "$d" counters.decisions+=1
+"$S" set "$d" counters.decisions+=1
+t_assert_eq 2 "$("$S" get "$d" counters.decisions)" "set counters.decisions+=1"
+run "$S" set "$d" 'bad key=1'
+t_assert_eq 2 "$RC" "bad expression is a usage error"
+
+# ---- shell metacharacters stay literal
+meta='$(touch '"$work"'/pwned); `touch '"$work"'/pwned2` ; "q" '"'"'s'"'"' | & >x'
+"$S" set "$d" "meta=$meta"
+t_assert_eq "$meta" "$("$S" get "$d" meta)" "metacharacters literal"
+[ ! -e "$work/pwned" ] && [ ! -e "$work/pwned2" ] && [ ! -e "$work/x" ] && t__pass || t__fail "a metacharacter value was executed"
+
+# ---- transitions with the fixture ladder
+d="$(new_task trans)"
+run "$S" set "$d" status=planned
+t_assert_eq 2 "$RC" "status set needs --stage"
+run "$S" set "$d" status=planned --stage plan --ladder "$LAD"
+t_assert_eq 0 "$RC" "planning -> planned at plan"
+run "$S" set "$d" status=executing --stage plan --ladder "$LAD"
+t_assert_eq 4 "$RC" "wrong stage refused"
+run "$S" set "$d" status=executing --stage build --ladder "$LAD"
+t_assert_eq 0 "$RC" "planned -> executing at build"
+run "$S" set "$d" status=done --stage build --ladder "$LAD"
+t_assert_eq 4 "$RC" "executing -> done at build refused"
+t_assert_contains "$OUT" "key=status" "refusal names the key"
+t_assert_contains "$OUT" "from=executing" "refusal names from"
+t_assert_contains "$OUT" "to=done" "refusal names to"
+t_assert_contains "$OUT" "stage=build" "refusal names the stage"
+t_assert_eq executing "$("$S" get "$d" status)" "refused move leaves the file unchanged"
+run "$S" set "$d" phases.execution.status=in_progress --stage build --ladder "$LAD"
+t_assert_eq 0 "$RC" "execution in_progress"
+run "$S" set "$d" phases.execution.status=done status=done --stage build --ladder "$LAD"
+t_assert_eq 4 "$RC" "execution done together with status is refused"
+run "$S" set "$d" phases.execution.status=done --stage build --ladder "$LAD"
+t_assert_eq 0 "$RC" "execution done accepted"
+t_assert_eq executing "$("$S" get "$d" status)" "execution done leaves top-level executing"
+run "$S" set "$d" status=done --stage release --ladder "$LAD"
+t_assert_eq 0 "$RC" "legal release transition"
+t_assert_eq done "$("$S" get "$d" status)" "status done after release"
+run "$S" set "$d" status=failed --stage whatever --ladder "$LAD"
+t_assert_eq 0 "$RC" "any -> failed at any stage"
+run "$S" set "$d" phases.flow_init.status=done --stage prepare --ladder "$LAD"
+t_assert_eq 4 "$RC" "key without a transition table refused"
+
+# requires_keys on the research transition
+mkdir -p "$work/rk"
+printf '{"task_id": "ABC-009-rk", "status": "planning", "phases": {}}' >"$work/rk/state.json"
+run "$S" set "$work/rk" phases.research.status=in_progress --stage research --ladder "$LAD"
+t_assert_eq 4 "$RC" "research in_progress refused before isolation"
+t_assert_contains "$OUT" "isolation" "refusal names the missing key"
+"$S" set "$work/rk" isolation=worktree
+run "$S" set "$work/rk" phases.research.status=in_progress --stage research --ladder "$LAD"
+t_assert_eq 0 "$RC" "research in_progress accepted after isolation"
+mkdir -p "$work/rk2"
+printf '{"task_id": "ABC-010-rk2", "status": "planning", "phases": {}}' >"$work/rk2/state.json"
+run "$S" set "$work/rk2" isolation=in-place phases.research.status=in_progress --stage research --ladder "$LAD"
+t_assert_eq 0 "$RC" "isolation set earlier in the same call counts"
+
+# default ladder (shipped ladder.json) smoke
+d="$(new_task shipped)"
+"$S" set "$d" status=planned --stage plan
+"$S" set "$d" status=executing --stage build
+run "$S" set "$d" status=done --stage build
+t_assert_eq 4 "$RC" "shipped ladder: executing -> done at build refused"
+run "$S" set "$d" status=done --stage release
+t_assert_eq 0 "$RC" "shipped ladder: release transition"
+
+# ---- step ledger
+d="$(new_task steps)"
+st() { "$S" step "$d" "$@" --ladder "$LAD"; }
+run st prepare.preflight done --stage prepare
+t_assert_eq 0 "$RC" "step done"
+t_assert_eq done "$("$S" get "$d" steps.prepare.preflight.status)" "step record readable by dotted get"
+t_assert_eq prepare "$("$S" get "$d" steps.prepare.preflight.stage)" "step stage recorded"
+case "$("$S" get "$d" steps.prepare.preflight.at)" in
+  *T*Z) t__pass ;;
+  *) t__fail "step at is not a UTC timestamp" ;;
+esac
+run st research.qa skipped --reason "not needed" --stage research
+t_assert_eq 0 "$RC" "skippable yes step skipped"
+t_assert_eq "not needed" "$("$S" get "$d" steps.research.qa.reason)" "reason recorded"
+run st research.qa done --stage research
+t_assert_eq done "$("$S" get "$d" steps.research.qa.status)" "second record keeps the last"
+run st research.qa skipped --stage research
+t_assert_eq 2 "$RC" "skipped without --reason is a usage error"
+run st prepare.preflight skipped --reason r --stage prepare
+t_assert_eq 4 "$RC" "never-skip id refused"
+t_assert_contains "$OUT" "prepare.preflight" "refusal names the id"
+run st plan.extra skipped --reason r --stage plan
+t_assert_eq 4 "$RC" "never_skip list beats skippable yes"
+run st build.review skipped --reason r --stage build
+t_assert_eq 4 "$RC" "skippable no refused"
+run st release.uat skipped --reason r --stage release
+t_assert_eq 4 "$RC" "skipped refused for a defer row"
+run st release.uat deferred --reason "no device" --stage release
+t_assert_eq 0 "$RC" "deferred accepted for a defer row"
+t_assert_eq deferred "$("$S" get "$d" steps.release.uat.status)" "deferred recorded"
+run st research.qa deferred --reason r --stage research
+t_assert_eq 4 "$RC" "deferred refused for a yes row"
+run st release.uat deferred --stage release
+t_assert_eq 2 "$RC" "deferred without --reason is a usage error"
+run st build.device-test skipped --reason "no device" --stage build
+t_assert_eq 0 "$RC" "conditional step may be skipped"
+run st init.harness done --stage init
+t_assert_eq 4 "$RC" "retired step refused"
+run st no.such.step done --stage build
+t_assert_eq 4 "$RC" "unknown step id refused"
+run st research.qa done --stage build
+t_assert_eq 4 "$RC" "stage mismatch refused"
+run st init.scope done --stage prepare
+t_assert_eq 0 "$RC" "runs_in stage accepted"
+run st init.scope done --stage init
+t_assert_eq 0 "$RC" "own stage accepted"
+run "$S" step "$d" prepare.preflight done --stage prepare
+t_assert_eq 0 "$RC" "step with the shipped ladder default location"
+
+# ---- concurrency: two writers on one file
+d="$(new_task conc)"
+(for _ in $(seq 1 20); do "$S" set "$d" counters.decisions+=1; done; "$S" set "$d" writer_a=ok) &
+pa=$!
+(for _ in $(seq 1 20); do "$S" set "$d" counters.decisions+=1; done; "$S" set "$d" writer_b=ok) &
+pb=$!
+wait "$pa" || t__fail "writer a failed"
+wait "$pb" || t__fail "writer b failed"
+t_assert_eq ok "$("$S" get "$d" writer_a)" "writer a key survives"
+t_assert_eq ok "$("$S" get "$d" writer_b)" "writer b key survives"
+t_assert_eq 40 "$("$S" get "$d" counters.decisions)" "no lost increments"
+t_assert_eq 0 "$(find "$d" -maxdepth 1 -name '.state.lock' | wc -l | tr -d ' ')" "lock released"
+
+# ---- old files stay readable and byte-stable
+mkdir -p "$work/leg"
+cp "$FX/legacy-executing-all-done.json" "$work/leg/state.json"
+"$S" set "$work/leg" branch=null
+cmp -s "$FX/legacy-executing-all-done.json" "$work/leg/state.json" && t__pass || t__fail "no-op set changed the bytes"
+"$S" set "$work/leg" added=1
+t_assert_eq done "$("$S" get "$work/leg" phases.flow_init.status)" "old flow_init key preserved"
+t_assert_eq '{"b": 1, "a": 2}' "$("$S" get "$work/leg" zz_unknown)" "unknown key keeps its order"
+t_assert_eq "café kept" "$("$S" get "$work/leg" custom_note)" "non-ASCII value preserved"
+first_keys="$(python3 -I -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))))' "$work/leg/state.json")"
+t_assert_eq "task_id,created,status,isolation,branch,worktree,phases,zz_unknown,custom_note,added" "$first_keys" "key order preserved"
+
+# ---- check: observed bad end states
+mkdir -p "$work/tasks/ABC-001-a" "$work/tasks/ABC-002-b" "$work/tasks/ABC-003-c" "$work/tasks/_reviews/x"
+cp "$FX/legacy-executing-all-done.json" "$work/tasks/ABC-001-a/state.json"
+cp "$FX/legacy-two-copies-a.json" "$work/tasks/ABC-002-b/state.json"
+cp "$FX/legacy-two-copies-b.json" "$work/tasks/ABC-003-c/state.json"
+run "$S" check --tasks-dir "$work/tasks"
+t_assert_eq 1 "$RC" "check flags the bad end states"
+t_assert_contains "$OUT" "INCONSISTENT ABC-001-a" "execution done with top-level executing after release"
+t_assert_contains "$OUT" "INCONSISTENT ABC-002-b" "copy a: done with open phases"
+t_assert_contains "$OUT" "INCONSISTENT ABC-003-c" "copy b: planned with execution done"
+d="$(new_task okay)"
+run "$S" check "$d"
+t_assert_eq 0 "$RC" "a fresh task is consistent"
+# legal interim state: execution done, top-level executing, release not closed yet
+d="$(new_task interim)"
+"$S" set "$d" status=planned --stage plan --ladder "$LAD"
+"$S" set "$d" status=executing --stage build --ladder "$LAD"
+"$S" set "$d" phases.execution.status=in_progress --stage build --ladder "$LAD"
+"$S" set "$d" phases.execution.status=done --stage build --ladder "$LAD"
+run "$S" check "$d"
+t_assert_eq 0 "$RC" "execution done, top-level executing before release is legal"
+# a step ledger with release.close done but top-level not done
+"$S" step "$d" prepare.preflight done --stage prepare --ladder "$LAD"
+python3 -I -c '
+import json, sys
+p = sys.argv[1]
+s = json.load(open(p))
+s["steps"]["release.close"] = {"status": "done", "reason": "", "stage": "release", "at": "2026-01-01T00:00:00Z"}
+json.dump(s, open(p, "w"), indent=2)
+' "$d/state.json"
+run "$S" check "$d"
+t_assert_eq 1 "$RC" "release.close recorded but status not done is flagged"
+
+# ---- check: stale tasks
+mkdir -p "$work/stale/ABC-001-s" "$work/stale/ABC-002-t"
+for n in ABC-001-s ABC-002-t; do
+  printf '{"task_id": "%s", "status": "planning", "phases": {"research": {"status": "in_progress"}}}' "$n" >"$work/stale/$n/state.json"
+  touch -t 202001010000 "$work/stale/$n/state.json"
+done
+run "$S" check --tasks-dir "$work/stale"
+t_assert_eq 1 "$RC" "old in_progress phase is stale"
+t_assert_contains "$OUT" "STALE ABC-001-s" "stale task named"
+mkdir -p "$work/stale/ABC-002-t/execution/unattended"
+printf 'alive\n' >"$work/stale/ABC-002-t/execution/unattended/STATUS.md"
+run "$S" check "$work/stale/ABC-002-t"
+t_assert_eq 0 "$RC" "fresh STATUS.md heartbeat clears staleness"
+run "$S" check "$work/stale/ABC-001-s" --stale-hours 1000000
+t_assert_eq 0 "$RC" "stale threshold is configurable"
+
+# ---- decisions
+d="$(new_task dec)"
+run "$S" decisions "$d"
+t_assert_eq 0 "$RC" "decisions without a log exits 0"
+t_assert_eq 0 "$OUT" "decisions without a log prints 0"
+mkdir -p "$d/execution"
+{
+  echo "# Decisions"
+  for i in 1 2 3; do echo; echo "## D-$i - something"; echo "text mentioning D-99 inline"; done
+} >"$d/execution/decisions.md"
+run "$S" decisions "$d"
+t_assert_eq 0 "$RC" "three decisions below the threshold"
+t_assert_eq 3 "$OUT" "three decisions counted"
+run "$S" decisions "$d" --threshold 3
+t_assert_eq 1 "$RC" "threshold crossed exits 1"
+for i in 4 5 6 7 8 9 10; do printf '\n## D-%s - more\n' "$i" >>"$d/execution/decisions.md"; done
+run "$S" decisions "$d"
+t_assert_eq 1 "$RC" "ten decisions cross the default threshold"
+
+# ---- prune
+d="$(new_task prune)"
+run "$S" prune --scratch "$d"
+t_assert_eq 0 "$RC" "prune without scratch exits 0"
+t_assert_contains "$OUT" "total 0" "prune without scratch reports zero"
+mkdir -p "$d/execution/scratch/sub"
+head -c 3000 /dev/zero >"$d/execution/scratch/sub/big.bin"
+head -c 10 /dev/zero >"$d/execution/scratch/small.bin"
+run "$S" prune --scratch "$d"
+t_assert_eq 0 "$RC" "prune default threshold lists nothing"
+t_assert_not_contains "$OUT" "big.bin" "nothing above 50 MB"
+run "$S" prune --scratch "$d" --min-bytes 1000
+t_assert_contains "$OUT" "big 3000 sub/big.bin" "big file listed"
+t_assert_contains "$OUT" "total 3010" "total size reported"
+[ -f "$d/execution/scratch/sub/big.bin" ] && t__pass || t__fail "dry run removed a file"
+run "$S" prune --scratch "$d" --min-bytes 1000 --apply
+t_assert_eq 0 "$RC" "prune --apply"
+[ ! -e "$d/execution/scratch/sub/big.bin" ] && [ -f "$d/execution/scratch/small.bin" ] && t__pass || t__fail "apply removed the wrong files"
+
+# ---- alloc
+tasks="$work/alloc"
+run "$S" alloc "$tasks" --prefix PRJ --slug first-one
+t_assert_eq PRJ-001-first-one "$OUT" "first allocation starts at 001"
+run "$S" alloc "$tasks" --prefix PRJ --slug second
+t_assert_eq PRJ-002-second "$OUT" "highest plus one"
+mkdir -p "$tasks/PRJ-007-gap"
+run "$S" alloc "$tasks" --prefix PRJ --slug after-gap
+t_assert_eq PRJ-008-after-gap "$OUT" "highest existing number plus one"
+run "$S" alloc "$tasks" --prefix PRJ --slug explicit --number 8
+t_assert_eq PRJ-009-explicit "$OUT" "explicit number collision retries upward"
+run "$S" alloc "$tasks" --slug default-prefix
+t_assert_eq "001-default-prefix" "${OUT#PERS-}" "default prefix number"
+t_assert_eq "PERS" "${OUT%%-*}" "default prefix is PERS and numbering is per prefix"
+run "$S" alloc "$tasks" --prefix PRJ --slug "Bad Slug"
+t_assert_eq 2 "$RC" "slug regex refusal"
+run "$S" alloc "$tasks" --prefix "P1" --slug ok
+t_assert_eq 2 "$RC" "prefix regex refusal"
+run "$S" alloc "$tasks" --prefix PRJ --slug "-lead"
+t_assert_eq 2 "$RC" "slug with a leading hyphen refused"
+t_assert_eq 0 "$(find "$tasks" -maxdepth 1 -name '.alloc.lock' | wc -l | tr -d ' ')" "alloc lock released"
+ctasks="$work/alloc-conc"
+mkdir -p "$ctasks"
+(for i in 1 2 3 4 5 6; do "$S" alloc "$ctasks" --prefix CON --slug "a$i" >>"$work/ids-a"; done) &
+pa=$!
+(for i in 1 2 3 4 5 6; do "$S" alloc "$ctasks" --prefix CON --slug "b$i" >>"$work/ids-b"; done) &
+pb=$!
+wait "$pa" || t__fail "alloc writer a failed"
+wait "$pb" || t__fail "alloc writer b failed"
+nums="$(cat "$work/ids-a" "$work/ids-b" | cut -d- -f2 | sort | tr '\n' ' ')"
+t_assert_eq "001 002 003 004 005 006 007 008 009 010 011 012 " "$nums" "concurrent allocs get distinct numbers"
+t_assert_eq 12 "$(find "$ctasks" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" "twelve directories exist"
+
+# ---- usage
+run "$S"
+t_assert_eq 2 "$RC" "no command is a usage error"
+run "$S" frobnicate
+t_assert_eq 2 "$RC" "unknown command is a usage error"
+
+t_summary

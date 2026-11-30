@@ -1,0 +1,464 @@
+#!/usr/bin/env bash
+# harness-driver-check: conformance suite for a device driver (interface 1). Ships with the testing
+# plugin so a driver kept in any project's .harness/drivers can be checked from that project.
+# Usage: harness-driver-check <driver_dir> [--stubs DIR] [--skip-optional] [--expect-usable]
+set -euo pipefail
+#
+#   --stubs DIR        prepend DIR to PATH: fake adb, xcrun, node, ... replace the real tools, so the
+#                      run touches no hardware and no live tool
+#   --skip-optional    skip every check that exercises an optional op (boot install launch shot ui logs serve)
+#   --expect-usable    a detect answer usable:false FAILS check C3 (without the flag it is legal), so a
+#                      stubbed run of a real driver cannot pass vacuously through the unusable branch
+# Checks (TAP-like lines on stdout, "ok N - Cx ..." or "not ok N - Cx ..."):
+#   C1 driver.json valid; ops are a subset of the known ops and contain every required op
+#   C2 driver is executable
+#   C3 detect finishes within 15 s, exit 0, one JSON line with boolean usable and string reason
+#   C4 declared ops exit 2 on a bad invocation, undeclared ops exit 3, an unknown op exits 2
+#   C5 usable:false: every declared op other than detect exits 12 with empty stdout
+#   C6 usable: list, capacity, attach, shot, ui, logs, serve, release (idempotent) behave as documented
+# Exit status: 0 every check passed, 1 a check failed, 2 usage error (including a missing driver.json).
+# Environment given to the driver: HARNESS_DRIVER_STATE_DIR (private temp dir), HARNESS_DRIVER_TIMEOUT
+# (per-op seconds; taken from this process, default 60), LC_ALL=C. boot, install and launch are never
+# run: they mutate a device, so the suite only checks their bad-invocation exit codes.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../lib/portable.sh"
+
+REQUIRED_OPS="detect list attach release capacity"
+OPTIONAL_OPS="boot install launch shot ui logs serve"
+DETECT_SECONDS=15
+
+usage() {
+  echo "usage: harness-driver-check <driver_dir> [--stubs DIR] [--skip-optional] [--expect-usable]" >&2
+}
+
+DIR=""
+STUBS=""
+SKIP_OPTIONAL=0
+EXPECT_USABLE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stubs)
+      [ $# -ge 2 ] || { usage; exit 2; }
+      STUBS="$2"
+      shift 2
+      ;;
+    --skip-optional) SKIP_OPTIONAL=1; shift ;;
+    --expect-usable) EXPECT_USABLE=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    -*) echo "harness-driver-check: unknown option: $1" >&2; usage; exit 2 ;;
+    *)
+      [ -z "$DIR" ] || { echo "harness-driver-check: one driver directory only" >&2; usage; exit 2; }
+      DIR="$1"
+      shift
+      ;;
+  esac
+done
+[ -n "$DIR" ] || { usage; exit 2; }
+[ -d "$DIR" ] || { echo "harness-driver-check: not a directory: $DIR" >&2; exit 2; }
+if [ ! -f "$DIR/driver.json" ]; then
+  echo "harness-driver-check: not a driver directory (no driver.json): $DIR" >&2
+  exit 2
+fi
+if [ -n "$STUBS" ]; then
+  [ -d "$STUBS" ] || { echo "harness-driver-check: --stubs is not a directory: $STUBS" >&2; exit 2; }
+  STUBS="$(h_realpath "$STUBS")"
+  PATH="$STUBS:$PATH"
+  export PATH
+fi
+DIR="$(h_realpath "$DIR")"
+DRIVER="$DIR/driver"
+
+OP_TIMEOUT="${HARNESS_DRIVER_TIMEOUT:-60}"
+case "$OP_TIMEOUT" in
+  '' | *[!0-9]*) echo "harness-driver-check: HARNESS_DRIVER_TIMEOUT must be an integer" >&2; exit 2 ;;
+esac
+
+W="$(h_mktemp_dir harness-drvchk)"
+cleanup() {
+  case "${W##*/}" in
+    harness-drvchk.??????*) rm -rf "$W" ;;
+  esac
+}
+trap cleanup EXIT
+STATE="$W/state"
+mkdir -p "$STATE" "$W/site"
+printf '<html></html>\n' >"$W/site/index.html"
+
+IFS= read -r -d '' CHECK_PY <<'PY' || true
+import json, sys
+
+mode = sys.argv[1]
+KNOWN = "detect list attach release capacity boot install launch shot ui logs serve".split()
+REQUIRED = "detect list attach release capacity".split()
+PLATFORMS = ("darwin", "linux", "any")
+
+def is_strlist(v):
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+if mode == "meta":
+    try:
+        with open(sys.argv[2], encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception as e:
+        print("FATAL driver.json is not valid JSON: %s" % e)
+        sys.exit(0)
+    if not isinstance(d, dict):
+        print("FATAL driver.json is not a JSON object")
+        sys.exit(0)
+    name = d.get("name")
+    if not isinstance(name, str) or not name or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in name):
+        print("ERR name must be a non-empty string of [a-z0-9_-]")
+    iface = d.get("interface")
+    if isinstance(iface, bool) or iface != 1:
+        print("ERR interface must be the integer 1")
+    desc = d.get("description")
+    if not isinstance(desc, str) or not desc.strip():
+        print("ERR description must be a non-empty string")
+    plats = d.get("platforms")
+    if not is_strlist(plats) or not plats or any(p not in PLATFORMS for p in plats):
+        print("ERR platforms must be a non-empty list drawn from darwin, linux, any")
+    if not is_strlist(d.get("needs")):
+        print("ERR needs must be a list of tool names")
+    ops = d.get("ops")
+    if not is_strlist(ops):
+        print("ERR ops must be a list of op names")
+        ops = []
+    if len(set(ops)) != len(ops):
+        print("ERR ops lists an op twice")
+    for op in ops:
+        if op not in KNOWN:
+            print("ERR ops names an unknown op: %s" % op)
+    for op in REQUIRED:
+        if op not in ops:
+            print("ERR required op missing from ops: %s" % op)
+    for op in ops:
+        if op in KNOWN:
+            print("OP %s" % op)
+    sys.exit(0)
+
+if mode == "detect":
+    with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) != 1 or not lines[0].strip():
+        print("ERR stdout must be exactly one JSON line, got %d line(s)" % len(lines))
+        sys.exit(0)
+    try:
+        det = json.loads(lines[0])
+    except Exception:
+        print("ERR stdout is not valid JSON: %s" % lines[0][:80])
+        sys.exit(0)
+    if not isinstance(det, dict):
+        print("ERR JSON is not an object")
+        sys.exit(0)
+    if not isinstance(det.get("usable"), bool):
+        print("ERR usable must be a boolean")
+        sys.exit(0)
+    if not isinstance(det.get("reason"), str):
+        print("ERR reason must be a string")
+        sys.exit(0)
+    if "version" in det and not isinstance(det["version"], str):
+        print("ERR version must be a string when present")
+        sys.exit(0)
+    if "platforms" in det and not is_strlist(det["platforms"]):
+        print("ERR platforms must be a list of strings when present")
+        sys.exit(0)
+    print("USABLE %s" % ("true" if det["usable"] else "false"))
+    print("REASON %s" % det["reason"][:200])
+    sys.exit(0)
+PY
+
+N=0
+PASS=0
+FAIL=0
+ok() {
+  N=$((N + 1))
+  PASS=$((PASS + 1))
+  printf 'ok %d - %s\n' "$N" "$1"
+}
+skip() {
+  N=$((N + 1))
+  PASS=$((PASS + 1))
+  printf 'ok %d - %s # SKIP %s\n' "$N" "$1" "$2"
+}
+nok() { # name [diagnostic...]
+  local name="$1" line
+  N=$((N + 1))
+  FAIL=$((FAIL + 1))
+  printf 'not ok %d - %s\n' "$N" "$name"
+  shift
+  for line in "$@"; do
+    printf '# %s\n' "$line"
+  done
+}
+finish() {
+  printf '1..%d\n' "$N"
+  printf '# pass %d\n# fail %d\n' "$PASS" "$FAIL"
+  [ "$FAIL" -eq 0 ]
+  exit $?
+}
+
+RC=0
+# run_op <seconds> <op> [args...]: runs the driver; stdout in $W/out, stderr in $W/err, status in RC.
+run_op() {
+  local secs="$1"
+  shift
+  RC=0
+  h_timeout "$secs" env LC_ALL=C HARNESS_DRIVER_STATE_DIR="$STATE" HARNESS_DRIVER_TIMEOUT="$secs" \
+    "$DRIVER" "$@" >"$W/out" 2>"$W/err" </dev/null || RC=$?
+}
+
+# snip <file>: first line of a file, capped, for diagnostics.
+snip() {
+  head -n 1 "$1" 2>/dev/null | cut -c 1-160 || true
+}
+
+# diag: one diagnostic line about the last run.
+diag() {
+  printf 'exit %s, stdout [%s], stderr [%s]' "$RC" "$(snip "$W/out")" "$(snip "$W/err")"
+}
+
+# expect_rc <name> <want>: ok when the last run exited with the wanted status.
+expect_rc() {
+  if [ "$RC" -eq "$2" ]; then
+    ok "$1"
+  elif [ "$RC" -eq 124 ]; then
+    nok "$1" "timed out after $OP_TIMEOUT s"
+  else
+    nok "$1" "wanted exit $2, got $(diag)"
+  fi
+}
+
+is_optional() {
+  case " $OPTIONAL_OPS " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+is_declared() {
+  case "$DECL" in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# line_count <file>: number of lines, without the padding BSD wc adds.
+line_count() {
+  wc -l <"$1" | tr -d ' '
+}
+
+# bad_args <op>: prints the deliberately bad invocation for an op. Ops without a required argument
+# get an unknown flag; ops with required arguments get none.
+bad_args() {
+  case "$1" in
+    detect | list | capacity | boot) echo "--harness-bad-flag" ;;
+    *) echo "" ;;
+  esac
+}
+
+printf '# harness-driver-check %s\n' "$DIR"
+
+# ---- C1
+DECL=" "
+META="$(python3 -I -c "$CHECK_PY" meta "$DIR/driver.json")"
+meta_errs=""
+fatal=0
+while IFS= read -r line; do
+  case "$line" in
+    FATAL\ *)
+      fatal=1
+      meta_errs="$meta_errs${line#FATAL }"$'\n'
+      ;;
+    ERR\ *) meta_errs="$meta_errs${line#ERR }"$'\n' ;;
+    OP\ *) DECL="$DECL${line#OP } " ;;
+  esac
+done <<EOF
+$META
+EOF
+if [ "$fatal" -eq 1 ]; then
+  nok "C1 driver.json is valid" "${meta_errs%$'\n'}"
+  finish
+fi
+if [ -z "$meta_errs" ]; then
+  ok "C1 driver.json is valid and declares every required op"
+else
+  nok "C1 driver.json is valid and declares every required op" "${meta_errs%$'\n'}"
+fi
+
+# ---- C2
+if [ -f "$DRIVER" ] && [ -x "$DRIVER" ]; then
+  ok "C2 driver is executable"
+else
+  nok "C2 driver is executable" "no executable file: $DRIVER"
+  finish
+fi
+
+# ---- C3
+DETECT_USABLE=unknown
+run_op "$DETECT_SECONDS" detect
+if [ "$RC" -eq 124 ]; then
+  nok "C3 detect answers within $DETECT_SECONDS s" "timed out"
+elif [ "$RC" -ne 0 ]; then
+  nok "C3 detect exits 0 with one JSON line" "wanted exit 0, got $(diag)"
+else
+  det="$(python3 -I -c "$CHECK_PY" detect "$W/out")"
+  case "$det" in
+    ERR\ *) nok "C3 detect prints one JSON line with boolean usable and string reason" "${det#ERR }" ;;
+    USABLE\ *)
+      DETECT_USABLE="$(printf '%s\n' "$det" | sed -n 's/^USABLE //p')"
+      reason="$(printf '%s\n' "$det" | sed -n 's/^REASON //p')"
+      if [ "$DETECT_USABLE" = false ] && [ "$EXPECT_USABLE" -eq 1 ]; then
+        nok "C3 detect says usable (--expect-usable)" "usable:false, reason: $reason"
+      else
+        ok "C3 detect prints one JSON line with boolean usable and string reason (usable:$DETECT_USABLE)"
+      fi
+      ;;
+    *) nok "C3 detect output could not be checked" "$det" ;;
+  esac
+fi
+
+# ---- C4
+# An unusable driver answers 12 from declared ops before it validates arguments, so a bad invocation
+# is only checked for detect there (the declared ops are covered by C5).
+check_declared=1
+if [ "$DETECT_USABLE" = false ]; then check_declared=0; fi
+for op in $REQUIRED_OPS $OPTIONAL_OPS; do
+  if is_optional "$op" && [ "$SKIP_OPTIONAL" -eq 1 ]; then
+    continue
+  fi
+  bad="$(bad_args "$op")"
+  if is_declared "$op"; then
+    if [ "$op" = detect ] || [ "$check_declared" -eq 1 ]; then
+      if [ -n "$bad" ]; then run_op "$OP_TIMEOUT" "$op" "$bad"; else run_op "$OP_TIMEOUT" "$op"; fi
+      expect_rc "C4 declared op $op exits 2 on a bad invocation" 2
+    fi
+  else
+    if [ -n "$bad" ]; then run_op "$OP_TIMEOUT" "$op" "$bad"; else run_op "$OP_TIMEOUT" "$op"; fi
+    expect_rc "C4 undeclared op $op exits 3" 3
+  fi
+done
+run_op "$OP_TIMEOUT" harness-no-such-op
+expect_rc "C4 unknown op exits 2" 2
+
+# ---- C5 / C6
+if [ "$DETECT_USABLE" = unknown ]; then
+  skip "C5 C6 behaviour checks" "detect answer unusable for the suite (see C3)"
+  finish
+fi
+
+if [ "$DETECT_USABLE" = false ]; then
+  for op in list attach release capacity boot install launch shot ui logs serve; do
+    is_declared "$op" || continue
+    if is_optional "$op" && [ "$SKIP_OPTIONAL" -eq 1 ]; then
+      continue
+    fi
+    case "$op" in
+      list | capacity | boot) run_op "$OP_TIMEOUT" "$op" ;;
+      attach | release | ui | logs) run_op "$OP_TIMEOUT" "$op" probe-1 ;;
+      install) run_op "$OP_TIMEOUT" install probe-1 "$W/site/index.html" ;;
+      launch) run_op "$OP_TIMEOUT" launch probe-1 target ;;
+      shot) run_op "$OP_TIMEOUT" shot probe-1 "$W/unusable.png" ;;
+      serve) run_op "$OP_TIMEOUT" serve probe-1 "$W/site" ;;
+    esac
+    if [ "$RC" -eq 12 ] && [ ! -s "$W/out" ]; then
+      ok "C5 unusable driver: $op exits 12 with empty stdout"
+    else
+      nok "C5 unusable driver: $op exits 12 with empty stdout" "$(diag)"
+    fi
+  done
+  finish
+fi
+
+# C6: usable driver.
+run_op "$OP_TIMEOUT" list
+LIST=""
+if [ "$RC" -ne 0 ]; then
+  nok "C6 list exits 0" "$(diag)"
+else
+  LIST="$(cat "$W/out")"
+  if [ -z "$LIST" ] || printf '%s\n' "$LIST" | awk -F'\t' 'NF != 3 || $1 == "" || $1 ~ / / || ($2 != "online" && $2 != "offline") { bad = 1 } END { exit bad }'; then
+    ok "C6 list prints id<TAB>state<TAB>label lines with state online|offline"
+  else
+    nok "C6 list prints id<TAB>state<TAB>label lines with state online|offline" "first line: [$(printf '%s\n' "$LIST" | head -n 1)]"
+  fi
+fi
+
+run_op "$OP_TIMEOUT" capacity
+if [ "$RC" -eq 0 ] && [ "$(line_count "$W/out")" = 1 ] && grep -qE '^[0-9]+$' "$W/out"; then
+  ok "C6 capacity prints one non-negative integer"
+else
+  nok "C6 capacity prints one non-negative integer" "$(diag)"
+fi
+
+ID="$(printf '%s\n' "$LIST" | awk -F'\t' '$2 == "online" { print $1; exit }')"
+if [ -z "$ID" ]; then
+  skip "C6 attach, shot, ui, logs, serve of a listed id" "list shows no online device"
+else
+  run_op "$OP_TIMEOUT" attach "$ID"
+  if [ "$RC" -eq 0 ] && [ "$(cat "$W/out")" = "$ID" ]; then
+    ok "C6 attach of a listed id exits 0 and prints the id"
+  else
+    nok "C6 attach of a listed id exits 0 and prints the id" "id [$ID]: $(diag)"
+  fi
+fi
+run_op "$OP_TIMEOUT" attach nope-xyz
+expect_rc "C6 attach of an unknown id exits 10" 10
+
+if [ -n "$ID" ] && [ "$SKIP_OPTIONAL" -eq 0 ]; then
+  if is_declared shot; then
+    rm -f "$W/shot.png"
+    run_op "$OP_TIMEOUT" shot "$ID" "$W/shot.png"
+    if [ "$RC" -eq 3 ]; then
+      skip "C6 shot creates a non-empty file" "exit 3: not supported for this target"
+    elif [ "$RC" -eq 0 ] && [ -s "$W/shot.png" ]; then
+      ok "C6 shot creates a non-empty file"
+    else
+      nok "C6 shot creates a non-empty file" "$(diag)"
+    fi
+  fi
+  if is_declared ui; then
+    run_op "$OP_TIMEOUT" ui "$ID"
+    if [ "$RC" -eq 3 ]; then
+      skip "C6 ui prints a non-empty dump" "exit 3: not supported for this target"
+    elif [ "$RC" -eq 0 ] && [ -s "$W/out" ]; then
+      ok "C6 ui prints a non-empty dump"
+    else
+      nok "C6 ui prints a non-empty dump" "$(diag)"
+    fi
+  fi
+  if is_declared logs; then
+    run_op "$OP_TIMEOUT" logs "$ID"
+    if [ "$RC" -eq 3 ]; then
+      skip "C6 logs exits 0" "exit 3: not supported for this target"
+    else
+      expect_rc "C6 logs exits 0" 0
+    fi
+  fi
+  if is_declared serve; then
+    run_op "$OP_TIMEOUT" serve "$ID" "$W/site"
+    if [ "$RC" -eq 3 ]; then
+      skip "C6 serve prints one http:// or file:// URL" "exit 3: not supported for this target"
+    elif [ "$RC" -eq 0 ] && [ "$(line_count "$W/out")" = 1 ] && grep -qE '^(http|file)://' "$W/out"; then
+      ok "C6 serve prints one http:// or file:// URL"
+    else
+      nok "C6 serve prints one http:// or file:// URL" "$(diag)"
+    fi
+  fi
+fi
+
+REL="${ID:-nope-xyz}"
+run_op "$OP_TIMEOUT" release "$REL"
+expect_rc "C6 release exits 0" 0
+run_op "$OP_TIMEOUT" release "$REL"
+expect_rc "C6 release twice exits 0 (idempotent)" 0
+run_op "$OP_TIMEOUT" release nope-xyz
+expect_rc "C6 release of an unknown id exits 0" 0
+
+finish

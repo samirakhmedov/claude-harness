@@ -1,0 +1,1254 @@
+#!/usr/bin/env bash
+# harness-verify: mechanical gate integrity. Record-keeping checks, the owner-checks ledger, live-budget
+# arithmetic and a refusing budget counter, DEFERRED lint, verifier vocabulary, features.json mutation rules
+# and a lint for vacuous or fail-open gate patterns in a plan.
+set -euo pipefail
+#
+#   harness-verify records <task_dir>
+#   harness-verify owner-checks <task_dir>
+#   harness-verify budget <task_dir>
+#   harness-verify budget-take <task_dir> --key p01|p40|p44 --file COUNTER_FILE [--host NAME]
+#   harness-verify deferred-lint <verification.md> [--caps FILE]
+#   harness-verify vocab <verification.md>
+#   harness-verify features check --old F --new F --actor executor|verifier
+#   harness-verify gate-lint <plan_dir>
+#
+# Exit 0 clean, 1 findings (one per line on stdout, each starting with a stable code), 2 usage or a
+# missing input path. Codes: REC- records, OWN- owner checks, BUD- budget, DEF- DEFERRED lines,
+# VOC- coverage vocabulary, FEA- features.json, GAT- gate lint.
+#
+# Absent optional artefacts never fail a subcommand (an ordinary task has no owner-checks.md, no
+# live-budget.json, no decisions.md, no verification.md and no scratch directory): a finding needs a
+# PRESENT artefact. Exceptions: `budget` with no budget file fails when live calls were counted, and
+# `budget-take` is fail-closed (no budget file, no call).
+#
+# Handoff facts compared with verification.md by `records` (a fact is checked only when the handoff has it):
+#   `verdict: PASS|PASS-WITH-DEFERRED|FAIL`, `issues: <n>`, `coverage: met=<n> partial=<n> deferred=<n> missing=<n>`.
+# owner-checks.md entries are list items or table rows: `ran` (optionally `report: <path>`) or a canonical
+# `DEFERRED (<class>[:<tool>]): <exact command>` line.
+# Test hook: HARNESS_VERIFY_SCRATCH_MAX (bytes, default 524288000) replaces the scratch size limit.
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "harness-verify: python3 is required" >&2
+  exit 2
+fi
+
+exec python3 -I - "$@" <<'PY'
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+PROG = "harness-verify"
+PROBE_CLASSES = ("tool-absent", "daemon-down", "login")
+FREE_CLASSES = ("owner-consent", "owner-install", "hardware", "sbx-vm")
+COVERAGE_WORDS = ("met", "partial", "deferred", "missing")
+VERDICTS = ("PASS-WITH-DEFERRED", "PASS", "FAIL")
+SCRATCH_MAX_DEFAULT = 500 * 1024 * 1024
+
+USAGE = """usage: harness-verify <command> ...
+  records <task_dir>
+  owner-checks <task_dir>
+  budget <task_dir>
+  budget-take <task_dir> --key p01|p40|p44 --file COUNTER_FILE [--host NAME]
+  deferred-lint <verification.md> [--caps FILE]
+  vocab <verification.md>
+  features check --old F --new F --actor executor|verifier
+  gate-lint <plan_dir>
+exit 0 clean, 1 findings, 2 usage"""
+
+
+def usage(msg=None):
+    if msg:
+        sys.stderr.write("%s: %s\n" % (PROG, msg))
+    sys.stderr.write(USAGE + "\n")
+    sys.exit(2)
+
+
+def die(code, msg):
+    sys.stderr.write("%s: %s\n" % (PROG, msg))
+    sys.exit(code)
+
+
+def read_text(path):
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", "replace")
+
+
+def load_json(path):
+    try:
+        return json.loads(read_text(path)), None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def parse_args(argv, valued, flags=()):
+    opts = {}
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in valued:
+            if i + 1 >= len(argv):
+                usage("%s needs a value" % a)
+            opts[a] = argv[i + 1]
+            i += 2
+        elif a in flags:
+            opts[a] = True
+            i += 1
+        elif a.startswith("--"):
+            usage("unknown option %s" % a)
+        else:
+            pos.append(a)
+            i += 1
+    return opts, pos
+
+
+def finish(name, findings, ok_detail):
+    if findings:
+        for f in findings:
+            sys.stdout.write(f + "\n")
+        return 1
+    sys.stdout.write("PASS %s: %s\n" % (name, ok_detail))
+    return 0
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def tool_present(tool):
+    if not re.match(r"^[A-Za-z0-9._+-]+$", tool):
+        return False
+    try:
+        rc = subprocess.call(["/bin/sh", "-c", 'command -v "$1" >/dev/null 2>&1', "sh", tool])
+    except OSError:
+        return False
+    return rc == 0
+
+
+def docker_answers():
+    try:
+        rc = subprocess.call(["docker", "info"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return rc == 0
+
+
+# ---- DEFERRED line format -------------------------------------------------------------------
+
+DEF_CANON = re.compile(r"^DEFERRED \(([A-Za-z-]+)(?::([A-Za-z0-9._+${}-]+))?\): (.*)$")
+DEF_WORD = re.compile(r"(?<![A-Za-z-])DEFERRED(?![A-Za-z-])")
+
+
+def parse_deferred(s):
+    """s starts with DEFERRED. Returns (ok, cls, tool, why)."""
+    m = DEF_CANON.match(s)
+    if not m:
+        return (False, None, None, "not of the form DEFERRED (<class>[:<tool>]): <command>")
+    cls, tool, cmd = m.groups()
+    cmd = cmd.strip().strip("|").strip().strip("`").strip()
+    if cls not in PROBE_CLASSES and cls not in FREE_CLASSES:
+        return (False, cls, tool, "unknown class '%s'" % cls)
+    if cls in PROBE_CLASSES and not tool:
+        return (False, cls, tool, "class '%s' needs :<tool>" % cls)
+    if not cmd or cmd.startswith("#"):
+        return (False, cls, tool, "empty command")
+    return (True, cls, tool, "")
+
+
+def deferred_candidates(line):
+    """Offsets of DEFERRED occurrences in a text line that look like a DEFERRED report line."""
+    out = []
+    stripped = re.sub(r"^[\s>|*`\-#0-9.]*", "", line)
+    for m in DEF_WORD.finditer(line):
+        after = line[m.end():]
+        if re.match(r"^\s*[(:]", after):
+            out.append(m.start())
+        elif stripped.startswith("DEFERRED") and line.find("DEFERRED") == m.start():
+            out.append(m.start())
+    return out
+
+
+def read_caps(path):
+    """Tool names a capability file lists as present: a markdown table or a doctor JSON file."""
+    present = set()
+    text = read_text(path)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("tools"), dict):
+        for name, rec in data["tools"].items():
+            if isinstance(rec, dict) and rec.get("present") is True:
+                present.add(name)
+        return present
+    for line in text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or not cells[2].lower().startswith("yes"):
+            continue
+        for tok in re.findall(r"`([^`]+)`", cells[1]):
+            for w in tok.split():
+                if re.match(r"^[A-Za-z0-9._+-]+$", w) and not w.startswith("-"):
+                    present.add(w)
+    return present
+
+
+# ---- records ------------------------------------------------------------------------------------
+
+DECISION_RE = re.compile(r"^(?:#{1,6}\s+|[-*]\s+)\*{0,2}D-([0-9]+)\b")
+MARKER_RE = re.compile(r"valid until part ([0-9]+)", re.I)
+
+
+def section_lines(text, heading):
+    """Lines (with their 1-based numbers) under the first '## <heading>' up to the next '## '."""
+    res = []
+    inside = False
+    for n, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^##\s+", line):
+            if inside:
+                break
+            inside = bool(re.match(r"^##\s+" + re.escape(heading) + r"\b", line, re.I))
+            continue
+        if inside:
+            res.append((n, line))
+    return res
+
+
+def table_rows(lines):
+    """Data rows (cells) of the first markdown table in (n, line) pairs; header and separator dropped."""
+    rows = []
+    started = False
+    for n, line in lines:
+        s = line.strip()
+        if not s.startswith("|"):
+            if started and rows:
+                break
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if not started:
+            started = True
+            continue
+        if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+            continue
+        rows.append((n, cells))
+    return rows
+
+
+def first_word(cell):
+    m = re.match(r"^[\s*_`]*([A-Za-z-]+)", cell)
+    return m.group(1) if m else ""
+
+
+def verification_facts(text):
+    facts = {}
+    sec = [l for _, l in section_lines(text, "Verdict")]
+    for l in sec:
+        m = re.search(r"(PASS-WITH-DEFERRED|PASS|FAIL)", l)
+        if l.strip() and m:
+            facts["verdict"] = m.group(1)
+            break
+    if "verdict" not in facts:
+        for l in text.splitlines():
+            m = re.match(r"^\W*verdict\W*[:=]\W*(PASS-WITH-DEFERRED|PASS|FAIL)\b", l, re.I)
+            if m:
+                facts["verdict"] = m.group(1).upper()
+                break
+    issues = 0
+    for _, l in section_lines(text, "Issues for executor"):
+        if re.match(r"^\s*[0-9]+[.)]\s", l):
+            issues += 1
+    facts["issues"] = issues
+    rows = table_rows(section_lines(text, "Requirement coverage"))
+    if rows:
+        cov = dict((w, 0) for w in COVERAGE_WORDS)
+        for _, cells in rows:
+            w = first_word(cells[-1]).lower() if cells else ""
+            if w in cov:
+                cov[w] += 1
+        facts["coverage"] = cov
+    return facts
+
+
+def part_numbers(plan_dir):
+    nums = set()
+    for p in glob.glob(os.path.join(plan_dir, "*.md")):
+        m = re.match(r"^([0-9]{2,})-", os.path.basename(p))
+        if m:
+            nums.add(int(m.group(1)))
+    return nums
+
+
+def dir_size(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for f in files:
+            fp = os.path.join(root, f)
+            try:
+                if not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return total
+
+
+def cmd_records(argv):
+    opts, pos = parse_args(argv, ())
+    if len(pos) != 1:
+        usage("records needs <task_dir>")
+    task = pos[0]
+    if not os.path.isdir(task):
+        die(2, "task dir not found: %s" % task)
+    findings = []
+
+    dec = os.path.join(task, "execution", "decisions.md")
+    dec_text = None
+    if os.path.isfile(dec):
+        dec_text = read_text(dec)
+        seen = []
+        for line in dec_text.splitlines():
+            m = DECISION_RE.match(line)
+            if m:
+                seen.append(int(m.group(1)))
+        for n in sorted(set(x for x in seen if seen.count(x) > 1)):
+            findings.append("REC-DECISION-DUP: execution/decisions.md: D-%d appears more than once" % n)
+        if seen:
+            have = set(seen)
+            for n in range(1, max(have) + 1):
+                if n not in have:
+                    findings.append("REC-DECISION-GAP: execution/decisions.md: D-%d is missing (numbering must be contiguous from D-1)" % n)
+
+    plan = os.path.join(task, "plan")
+    if os.path.isdir(plan):
+        parts = part_numbers(plan)
+        files = sorted(glob.glob(os.path.join(plan, "*.md")))
+        if dec_text is not None:
+            files.append(dec)
+        for fp in files:
+            rel = os.path.relpath(fp, task)
+            for n, line in enumerate(read_text(fp).splitlines(), 1):
+                for m in MARKER_RE.finditer(line):
+                    if int(m.group(1)) not in parts:
+                        findings.append("REC-MARKER: %s:%d: 'valid until part %s' names a part that does not exist in plan/" % (rel, n, m.group(1)))
+
+    scratch = os.path.join(task, "execution", "scratch")
+    if os.path.isdir(scratch):
+        try:
+            limit = int(os.environ.get("HARNESS_VERIFY_SCRATCH_MAX", SCRATCH_MAX_DEFAULT))
+        except ValueError:
+            limit = SCRATCH_MAX_DEFAULT
+        size = dir_size(scratch)
+        if size >= limit:
+            findings.append("REC-SCRATCH: execution/scratch holds %d bytes (limit %d); prune it with harness-state prune --scratch" % (size, limit))
+
+    ver = None
+    for cand in (os.path.join(task, "verification", "verification.md"), os.path.join(task, "verification.md")):
+        if os.path.isfile(cand):
+            ver = cand
+            break
+    handoffs = sorted(glob.glob(os.path.join(task, "handoff", "*.md")))
+    if ver is not None and handoffs:
+        vf = verification_facts(read_text(ver))
+        for hp in handoffs:
+            rel = os.path.relpath(hp, task)
+            for n, line in enumerate(read_text(hp).splitlines(), 1):
+                m = re.match(r"^\W*verdict\W*[:=]\W*(PASS-WITH-DEFERRED|PASS|FAIL)\b", line, re.I)
+                if m and "verdict" in vf and m.group(1).upper() != vf["verdict"]:
+                    findings.append("REC-HANDOFF: %s:%d: verdict %s but verification.md says %s" % (rel, n, m.group(1).upper(), vf["verdict"]))
+                m = re.match(r"^\W*issues\W*[:=]\W*([0-9]+)\b", line, re.I)
+                if m and int(m.group(1)) != vf["issues"]:
+                    findings.append("REC-HANDOFF: %s:%d: issues %s but verification.md lists %d" % (rel, n, m.group(1), vf["issues"]))
+                m = re.match(r"^\W*coverage\W*[:=]\s*(.*)$", line, re.I)
+                if m and "coverage" in vf:
+                    for w, c in re.findall(r"(met|partial|deferred|missing)\s*=\s*([0-9]+)", m.group(1)):
+                        if int(c) != vf["coverage"][w]:
+                            findings.append("REC-HANDOFF: %s:%d: coverage %s=%s but verification.md has %d" % (rel, n, w, c, vf["coverage"][w]))
+    return finish("records", findings, "no findings")
+
+
+# ---- owner-checks ---------------------------------------------------------------------------------
+
+def owner_entries(text):
+    entries = []
+    rows_seen = 0
+    prev_table = False
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                continue
+            if not prev_table:
+                prev_table = True
+                continue
+            entries.append((n, s))
+            continue
+        prev_table = False
+        if re.match(r"^([-*]|[0-9]+[.)])\s+\S", s):
+            entries.append((n, s))
+    return entries
+
+
+def cmd_owner_checks(argv):
+    opts, pos = parse_args(argv, ())
+    if len(pos) != 1:
+        usage("owner-checks needs <task_dir>")
+    task = pos[0]
+    if not os.path.isdir(task):
+        die(2, "task dir not found: %s" % task)
+    path = os.path.join(task, "execution", "owner-checks.md")
+    if not os.path.isfile(path):
+        sys.stdout.write("PASS owner-checks: none recorded\n")
+        return 0
+    findings = []
+    text = read_text(path)
+    entries = owner_entries(text)
+    if not text.strip() or not entries:
+        findings.append("OWN-EMPTY: execution/owner-checks.md: no check entries (a present ledger lists at least one list item or table row)")
+    root = os.path.abspath(os.path.join(task, "..", ".."))
+    for n, line in entries:
+        ran = re.search(r"(?<!not )\bran\b", line, re.I) is not None
+        defs = deferred_candidates(line)
+        ok_def = False
+        for off in defs:
+            ok, cls, tool, why = parse_deferred(line[off:])
+            if ok:
+                ok_def = True
+            else:
+                findings.append("OWN-DEFERRED: execution/owner-checks.md:%d: %s" % (n, why))
+        if ran:
+            m = re.search(r"report:\s*`?([^`\s,;)|]+)", line, re.I)
+            if m:
+                rp = m.group(1)
+                cands = [rp] if os.path.isabs(rp) else [os.path.join(task, rp), os.path.join(root, rp)]
+                if not any(os.path.exists(c) for c in cands):
+                    findings.append("OWN-REPORT: execution/owner-checks.md:%d: report %s does not exist" % (n, rp))
+        elif not ok_def and not defs:
+            findings.append("OWN-OPEN: execution/owner-checks.md:%d: neither 'ran' nor a canonical DEFERRED line: %s" % (n, line[:100]))
+    return finish("owner-checks", findings, "%d check(s) closed" % len(entries))
+
+
+# ---- budget -----------------------------------------------------------------------------------------
+
+def counter_files(task):
+    files = glob.glob(os.path.join(task, "execution", "*calls.txt"))
+    files += glob.glob(os.path.join(task, "execution", "*", "calls.txt"))
+    return sorted(set(files))
+
+
+def count_lines(path):
+    n = 0
+    try:
+        for line in read_text(path).splitlines():
+            if line.strip():
+                n += 1
+    except OSError:
+        pass
+    return n
+
+
+def validate_budget(data):
+    """Findings (strings) for a parsed live-budget.json."""
+    f = []
+    if not isinstance(data, dict):
+        return ["BUD-MALFORMED: execution/live-budget.json: top level is not an object"]
+    hosts = data.get("hosts")
+    allowed = data.get("attempts_allowed")
+    used = data.get("attempts_used")
+    source = data.get("source")
+    if not isinstance(hosts, dict):
+        f.append("BUD-HOSTS: hosts must be an object mapping a host to its remaining requests (not an array or absent)")
+        hosts_ok = False
+    else:
+        hosts_ok = True
+        for k, v in hosts.items():
+            if not is_int(v):
+                f.append("BUD-HOSTS: host counter '%s' is not an integer" % k)
+                hosts_ok = False
+            elif v < 0:
+                f.append("BUD-NEG: host counter '%s' is negative (%d)" % (k, v))
+                hosts_ok = False
+    ints_ok = True
+    for name, v in (("attempts_allowed", allowed), ("attempts_used", used)):
+        if not is_int(v):
+            f.append("BUD-MALFORMED: %s is missing or not an integer" % name)
+            ints_ok = False
+        elif v < 0:
+            f.append("BUD-NEG: %s is negative (%d)" % (name, v))
+            ints_ok = False
+    if not isinstance(source, str) or not source.strip():
+        f.append("BUD-SOURCE: source is missing or empty (it names the owner answer the numbers come from)")
+    if ints_ok and used > allowed:
+        f.append("BUD-OVER: attempts_used %d exceeds attempts_allowed %d" % (used, allowed))
+    if ints_ok and hosts_ok and allowed - used >= 0:
+        total = sum(hosts.values())
+        if total != allowed - used:
+            f.append("BUD-SUM: host counters sum to %d but attempts_allowed - attempts_used is %d" % (total, allowed - used))
+    return f
+
+
+def state_live_attempts(task):
+    path = os.path.join(task, "state.json")
+    if not os.path.isfile(path):
+        return 0
+    data, err = load_json(path)
+    if err or not isinstance(data, dict):
+        return 0
+    counters = data.get("counters")
+    if isinstance(counters, dict) and is_int(counters.get("live_attempts")):
+        return counters["live_attempts"]
+    return 0
+
+
+def cmd_budget(argv):
+    opts, pos = parse_args(argv, ())
+    if len(pos) != 1:
+        usage("budget needs <task_dir>")
+    task = pos[0]
+    if not os.path.isdir(task):
+        die(2, "task dir not found: %s" % task)
+    path = os.path.join(task, "execution", "live-budget.json")
+    cfiles = [c for c in counter_files(task) if os.path.getsize(c) > 0]
+    if not os.path.isfile(path):
+        live = state_live_attempts(task)
+        if live > 0 or cfiles:
+            sys.stdout.write("BUD-MISSING: live calls were counted but execution/live-budget.json is absent\n")
+            return 1
+        sys.stdout.write("PASS budget: no live calls\n")
+        return 0
+    data, err = load_json(path)
+    if err:
+        sys.stdout.write("BUD-MALFORMED: execution/live-budget.json: %s\n" % err)
+        return 1
+    findings = validate_budget(data)
+    if not findings and cfiles:
+        logged = sum(count_lines(c) for c in cfiles)
+        if logged > data["attempts_used"]:
+            findings.append("BUD-CALLS: counter files log %d attempt(s) but attempts_used is %d" % (logged, data["attempts_used"]))
+    return finish("budget", findings, "attempts_used %s of %s" % (
+        data.get("attempts_used") if isinstance(data, dict) else "?",
+        data.get("attempts_allowed") if isinstance(data, dict) else "?"))
+
+
+class BudgetLock(object):
+    def __init__(self, path):
+        self.path = path + ".lock"
+        self.held = False
+
+    def __enter__(self):
+        deadline = time.time() + 30
+        while True:
+            try:
+                os.mkdir(self.path)
+                self.held = True
+                return self
+            except OSError:
+                try:
+                    if time.time() - os.path.getmtime(self.path) > 120:
+                        os.rmdir(self.path)
+                        continue
+                except OSError:
+                    pass
+                if time.time() > deadline:
+                    sys.stdout.write("BUD-REFUSED: could not obtain the budget lock %s\n" % self.path)
+                    sys.exit(1)
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+        return False
+
+
+def answers_caps(task):
+    path = os.path.join(task, "research", "answers.md")
+    if not os.path.isfile(path):
+        return None, "research/answers.md is absent (no recorded owner numbers)"
+    for line in read_text(path).splitlines():
+        m = re.match(r"^\s*LIVE-CLAUDE-CALLS:\s*(.*)$", line)
+        if m:
+            val = m.group(1).strip()
+            if val.lower().startswith("none"):
+                return {}, None
+            caps = {}
+            for k, v in re.findall(r"\b([a-z][a-z0-9]*)=([0-9]+)\b", val):
+                caps[k] = int(v)
+            return caps, None
+    return None, "research/answers.md has no LIVE-CLAUDE-CALLS line"
+
+
+def refuse(msg):
+    sys.stdout.write("BUD-REFUSED: %s\n" % msg)
+    sys.exit(1)
+
+
+def cmd_budget_take(argv):
+    opts, pos = parse_args(argv, ("--key", "--file", "--host"))
+    if len(pos) != 1:
+        usage("budget-take needs <task_dir>")
+    task = pos[0]
+    key = opts.get("--key")
+    cfile = opts.get("--file")
+    if key not in ("p01", "p40", "p44"):
+        usage("--key must be p01, p40 or p44")
+    if not cfile:
+        usage("--file COUNTER_FILE is required")
+    if not os.path.isdir(task):
+        die(2, "task dir not found: %s" % task)
+    path = os.path.join(task, "execution", "live-budget.json")
+    if not os.path.isfile(path):
+        sys.stdout.write("BUD-MISSING: execution/live-budget.json is absent; a live call without a recorded owner budget is refused\n")
+        sys.exit(1)
+    with BudgetLock(path):
+        data, err = load_json(path)
+        if err:
+            refuse("execution/live-budget.json is unreadable: %s" % err)
+        bad = validate_budget(data)
+        if bad:
+            for b in bad:
+                sys.stdout.write(b + "\n")
+            refuse("execution/live-budget.json is invalid")
+        caps, why = answers_caps(task)
+        if caps is None:
+            refuse(why)
+        if key not in caps:
+            refuse("no cap for %s in the LIVE-CLAUDE-CALLS line (none means no live calls)" % key)
+        so_far = count_lines(cfile) if os.path.isfile(cfile) else 0
+        if so_far + 1 > caps[key]:
+            refuse("%s would make attempt %d over its cap %d" % (key, so_far + 1, caps[key]))
+        if data["attempts_used"] + 1 > data["attempts_allowed"]:
+            refuse("attempts_used %d is already at attempts_allowed %d" % (data["attempts_used"], data["attempts_allowed"]))
+        hosts = data["hosts"]
+        host = opts.get("--host")
+        if host is None:
+            if len(hosts) != 1:
+                refuse("hosts lists %d entries; name one with --host" % len(hosts))
+            host = list(hosts.keys())[0]
+        if host not in hosts:
+            refuse("unknown host '%s' in hosts" % host)
+        if hosts[host] - 1 < 0:
+            refuse("host counter '%s' is already 0" % host)
+        original = read_text(path)
+        data["attempts_used"] += 1
+        hosts[host] -= 1
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+        try:
+            parent = os.path.dirname(os.path.abspath(cfile))
+            if not os.path.isdir(parent):
+                os.makedirs(parent)
+            with open(cfile, "a") as fh:
+                fh.write("%s %s attempt=%d used=%d/%d host=%s\n" % (
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), key, so_far + 1,
+                    data["attempts_used"], data["attempts_allowed"], host))
+        except OSError as exc:
+            with open(path, "w") as fh:
+                fh.write(original)
+            refuse("could not append to %s: %s" % (cfile, exc))
+        sys.stdout.write("PASS budget-take: %s attempt %d of %d, attempts_used %d of %d, host '%s' has %d left\n" % (
+            key, so_far + 1, caps[key], data["attempts_used"], data["attempts_allowed"], host, hosts[host]))
+    return 0
+
+
+# ---- deferred-lint ------------------------------------------------------------------------------------
+
+def cmd_deferred_lint(argv):
+    opts, pos = parse_args(argv, ("--caps",))
+    if len(pos) != 1:
+        usage("deferred-lint needs <verification.md>")
+    if not os.path.isfile(pos[0]):
+        die(2, "file not found: %s" % pos[0])
+    caps_present = set()
+    if "--caps" in opts:
+        if not os.path.isfile(opts["--caps"]):
+            die(2, "capability file not found: %s" % opts["--caps"])
+        caps_present = read_caps(opts["--caps"])
+    findings = []
+    count = 0
+    docker_up = None
+    for n, line in enumerate(read_text(pos[0]).splitlines(), 1):
+        for off in deferred_candidates(line):
+            count += 1
+            ok, cls, tool, why = parse_deferred(line[off:])
+            if not ok:
+                findings.append("DEF-FORMAT: %s:%d: %s" % (os.path.basename(pos[0]), n, why))
+                continue
+            if cls == "tool-absent" and (tool in caps_present or tool_present(tool)):
+                findings.append("DEF-PRESENT: %s:%d: tool '%s' is present on this host, so the line is fail-open; run the command" % (os.path.basename(pos[0]), n, tool))
+            elif cls == "daemon-down" and tool == "docker":
+                if docker_up is None:
+                    docker_up = docker_answers()
+                if docker_up:
+                    findings.append("DEF-PRESENT: %s:%d: the docker daemon answers, so the line is fail-open; run the command" % (os.path.basename(pos[0]), n))
+    return finish("deferred-lint", findings, "%d DEFERRED line(s) checked" % count)
+
+
+# ---- vocab -----------------------------------------------------------------------------------------------
+
+def cmd_vocab(argv):
+    opts, pos = parse_args(argv, ())
+    if len(pos) != 1:
+        usage("vocab needs <verification.md>")
+    if not os.path.isfile(pos[0]):
+        die(2, "file not found: %s" % pos[0])
+    text = read_text(pos[0])
+    rows = table_rows(section_lines(text, "Requirement coverage"))
+    if not rows:
+        sys.stdout.write("PASS vocab: no requirement coverage table\n")
+        return 0
+    findings = []
+    name = os.path.basename(pos[0])
+    for n, cells in rows:
+        status = cells[-1] if cells else ""
+        word = first_word(status)
+        if word not in COVERAGE_WORDS:
+            findings.append("VOC-WORD: %s:%d: status '%s' is not one of met|partial|deferred|missing" % (name, n, status[:40]))
+        elif word == "met" and re.search(r"\bcarr(y|ied)\b", " ".join(cells), re.I):
+            findings.append("VOC-CARRY: %s:%d: a carry note forces 'partial', never 'met'" % (name, n))
+    return finish("vocab", findings, "%d coverage row(s) use the vocabulary" % len(rows))
+
+
+# ---- features ----------------------------------------------------------------------------------------------
+
+def feature_list(data):
+    if isinstance(data, dict) and isinstance(data.get("features"), list):
+        return data["features"]
+    if isinstance(data, list):
+        return data
+    return None
+
+
+def cmd_features(argv):
+    if not argv or argv[0] != "check":
+        usage("features needs the subcommand check")
+    opts, pos = parse_args(argv[1:], ("--old", "--new", "--actor"))
+    if pos or "--old" not in opts or "--new" not in opts:
+        usage("features check needs --old F --new F --actor executor|verifier")
+    actor = opts.get("--actor")
+    if actor not in ("executor", "verifier"):
+        usage("--actor must be executor or verifier")
+    lists = []
+    for k in ("--old", "--new"):
+        if not os.path.isfile(opts[k]):
+            die(2, "file not found: %s" % opts[k])
+        data, err = load_json(opts[k])
+        if err:
+            die(2, "%s is not valid JSON: %s" % (opts[k], err))
+        lst = feature_list(data)
+        if lst is None:
+            die(2, "%s is neither a list nor an object with a features list" % opts[k])
+        lists.append(lst)
+    findings = []
+
+    def index(lst, label):
+        idx = {}
+        for pos_i, ent in enumerate(lst):
+            if not isinstance(ent, dict) or not isinstance(ent.get("id"), str) or not ent.get("id"):
+                findings.append("FEA-SHAPE: %s entry %d has no string id" % (label, pos_i))
+                continue
+            if ent["id"] in idx:
+                findings.append("FEA-SHAPE: %s id %s appears twice" % (label, ent["id"]))
+            idx[ent["id"]] = ent
+        return idx
+
+    old = index(lists[0], "old")
+    new = index(lists[1], "new")
+    for fid, ent in new.items():
+        for k in ("description", "steps"):
+            if k not in ent:
+                findings.append("FEA-SHAPE: %s lacks %s" % (fid, k))
+        if not isinstance(ent.get("passes"), bool):
+            findings.append("FEA-SHAPE: %s passes is not a boolean" % fid)
+    for fid in old:
+        if fid not in new:
+            findings.append("FEA-REMOVED: %s was removed (entries are never deleted)" % fid)
+    for fid in new:
+        if fid not in old:
+            findings.append("FEA-ADDED: %s is not in the old list (only passes may change)" % fid)
+    for fid, ent in old.items():
+        cur = new.get(fid)
+        if cur is None:
+            continue
+        if ent.get("steps") != cur.get("steps"):
+            findings.append("FEA-STEPS: %s steps were edited (never remove or edit steps to make a feature pass)" % fid)
+        for k in sorted(set(ent.keys()) | set(cur.keys())):
+            if k in ("passes", "steps"):
+                continue
+            if ent.get(k) != cur.get(k):
+                findings.append("FEA-EDIT: %s field %s was changed (only passes may differ)" % (fid, k))
+        if ent.get("passes") != cur.get("passes") and actor != "verifier":
+            findings.append("FEA-PASSES: %s passes was changed by the %s (only the verifier flips passes)" % (fid, actor))
+    return finish("features", findings, "%d feature(s), only permitted changes" % len(new))
+
+
+# ---- gate-lint ----------------------------------------------------------------------------------------------
+
+TOK_RE = re.compile(r"&&|\|\||\||;;&?|;|\(|\)|\{|\}|&|[^\s;&|(){}]+")
+OPENERS = ("if", "case", "for", "while", "until")
+CLOSERS = ("fi", "esac", "done")
+COND_OPEN = ("if", "elif", "while", "until")
+HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def lex_script(text):
+    """Logical lines of a shell block: dicts with line, nc (comments removed), st (quoted text removed)
+    and ou (additionally command substitutions blanked)."""
+    n = len(text)
+    i = 0
+    line = 1
+    stack = ["N"]
+    parens = [0]
+    nc = []
+    st = []
+    ou = []
+    start = [None]
+    out = []
+    pending = []
+
+    def emit(c, nc_ok=True):
+        if start[0] is None and not c.isspace():
+            start[0] = line
+        if nc_ok:
+            nc.append(c)
+
+    def st_ok():
+        return all(s in ("N", "S", "B") for s in stack)
+
+    def flush():
+        s = "".join(nc).strip()
+        if s:
+            out.append({"line": start[0] or line, "nc": s, "st": "".join(st), "ou": "".join(ou)})
+        del nc[:]
+        del st[:]
+        del ou[:]
+        start[0] = None
+
+    prev = "\n"
+    while i < n:
+        c = text[i]
+        top = stack[-1]
+        if top == "Q":
+            if c == "'":
+                stack.pop()
+                parens.pop()
+                nc.append(c)
+            else:
+                nc.append(" " if c == "\n" else c)
+                if c == "\n":
+                    line += 1
+            i += 1
+            prev = c
+            continue
+        if top == "D":
+            if c == "\\" and i + 1 < n:
+                nc.append(c)
+                nc.append(" " if text[i + 1] == "\n" else text[i + 1])
+                if text[i + 1] == "\n":
+                    line += 1
+                i += 2
+                prev = "x"
+                continue
+            if c == '"':
+                stack.pop()
+                parens.pop()
+                nc.append(c)
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                stack.append("S")
+                parens.append(0)
+                nc.append("$(")
+                i += 2
+                prev = "("
+                continue
+            elif c == "`":
+                stack.append("B")
+                parens.append(0)
+                nc.append(c)
+            else:
+                nc.append(" " if c == "\n" else c)
+                if c == "\n":
+                    line += 1
+            i += 1
+            prev = c
+            continue
+        # code context (N, S or B)
+        pure = stack == ["N"]
+        if c == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                line += 1
+                nc.append(" ")
+                st.append(" ")
+                if pure:
+                    ou.append(" ")
+                prev = " "
+                continue
+            nxt = text[i + 1] if i + 1 < n else ""
+            emit(c + nxt)
+            if st_ok():
+                st.append("_")
+            if pure:
+                ou.append("_")
+            i += 2
+            prev = "x"
+            continue
+        if c == "'":
+            stack.append("Q")
+            parens.append(0)
+            emit(c)
+            if st_ok():
+                st.append("''")
+            if pure:
+                ou.append("''")
+            i += 1
+            prev = c
+            continue
+        if c == '"':
+            stack.append("D")
+            parens.append(0)
+            emit(c)
+            if st_ok():
+                st.append('""')
+            if pure:
+                ou.append('""')
+            i += 1
+            prev = c
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            emit("$(")
+            if st_ok():
+                st.append("$(")
+            if pure:
+                ou.append("$S")
+            stack.append("S")
+            parens.append(0)
+            i += 2
+            prev = "("
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "{":
+            depth = 0
+            j = i + 1
+            while j < n:
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            chunk = text[i:j + 1]
+            emit(chunk)
+            line += chunk.count("\n")
+            if st_ok():
+                st.append("$V")
+            if pure:
+                ou.append("$V")
+            i = j + 1
+            prev = "}"
+            continue
+        if c == "`":
+            if top == "B":
+                stack.pop()
+                parens.pop()
+                emit(c)
+                if st_ok():
+                    st.append(c)
+            else:
+                emit(c)
+                if st_ok():
+                    st.append(c)
+                if pure:
+                    ou.append("$S")
+                stack.append("B")
+                parens.append(0)
+            i += 1
+            prev = c
+            continue
+        if c == "#" and (prev.isspace() or prev in ";&|(") and prev != "$":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "<" and text.startswith("<<", i) and not text.startswith("<<<", i):
+            m = HEREDOC_RE.match(text, i)
+            if m:
+                delim = m.group(2) or m.group(3) or m.group(4)
+                pending.append((delim, m.group(1) == "-"))
+                emit(" ")
+                if st_ok():
+                    st.append(" ")
+                if pure:
+                    ou.append(" ")
+                i = m.end()
+                prev = " "
+                continue
+        if c == "(" and top == "S":
+            parens[-1] += 1
+        if c == ")" and top == "S":
+            if parens[-1] == 0:
+                stack.pop()
+                parens.pop()
+                emit(c)
+                if st_ok():
+                    st.append(c)
+                i += 1
+                prev = c
+                continue
+            parens[-1] -= 1
+        if c == "\n":
+            line += 1
+            if pending:
+                j = i + 1
+                for delim, strip in pending:
+                    while j < n:
+                        k = text.find("\n", j)
+                        k = n if k < 0 else k
+                        ln = text[j:k]
+                        j = k + 1
+                        line += 1
+                        if (ln.lstrip("\t") if strip else ln) == delim:
+                            break
+                del pending[:]
+                i = j
+                line -= 0
+                if stack == ["N"]:
+                    flush()
+                prev = "\n"
+                continue
+            if stack == ["N"]:
+                flush()
+            else:
+                nc.append(" ")
+                st.append(" ") if st_ok() else None
+            i += 1
+            prev = "\n"
+            continue
+        emit(c)
+        if st_ok():
+            st.append(c)
+        if pure:
+            ou.append(c)
+        i += 1
+        prev = c
+    flush()
+    return out
+
+
+def clean_for_tokens(s):
+    s = re.sub(r"[0-9]*[<>]&[0-9-]*|&>>?", " ", s)
+    return s
+
+
+def tokens_with_cmdpos(ou):
+    toks = TOK_RE.findall(clean_for_tokens(ou))
+    res = []
+    cmdpos = True
+    i = 0
+    n = len(toks)
+    while i < n:
+        t = toks[i]
+        if t in ("[[",):
+            res.append((t, cmdpos, True))
+            j = i + 1
+            while j < n and toks[j] != "]]":
+                res.append((toks[j], False, True))
+                j += 1
+            if j < n:
+                res.append((toks[j], False, True))
+            i = j + 1
+            cmdpos = False
+            continue
+        if t == "(" and cmdpos and i + 1 < n and toks[i + 1] == "(":
+            j = i + 2
+            while j + 1 < n and not (toks[j] == ")" and toks[j + 1] == ")"):
+                j += 1
+            for k in range(i, min(j + 2, n)):
+                res.append((toks[k], False, True))
+            i = j + 2
+            cmdpos = False
+            continue
+        res.append((t, cmdpos, False))
+        if t in (";", ";;", ";;&", "&&", "||", "|", "(", ")", "{", "&"):
+            cmdpos = True
+        elif cmdpos and t in ("then", "do", "else", "elif", "if", "while", "until", "!", "time"):
+            cmdpos = True
+        elif cmdpos and t == "}":
+            cmdpos = True
+        else:
+            cmdpos = False
+        i += 1
+    return res
+
+
+GATE_DEF_RE = re.compile(r"\b(?:echo|printf)\s+(?:-[A-Za-z]+\s+)*[\"']?(DEFERRED)(.*)$")
+
+
+def lint_block(fname, block_lines_offset, lines, findings):
+    depth = 0
+    in_cond = False
+
+    def add(code, ln, msg):
+        findings.append("%s: %s:%d: %s" % (code, fname, block_lines_offset + ln - 1, msg))
+
+    for ln in lines:
+        toks = tokens_with_cmdpos(ln["ou"])
+        opener_on_line = False
+        one_line = False
+        seen_cond = False
+        for t, cp, skip in toks:
+            if skip or not cp:
+                continue
+            if t in COND_OPEN:
+                seen_cond = True
+            if t in ("fi", "done") and seen_cond:
+                one_line = True
+        cond = in_cond
+        depth_before = depth
+        pos = 0
+        for idx, (t, cp, skip) in enumerate(toks):
+            if skip:
+                continue
+            if cp and t in COND_OPEN:
+                cond = True
+            elif cp and t in ("then", "do"):
+                cond = False
+            if cp and t in OPENERS:
+                depth += 1
+                opener_on_line = True
+            elif cp and t in CLOSERS:
+                depth = max(0, depth - 1)
+            if t == "&&" and not cond and not one_line:
+                add("GAT-AND", ln["line"], "'&&' outside an if/while/until condition: a failing left side does not stop the gate under set -e")
+            if t == "||" and not cond and not one_line and idx + 1 < len(toks):
+                nxt = toks[idx + 1][0]
+                if nxt in ("echo", "printf", "true", ":"):
+                    add("GAT-OR", ln["line"], "'|| %s' swallows the failure; use '|| { echo ...; exit 1; }' or capture with $(cmd || true)" % nxt)
+            if t == "!" and cp and not cond and not one_line:
+                add("GAT-BANG", ln["line"], "bare '! cmd' statement does not abort under set -e; use an if or an explicit exit")
+        in_cond = cond
+        # GAT-PIPE on the text that keeps command-substitution content
+        stoks = TOK_RE.findall(clean_for_tokens(ln["st"]))
+        for idx, t in enumerate(stoks):
+            if t != "|":
+                continue
+            j = idx + 1
+            seg = []
+            while j < len(stoks) and stoks[j] not in (";", "&&", "||", "|", ";;", ")", "}", "&", "("):
+                seg.append(stoks[j])
+                j += 1
+            if j < len(stoks) and stoks[j] == "|":
+                continue
+            words = [w for w in seg if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) and w not in ("command", "builtin")]
+            if words and os.path.basename(words[0]) in ("grep", "egrep", "fgrep", "ggrep"):
+                for w in words[1:]:
+                    if re.match(r"^-[A-Za-z]*q[A-Za-z]*$", w) or w in ("--quiet", "--silent"):
+                        add("GAT-PIPE", ln["line"], "pipeline ends in 'grep -q': an early exit can SIGPIPE the producer; capture the output first")
+                        break
+        for m in re.finditer(r"(?<![A-Za-z0-9_])RUN_[A-Z][A-Z0-9_]*=|\$\{?RUN_[A-Z][A-Z0-9_]*", ln["nc"]):
+            add("GAT-OPTIN", ln["line"], "environment opt-in '%s' lets the gate skip by default" % m.group(0))
+        for m in GATE_DEF_RE.finditer(ln["nc"]):
+            rest = m.group(2)
+            if not re.match(r"^\s*[(:]|^\s*[\"']?\s*$|^\s+-", rest):
+                continue
+            ok, cls, tool, why = parse_deferred("DEFERRED" + rest.rstrip("\"'").rstrip())
+            if not ok:
+                add("GAT-DEFERRED", ln["line"], why)
+            elif cls in PROBE_CLASSES and depth_before == 0 and not opener_on_line:
+                add("GAT-DEFERRED", ln["line"], "unconditional DEFERRED (%s) for a probe-able condition is fail-open; put it in the branch of a probe" % cls)
+
+
+def extract_gate(text):
+    """(first line number of the block, block text) of the bash fence under '## Quality gate', or None."""
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if re.match(r"^##\s+Quality gate\b", lines[i]):
+            j = i + 1
+            while j < len(lines) and not re.match(r"^##\s+", lines[j]):
+                if re.match(r"^```bash\s*$", lines[j]):
+                    k = j + 1
+                    while k < len(lines) and not re.match(r"^```\s*$", lines[k]):
+                        k += 1
+                    return j + 2, "\n".join(lines[j + 1:k]) + "\n"
+                j += 1
+            return None
+        i += 1
+    return None
+
+
+def cmd_gate_lint(argv):
+    opts, pos = parse_args(argv, ())
+    if len(pos) != 1:
+        usage("gate-lint needs <plan_dir>")
+    plan = pos[0]
+    if not os.path.isdir(plan):
+        die(2, "plan dir not found: %s" % plan)
+    findings = []
+    nparts = 0
+    tmpdir = tempfile.mkdtemp(prefix="harness-verify.")
+    try:
+        for fp in sorted(glob.glob(os.path.join(plan, "*.md"))):
+            base = os.path.basename(fp)
+            if not re.match(r"^[0-9]{2}-.*\.md$", base):
+                continue
+            got = extract_gate(read_text(fp))
+            if got is None:
+                if not base.startswith("00-"):
+                    findings.append("GAT-NOGATE: %s:1: no bash block under '## Quality gate'" % base)
+                continue
+            nparts += 1
+            first, block = got
+            tmpf = os.path.join(tmpdir, "gate.sh")
+            with open(tmpf, "w") as fh:
+                fh.write(block)
+            proc = subprocess.run(["bash", "-n", tmpf], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+                msg = msg[0] if msg else "bash -n failed"
+                m = re.search(r"line ([0-9]+)", msg)
+                ln = first + int(m.group(1)) - 1 if m else first
+                msg = re.sub(r"^.*?gate\.sh: ", "", msg)
+                findings.append("GAT-SYNTAX: %s:%d: %s" % (base, ln, msg))
+                continue
+            lint_block(base, first, lex_script(block), findings)
+            os.remove(tmpf)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return finish("gate-lint", findings, "%d gate(s), 0 findings" % nparts)
+
+
+COMMANDS = {
+    "records": cmd_records,
+    "owner-checks": cmd_owner_checks,
+    "budget": cmd_budget,
+    "budget-take": cmd_budget_take,
+    "deferred-lint": cmd_deferred_lint,
+    "vocab": cmd_vocab,
+    "features": cmd_features,
+    "gate-lint": cmd_gate_lint,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stderr.write(USAGE + "\n")
+        return 2 if not argv else 0
+    fn = COMMANDS.get(argv[0])
+    if fn is None:
+        usage("unknown command %s" % argv[0])
+    return fn(argv[1:])
+
+
+sys.exit(main(sys.argv[1:]))
+PY

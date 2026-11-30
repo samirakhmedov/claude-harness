@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","session_id":"sess-fixture-1","model":"sonnet","plugins":[{"name":"harness","path":"plugins/harness","source":"harness@fixture-marketplace"}],"plugin_errors":[]}

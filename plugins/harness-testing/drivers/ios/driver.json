@@ -1,0 +1,8 @@
+{
+  "name": "ios",
+  "interface": 1,
+  "description": "iOS simulators through xcrun simctl on macOS; real devices through xcrun devicectl",
+  "platforms": ["darwin"],
+  "ops": ["detect", "list", "attach", "release", "capacity", "boot", "install", "launch", "shot", "logs", "serve"],
+  "needs": ["xcrun"]
+}

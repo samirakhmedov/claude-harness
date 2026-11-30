@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# harness-root: prints the project root the harness works in.
+# Usage: harness-root [--cwd DIR] [--ensure]
+# Resolution order:
+#   1. HARNESS_PROJECT_ROOT, when set and a directory;
+#   2. the main checkout of the enclosing git repository (a linked worktree resolves to the main checkout);
+#   3. the nearest ancestor of --cwd (default $PWD) that contains .tasks/;
+#   4. --cwd itself.
+# Refuses (exit 2, message on stderr) when the result is $HOME or /.
+# --ensure creates <root>/.tasks/ (plain mkdir, never mkdir -p on the leaf). In a git repository it
+# appends .tasks/ and .worktrees/ once to <git-common-dir>/info/exclude; elsewhere it writes
+# .tasks/.gitignore containing "*".
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+
+die() {
+  echo "harness-root: $*" >&2
+  exit 2
+}
+
+cwd="$PWD"
+ensure=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cwd)
+      [ $# -ge 2 ] || die "--cwd needs a directory"
+      cwd="$2"
+      shift 2
+      ;;
+    --ensure)
+      ensure=1
+      shift
+      ;;
+    -h | --help)
+      echo "usage: harness-root [--cwd DIR] [--ensure]"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[ -d "$cwd" ] || die "not a directory: $cwd"
+cwd="$(h_realpath "$cwd")"
+
+# git_common <dir>: prints the absolute git common dir of dir; fails outside a repository.
+git_common() {
+  h_have git || return 1
+  git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
+}
+
+root=""
+if [ -n "${HARNESS_PROJECT_ROOT:-}" ] && [ -d "${HARNESS_PROJECT_ROOT}" ]; then
+  root="$(h_realpath "$HARNESS_PROJECT_ROOT")"
+fi
+
+if [ -z "$root" ]; then
+  common=""
+  common="$(git_common "$cwd")" || common=""
+  if [ -n "$common" ]; then
+    case "$common" in
+      */.git) root="${common%/.git}" ;;
+      *) root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || root="" ;;
+    esac
+    [ -z "$root" ] || root="$(h_realpath "$root")"
+  fi
+fi
+
+if [ -z "$root" ]; then
+  home_real=""
+  [ -z "${HOME:-}" ] || [ ! -d "$HOME" ] || home_real="$(h_realpath "$HOME")"
+  dir="$cwd"
+  while [ "$dir" != "/" ] && [ "$dir" != "$home_real" ]; do
+    if [ -d "$dir/.tasks" ]; then
+      root="$dir"
+      break
+    fi
+    dir="$(dirname "$dir")"
+  done
+fi
+
+[ -n "$root" ] || root="$cwd"
+
+if [ "$root" = "/" ]; then
+  die "refusing /"
+fi
+if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ "$root" = "$(h_realpath "$HOME")" ]; then
+  die "refusing \$HOME"
+fi
+
+if [ "$ensure" = 1 ]; then
+  [ -d "$root/.tasks" ] || mkdir "$root/.tasks"
+  common=""
+  common="$(git_common "$root")" || common=""
+  if [ -n "$common" ]; then
+    mkdir -p "$common/info"
+    excl="$common/info/exclude"
+    [ -f "$excl" ] || : >"$excl"
+    # A file without a trailing newline would glue the first entry to its last line.
+    if [ -s "$excl" ] && [ -n "$(tail -c 1 "$excl")" ]; then
+      printf '\n' >>"$excl"
+    fi
+    for pat in ".tasks/" ".worktrees/"; do
+      grep -qxF -- "$pat" "$excl" || printf '%s\n' "$pat" >>"$excl"
+    done
+  elif [ ! -f "$root/.tasks/.gitignore" ]; then
+    printf '*\n' >"$root/.tasks/.gitignore"
+  fi
+fi
+
+printf '%s\n' "$root"

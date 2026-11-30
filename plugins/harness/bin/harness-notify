@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# harness-notify: shows one desktop notification with FIXED text chosen by --kind. File content, task
+# ids and command output never reach a notification or a notifier command line.
+set -euo pipefail
+#
+#   harness-notify --kind parked|auth|done|failed|stale
+#
+# Backends, first one that succeeds wins:
+#   macOS:  terminal-notifier, then osascript
+#   any OS: notify-send
+#   else:   the message is printed to stdout.
+# A backend that is missing or fails falls through to the next one; the script never fails for that
+# reason (exit 0). Exit 2 only for a usage error (unknown or missing --kind).
+# The only data handed to a backend is the fixed message: osascript receives a constant script that
+# reads the message from its argument vector.
+# Test hook: HARNESS_NOTIFY_OS=darwin|linux replaces the OS check (default h_os).
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+
+usage() {
+  echo "usage: harness-notify --kind parked|auth|done|failed|stale" >&2
+}
+
+kind=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kind)
+      if [ $# -lt 2 ]; then
+        usage
+        exit 2
+      fi
+      kind="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+case "$kind" in
+  parked) msg="Harness: a run is parked and needs the owner" ;;
+  auth) msg="Harness: login expired, the run needs the owner" ;;
+  done) msg="Harness: the run finished" ;;
+  failed) msg="Harness: the run failed" ;;
+  stale) msg="Harness: the run heartbeat is stale" ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+os="${HARNESS_NOTIFY_OS:-}"
+[ -n "$os" ] || os="$(h_os)"
+
+if [ "$os" = darwin ]; then
+  if h_have terminal-notifier; then
+    if terminal-notifier -title "Harness" -message "$msg" >/dev/null 2>&1; then
+      exit 0
+    fi
+  fi
+  if h_have osascript; then
+    if osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Harness"' -e 'end run' "$msg" >/dev/null 2>&1; then
+      exit 0
+    fi
+  fi
+fi
+if h_have notify-send; then
+  if notify-send "Harness" "$msg" >/dev/null 2>&1; then
+    exit 0
+  fi
+fi
+printf '%s\n' "$msg"

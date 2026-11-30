@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake claude for tools/tests/test-cards.sh. It makes no network call: it plays one board card.
+# Environment: STUB_ROOT (scratch project root, a git repository), STUB_LOG (launch log), STUB_SCEN (directory
+# with one file per card id holding space separated words), STUB_PBIN (plugin bin directory).
+# Words: merge (create the task, commit in its worktree, run harness-merge, mark the task done), bad (the
+# commit adds bad.txt, which the smoke command of the test rejects), fail (result event of an unclassified
+# failure, exit 1), nodone (ok result, no merge), parked (append to PARKED.md, ok result), limit, auth,
+# cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds).
+# A card without a scenario file behaves as `merge`.
+log="${STUB_LOG:?}"
+
+if [ "${1:-}" = auth ]; then
+  echo '{"loggedIn": true}'
+  exit 0
+fi
+
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = -p ]; then prompt="$a"; fi
+  prev="$a"
+done
+id="${prompt#/harness:run-card }"
+id="${id%% *}"
+printf 'launch %s night=%s pid=%s\n' "$id" "${NIGHT_RUN:-}" "${HARNESS_NIGHT_PID:-}" >>"$log"
+
+words="merge"
+if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
+cost=0.25
+merge=no bad=no fail=no parked=no limit=no auth=no advance=0
+for w in $words; do
+  case "$w" in
+    merge) merge=yes ;;
+    bad) bad=yes ;;
+    fail) fail=yes ;;
+    nodone) ;;
+    parked) parked=yes ;;
+    limit) limit=yes ;;
+    auth) auth=yes ;;
+    cost=*) cost="${w#cost=}" ;;
+    advance=*) advance="${w#advance=}" ;;
+  esac
+done
+
+init='{"type":"system","subtype":"init","session_id":"sess-cards-1","model":"sonnet","plugins":[{"name":"harness","path":"plugins/harness","source":"harness@fixture-marketplace"}],"plugin_errors":[]}'
+emit_result() { printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","total_cost_usd":%s,"session_id":"sess-cards-1"}\n' "$1" "$2" "$3" "$cost"; }
+
+if [ "$advance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
+  now="$(cat "$HARNESS_RUN_CLOCK_FILE")"
+  printf '%s\n' $((now + advance)) >"$HARNESS_RUN_CLOCK_FILE"
+fi
+
+echo "$init"
+root="${STUB_ROOT:?}"
+td="$root/.tasks/$id"
+
+if [ "$limit" = yes ]; then
+  emit_result error_during_execution true "You've hit your session limit · resets 3pm"
+  exit 1
+fi
+if [ "$auth" = yes ]; then
+  emit_result error_during_execution true "Failed to authenticate. Please run /login"
+  exit 1
+fi
+if [ "$fail" = yes ]; then
+  emit_result error_during_execution true "The card stopped for a reason nobody classified"
+  exit 1
+fi
+if [ "$parked" = yes ]; then
+  mkdir -p "$td/execution/unattended"
+  printf 'blocking question\n' >>"$td/execution/unattended/PARKED.md"
+  emit_result success false "needs owner"
+  exit 0
+fi
+if [ "$merge" = yes ]; then
+  wt="$root/.worktrees/$id"
+  if [ ! -d "$td" ]; then
+    mkdir -p "$td"
+    git -C "$root" worktree add -q -b "$id" "$wt" >/dev/null 2>&1
+    "${STUB_PBIN:?}/harness-state" init "$td" --task-id "$id" --isolation worktree --branch "$id" --worktree "$wt" >/dev/null
+  fi
+  if [ "$bad" = yes ]; then
+    printf 'bad\n' >"$wt/bad.txt"
+    git -C "$wt" add bad.txt
+  fi
+  printf 'work of %s\n' "$id" >"$wt/card-$id.txt"
+  git -C "$wt" add "card-$id.txt"
+  git -C "$wt" commit -q -m "$id: work"
+  mrc=0
+  "${STUB_PBIN:?}/harness-merge" "$td" >/dev/null 2>&1 || mrc=$?
+  if [ "$mrc" = 0 ]; then
+    jq '.status = "done"' "$td/state.json" >"$td/state.json.tmp"
+    mv "$td/state.json.tmp" "$td/state.json"
+  else
+    emit_result error_during_execution true "merge exit $mrc"
+    exit 1
+  fi
+fi
+emit_result success false "card finished"
+exit 0

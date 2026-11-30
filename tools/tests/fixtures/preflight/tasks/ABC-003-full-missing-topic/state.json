@@ -1,0 +1,58 @@
+{
+  "task_id": "ABC-003-full-missing-topic",
+  "created": "2026-01-01T00:00:00Z",
+  "status": "planned",
+  "isolation": "worktree",
+  "branch": "ABC-003-full-missing-topic",
+  "worktree": ".worktrees/ABC-003-full-missing-topic",
+  "phases": {
+    "research": {
+      "status": "done"
+    },
+    "planning": {
+      "status": "done"
+    },
+    "critique": {
+      "status": "pass"
+    }
+  },
+  "profile": "full",
+  "steps": {
+    "prepare.preflight": {
+      "status": "done",
+      "reason": "",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    },
+    "prepare.isolation": {
+      "status": "done",
+      "reason": "",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    },
+    "spec.requirements": {
+      "status": "done",
+      "reason": "",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    },
+    "plan.planner": {
+      "status": "done",
+      "reason": "",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    },
+    "plan.critique": {
+      "status": "done",
+      "reason": "",
+      "stage": "x",
+      "at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "counters": {
+    "plan_critique_rounds": 1,
+    "spec_agent_iterations": 0,
+    "decisions": 0,
+    "live_attempts": 0
+  }
+}

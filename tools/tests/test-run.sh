@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+# Tests for plugins/harness/bin/harness-run and lib/run-common.sh. The driver runs from a scratch copy of
+# the plugin tree whose preflight is a stub; `claude`, `sleep` and the desktop notifiers are stubs from
+# fixtures/run/stubs placed first on PATH, so no test makes a model call, waits for real time or shows a
+# notification. Task directories are scratch trees; the real project's task directory is never read.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+FX="$here/fixtures/run"
+STUBS="$FX/stubs"
+work="$(t_tmpdir)"
+TID=ABC-001-fixture-task
+
+unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNESS_FAKE_NOW HARNESS_RUN_RETRIES || true
+unset HARNESS_RUN_STAGE_TIMEOUT_S HARNESS_RUN_STUCK_MIN HARNESS_RUN_LOCKED HARNESS_RUN_PERMISSION_MODE HARNESS_NOTIFY_OS || true
+unset HARNESS_RUN_NO_GATE_SHELL HARNESS_RUN_ALLOWED_TOOLS || true
+export HARNESS_HOME="$work/home"
+mkdir -p "$HARNESS_HOME"
+
+# ---- a scratch copy of the plugin tree: the real driver, library and helpers, a stub preflight, no card loop
+PL="$work/plugin"
+mkdir -p "$PL"
+cp -R "$root/plugins/harness/bin" "$PL/bin"
+cp -R "$root/plugins/harness/lib" "$PL/lib"
+cp -R "$root/plugins/harness/ladder" "$PL/ladder"
+rm -f "$PL/lib/run-cards.sh"
+mkdir -p "$PL/docs/templates"
+cp "$root/plugins/harness/docs/templates/unattended-allowlist.json" "$PL/docs/templates/unattended-allowlist.json"
+cp "$STUBS/harness-preflight" "$PL/bin/harness-preflight"
+RUN="$PL/bin/harness-run"
+
+RC=0
+OUT=""
+P="" TD="" UD=""
+XENV=()
+
+# mkproj <name>: a scratch project root with one planning task
+mkproj() {
+  P="$work/$1"
+  TD="$P/.tasks/$TID"
+  UD="$TD/execution/unattended"
+  mkdir -p "$TD"
+  printf '{"status":"planning","phases":{}}\n' >"$TD/state.json"
+  XENV=()
+}
+
+# drive <args>: runs the driver in the current scratch project with the stubs on PATH
+drive() {
+  RC=0
+  OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" STUB_FIXTURES="$FX" STUB_LOG="$P/stub.log" \
+    STUB_TASK_DIR="$TD" STUB_UD="$UD" STUB_PREFLIGHT_LOG="$P/preflight.log" STUB_NOTIFY_LOG="$P/notify.log" \
+    HARNESS_RUN_KILL_GRACE_S=2 HARNESS_RUN_RESULT_GRACE_S=1 \
+    ${XENV[@]+"${XENV[@]}"} "$RUN" --task "$TID" "$@" 2>&1)" || RC=$?
+}
+
+launches() {
+  if [ -f "$P/stub.log" ]; then grep -c '^launch ' "$P/stub.log" || true; else echo 0; fi
+}
+status1() { head -n 1 "$UD/STATUS.md" 2>/dev/null || true; }
+status_text() { cat "$UD/STATUS.md" 2>/dev/null || true; }
+stublog() { cat "$P/stub.log" 2>/dev/null || true; }
+dlog() { cat "$UD/driver.log" 2>/dev/null || true; }
+
+# ---- classifier: every outcome, from fixtures
+cl() { # fixture exit done grew [extra args]
+  RC=0
+  OUT="$("$RUN" --classify "$FX/$1" --exit "$2" --phase-done "$3" --parked-grew "$4" 2>&1)" || RC=$?
+}
+cl result-ok.jsonl 0 yes no
+t_assert_eq ok "$OUT" "classify ok"
+cl result-ok.jsonl 143 yes no
+t_assert_eq ok "$OUT" "classify ok after a driver stop of a lingering process"
+cl result-ok.jsonl 0 no no
+t_assert_eq failed "$OUT" "exit 0 without a done phase is failed"
+cl result-ok.jsonl 0 no yes
+t_assert_eq parked "$OUT" "classify parked"
+cl result-auth.jsonl 1 no no
+t_assert_eq auth-expired "$OUT" "classify auth text"
+cl result-auth-status.jsonl 1 no no
+t_assert_eq auth-expired "$OUT" "classify authentication_failed"
+cl result-limit.jsonl 1 no no
+t_assert_eq usage-limit "$OUT" "classify limit text"
+cl result-limit-typographic.jsonl 1 no no
+t_assert_eq usage-limit "$OUT" "classify limit text with the typographic apostrophe"
+cl result-limit-status.jsonl 1 no no
+t_assert_eq usage-limit "$OUT" "classify rate_limit"
+cl result-transient.jsonl 1 no no
+t_assert_eq transient "$OUT" "classify transient"
+cl result-429.jsonl 1 no no
+t_assert_eq usage-limit "$OUT" "classify 429 with a failing exit"
+cl result-429.jsonl 0 no no
+t_assert_eq failed "$OUT" "429 with exit 0 is failed"
+cl result-failed.jsonl 1 no no
+t_assert_eq failed "$OUT" "classify failed"
+cl noise-assistant.jsonl 1 no no
+t_assert_eq failed "$OUT" "assistant content is never matched"
+RC=0
+OUT="$("$RUN" --classify "$FX/result-ok.jsonl" "$FX/result-auth.jsonl" --exit 1 --phase-done no --parked-grew no 2>&1)" || RC=$?
+t_assert_contains "$OUT" "result-auth.jsonl	auth-expired" "several files print one line each"
+t_assert_exit 2 "$RUN" --classify
+t_assert_exit 2 "$RUN" --classify "$FX/result-ok.jsonl" --phase-done maybe
+
+# ---- reset parsing and the simulated limit work on BSD and GNU date
+RC=0
+OUT="$("$RUN" --parse-reset 'You have hit your session limit - resets 3pm' 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "parse-reset exit"
+case "$OUT" in
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) t_assert_eq ok ok "parse-reset prints a UTC timestamp" ;;
+  *) t_assert_eq "a UTC timestamp" "$OUT" "parse-reset output" ;;
+esac
+RC=0
+OUT="$("$RUN" --parse-reset 'no reset phrase here' 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "parse-reset without a phrase exits 1"
+
+# ---- argument validation and the fail-closed start
+mkproj args
+drive --stages build
+t_assert_eq 2 "$RC" "no cap and no allow-unbudgeted exits 2"
+t_assert_contains "$OUT" "refusing to start without a spending cap" "fail-closed message"
+t_assert_eq 0 "$(launches)" "fail-closed start launches nothing"
+if [ -e "$UD" ]; then t_assert_eq absent present "fail-closed start creates no unattended dir"; else t_assert_eq ok ok "fail-closed start creates nothing"; fi
+drive --allow-unbudgeted --max-usd abc --stages build
+t_assert_eq 2 "$RC" "bad cap exits 2"
+drive --allow-unbudgeted --stages task,bogus
+t_assert_eq 2 "$RC" "unknown stage exits 2"
+t_assert_contains "$OUT" "unknown stage: bogus" "unknown stage message"
+drive --allow-unbudgeted --stages 'task;build'
+t_assert_eq 2 "$RC" "unsafe stage list exits 2"
+drive --allow-unbudgeted --from-wave x
+t_assert_eq 2 "$RC" "bad --from-wave exits 2"
+drive --allow-unbudgeted --model 'a b'
+t_assert_eq 2 "$RC" "bad --model exits 2"
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" "$RUN" --task not-a-task-id --allow-unbudgeted 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "bad task id exits 2"
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" "$RUN" --allow-unbudgeted 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "missing task id exits 2"
+drive --allow-unbudgeted --resume --stages build
+t_assert_eq 2 "$RC" "--resume without a stored session exits 2"
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" HARNESS_MAX_USD_PER_RUN=0 "$RUN" --task "$TID" --stages build 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "a zero cap from the environment exits 2"
+RC=0
+OUT="$("$RUN" --cards 2>&1)" || RC=$?
+t_assert_eq 3 "$RC" "--cards without the card loop exits 3"
+t_assert_contains "$OUT" "card loop not installed" "--cards message"
+RC=0
+OUT="$("$RUN" --cards --max-cards 1 --max-usd 1 --dry-run 2>&1)" || RC=$?
+t_assert_eq 3 "$RC" "--cards with card-loop options and no card loop exits 3, not 2"
+t_assert_not_contains "$OUT" "unknown argument" "--cards options are not parsed by the driver"
+
+# ---- --cards hands the ORIGINAL argument list to the card loop untouched (a stub card loop records its argv)
+PL2="$work/plugin-cards"
+cp -R "$PL" "$PL2"
+cat >"$PL2/lib/run-cards.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+: >"$STUB_CARDS_ARGV"
+for a in "$@"; do printf '%s\n' "$a" >>"$STUB_CARDS_ARGV"; done
+exit "${STUB_CARDS_RC:-0}"
+STUB
+CARDS_ARGV="$work/cards-argv.txt"
+RC=0
+OUT="$(env STUB_CARDS_ARGV="$CARDS_ARGV" STUB_CARDS_RC=7 "$PL2/bin/harness-run" --cards --max-cards 1 --max-usd 1 --dry-run --lane a 2>&1)" || RC=$?
+t_assert_eq 7 "$RC" "--cards returns the card loop exit status"
+t_assert_eq "--cards
+--max-cards
+1
+--max-usd
+1
+--dry-run
+--lane
+a" "$(cat "$CARDS_ARGV")" "--cards passes every original argument in order"
+RC=0
+OUT="$(env STUB_CARDS_ARGV="$CARDS_ARGV" STUB_CARDS_RC=0 "$PL2/bin/harness-run" --max-usd 2 --plugin-root "$PL2" --cards --lanes 2 --board-dir "$work/board" --until 06:00 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "--cards after driver options exits with the card loop status"
+t_assert_eq "--max-usd
+2
+--plugin-root
+$PL2
+--cards
+--lanes
+2
+--board-dir
+$work/board
+--until
+06:00" "$(cat "$CARDS_ARGV")" "driver options before --cards are passed on unchanged"
+mkproj cards-normal
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" STUB_CARDS_ARGV="$CARDS_ARGV" "$PL2/bin/harness-run" --task "$TID" --dry-run --stages build 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "a single-task dry run is unaffected by an installed card loop"
+t_assert_contains "$OUT" "PLAN task=$TID" "single-task dry run prints its plan"
+
+# ---- metering options: all three or none
+mkproj meterargs
+BUD="$work/bud-args"
+mkdir -p "$BUD"
+drive --allow-unbudgeted --budget-key p40
+t_assert_eq 2 "$RC" "key alone exits 2"
+drive --allow-unbudgeted --budget-task-dir "$BUD" --budget-key p40
+t_assert_eq 2 "$RC" "two of three exit 2"
+drive --allow-unbudgeted --budget-task-dir "$BUD" --budget-file "$BUD/c.txt"
+t_assert_eq 2 "$RC" "task dir and file without key exit 2"
+drive --allow-unbudgeted --budget-task-dir "$BUD" --budget-key p99 --budget-file "$BUD/c.txt"
+t_assert_eq 2 "$RC" "an unknown key exits 2"
+drive --allow-unbudgeted --budget-task-dir "$work/missing-dir" --budget-key p40 --budget-file "$BUD/c.txt"
+t_assert_eq 2 "$RC" "a missing budget task dir exits 2"
+t_assert_eq 0 "$(launches)" "no option error launches claude"
+
+# ---- dry run: default stage lists, models, metering line, and a byte-identical scratch tree
+mkproj dry-light
+mkdir -p "$work/pd"
+tar -cf - -C "$P" . | cksum >"$work/dry.before"
+drive --dry-run --allow-unbudgeted
+t_assert_eq 0 "$RC" "dry run exit"
+t_assert_contains "$OUT" "profile=light stages=task,build,release" "light profile default stages end with release"
+t_assert_contains "$OUT" "PLAN task: model=sonnet cmd: claude -p /harness:task\\ --task\\ $TID\\ --unattended" "task command line"
+t_assert_contains "$OUT" "--permission-prompts none" "permission prompts none"
+t_assert_contains "$OUT" "--output-format stream-json --verbose" "stream-json verbose"
+t_assert_not_contains "$OUT" "--bare" "no --bare"
+t_assert_contains "$OUT" "PLAN cap: unbudgeted" "unbudgeted cap line"
+t_assert_contains "$OUT" "PLAN metering: none" "no metering line"
+tar -cf - -C "$P" . | cksum >"$work/dry.after"
+t_assert_eq "$(cat "$work/dry.before")" "$(cat "$work/dry.after")" "dry run leaves the tree byte-identical"
+if [ -e "$P/.harness" ] || [ -e "$UD" ] || [ -e "$TD/execution" ]; then t_assert_eq absent present "dry run creates no directory"; else t_assert_eq ok ok "dry run creates no directory"; fi
+drive --dry-run
+t_assert_eq 0 "$RC" "dry run without a cap exits 0"
+t_assert_contains "$OUT" "PLAN cap: none; a real run refuses to start" "dry run reports the missing cap"
+drive --dry-run --max-usd 3 --model opus --plugin-dir "$work/pd" --from-wave 4 --stages build
+t_assert_contains "$OUT" "PLAN cap: max_usd=3" "cap line"
+t_assert_contains "$OUT" "PLAN build: model=opus" "model override"
+t_assert_contains "$OUT" "--plugin-dir" "plugin dir passed"
+t_assert_contains "$OUT" "--unattended\\ --from-wave\\ 4" "from-wave in the build prompt"
+drive --dry-run --allow-unbudgeted --budget-task-dir "$BUD" --budget-key p40 --budget-file "$BUD/c.txt"
+t_assert_contains "$OUT" "PLAN metering: harness-verify budget-take $BUD --key p40 --file $BUD/c.txt before every claude launch" "metering line"
+if [ -e "$BUD/c.txt" ]; then t_assert_eq absent present "dry run spends no budget"; else t_assert_eq ok ok "dry run spends no budget"; fi
+mkproj dry-full
+printf '{"profile":"full"}\n' >"$TD/flow-config.json"
+drive --dry-run --allow-unbudgeted
+t_assert_contains "$OUT" "profile=full stages=task,build,release" "full profile default stages end with release"
+mkproj dry-failed
+printf '{"status":"failed","phases":{"execution":{"status":"failed"}}}\n' >"$TD/state.json"
+drive --dry-run --allow-unbudgeted
+t_assert_eq 1 "$RC" "dry run of a failed task exits 1"
+t_assert_contains "$OUT" "failing phase: execution" "dry run names the failing phase"
+
+# ---- a failed task is never resumed (decision D-3)
+drive --allow-unbudgeted --stages build
+t_assert_eq 1 "$RC" "failed task exits 1"
+t_assert_eq "STATE: FAILED" "$(status1)" "failed task status"
+t_assert_contains "$(status_text)" "never resumes a failed task" "failed task cause"
+t_assert_contains "$(status_text)" "failing phase: execution" "failed task names the phase"
+t_assert_eq 0 "$(launches)" "failed task launches nothing"
+
+# ---- the happy path: three stages, preflight per stage, session and usage records
+mkproj happy
+XENV=(STUB_SEQ="ok ok ok")
+drive --max-usd 5
+t_assert_eq 0 "$RC" "all stages done exit"
+t_assert_eq "STATE: DONE" "$(status1)" "done status"
+if [ -e "$UD/NEEDS-OWNER" ]; then t_assert_eq absent present "done has no NEEDS-OWNER"; else t_assert_eq ok ok "done has no NEEDS-OWNER"; fi
+t_assert_eq 3 "$(launches)" "three launches"
+t_assert_contains "$(stublog)" "args=-p /harness:task --task $TID --unattended --model" "task prompt addresses the existing task with --task"
+t_assert_not_contains "$(stublog)" "/harness:task $TID" "task prompt has no bare id as first positional"
+t_assert_contains "$(stublog)" "args=-p /harness:build $TID --unattended --model" "build prompt has the id as first positional"
+t_assert_contains "$(stublog)" "args=-p /harness:release $TID --unattended --model" "release prompt has the id as first positional"
+t_assert_contains "$(stublog)" "--model sonnet" "model from the ladder"
+t_assert_contains "$(stublog)" "--permission-prompts none" "permission prompts none on launch"
+t_assert_contains "$(stublog)" "--output-format stream-json --verbose" "stream-json on launch"
+t_assert_not_contains "$(stublog)" "--bare" "launch without --bare"
+t_assert_eq 3 "$(wc -l <"$P/preflight.log" | tr -d ' ')" "one preflight per stage"
+PLR="$(cd "$PL" && pwd -P)"
+for st in task build release; do
+  line="$(grep '^launch ' "$P/stub.log" | grep -- "/harness:$st " | head -n 1)"
+  t_assert_contains "$line" "--add-dir $PLR " "$st launch passes --add-dir with the plugin root"
+done
+PR="$(cd "$P" && pwd -P)"
+t_assert_contains "$(cat "$P/preflight.log")" "--stage prepare --task $TID --plugin-root $PLR --cwd $PR" "task stage runs the prepare preflight"
+t_assert_contains "$(cat "$P/preflight.log")" "--stage build --task $TID" "build preflight"
+t_assert_contains "$(cat "$P/preflight.log")" "--stage release --task $TID" "release preflight"
+t_assert_eq sess-fixture-1 "$(jq -r '.session_id' "$UD/session.json")" "session id captured"
+t_assert_eq 4 "$(wc -l <"$P/.harness/usage.tsv" | tr -d ' ')" "usage.tsv has a header and three lines"
+t_assert_contains "$(cat "$P/.harness/usage.tsv")" "$TID	build	sess-fixture-1	0.25" "usage line"
+t_assert_eq 1 "$(wc -l <"$P/stub.log.auth" | tr -d ' ')" "one login check"
+# a second run finds everything done and launches nothing
+drive --max-usd 5
+t_assert_eq 0 "$RC" "rerun of a done task exits 0"
+t_assert_eq 3 "$(launches)" "rerun launches nothing"
+
+# ---- parked, auth expired, and the notifier text
+mkproj parked
+XENV=(STUB_SEQ="parked")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "parked exit"
+t_assert_eq "STATE: PARKED" "$(status1)" "parked status"
+if [ -e "$UD/NEEDS-OWNER" ]; then t_assert_eq ok ok "parked has NEEDS-OWNER"; else t_assert_eq present absent "parked has NEEDS-OWNER"; fi
+t_assert_contains "$(cat "$P/notify.log")" "Harness: a run is parked and needs the owner" "fixed parked notification"
+mkproj auth
+XENV=(STUB_SEQ="auth")
+drive --max-usd 5 --stages build
+t_assert_eq 21 "$RC" "auth expired exit"
+t_assert_eq "STATE: AUTH-EXPIRED" "$(status1)" "auth status"
+if [ -e "$UD/NEEDS-OWNER" ]; then t_assert_eq ok ok "auth has NEEDS-OWNER"; else t_assert_eq present absent "auth has NEEDS-OWNER"; fi
+mkproj loggedout
+XENV=(STUB_AUTH=out)
+drive --max-usd 5 --stages build
+t_assert_eq 21 "$RC" "logged-out login check exits 21"
+t_assert_eq 0 "$(launches)" "logged-out check launches nothing"
+
+# ---- transient retry, retry budget, failed, exit 0 without a done phase
+mkproj transient-ok
+XENV=(STUB_SEQ="transient ok")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "transient then ok exits 0"
+t_assert_eq 2 "$(launches)" "one retry launched"
+t_assert_contains "$(dlog)" "class transient" "transient classified"
+mkproj transient-out
+XENV=(STUB_SEQ="transient" HARNESS_RUN_RETRIES=1)
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "retry budget exhausted exits 1"
+t_assert_eq 2 "$(launches)" "initial launch plus one retry"
+t_assert_eq "STATE: FAILED" "$(status1)" "failed status"
+t_assert_contains "$(status_text)" "retry budget exhausted after transient" "failed cause"
+if [ -e "$UD/NEEDS-OWNER" ]; then t_assert_eq absent present "failed has no NEEDS-OWNER"; else t_assert_eq ok ok "failed has no NEEDS-OWNER"; fi
+mkproj failed
+XENV=(STUB_SEQ="failed" HARNESS_RUN_RETRIES=0)
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "failed exit"
+t_assert_eq 1 "$(launches)" "no retry with a zero retry budget"
+mkproj nodone
+XENV=(STUB_SEQ="ok-nodone" HARNESS_RUN_RETRIES=0)
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "exit 0 without a done phase is a failure"
+
+# ---- usage limit: wait, probe, relaunch; the owner maximum parks
+mkproj limit
+NOW_LOCAL="$(python3 -I -c 'import datetime; n = datetime.datetime.now().replace(hour=14, minute=30, second=0, microsecond=0); print(int(n.timestamp()))')"
+printf '%s\n' "$NOW_LOCAL" >"$work/limit.clock"
+XENV=(STUB_SEQ="limit ok" HARNESS_RUN_CLOCK_FILE="$work/limit.clock")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "limit then ok exits 0"
+t_assert_contains "$(dlog)" "waiting for usage limit until" "waited for the limit"
+t_assert_contains "$(stublog)" "probe meter=" "probe after the wait"
+t_assert_eq 2 "$(launches)" "stage relaunched after the wait"
+mkproj limit-max
+printf '{"usage_limit_max_wait_hours": 0}\n' >"$TD/flow-config.json"
+XENV=(STUB_SEQ="limit ok" HARNESS_RUN_CLOCK_FILE="$work/limit.clock")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "a wait over the owner maximum parks"
+t_assert_contains "$(status_text)" "usage limit wait exceeded the owner maximum" "max wait cause"
+t_assert_eq 1 "$(launches)" "no relaunch after the refused wait"
+
+# ---- init assertion: plugin missing, plugin errors
+mkproj noplugin
+XENV=(STUB_SEQ="noplugin")
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "missing plugin fails"
+t_assert_eq "STATE: FAILED" "$(status1)" "missing plugin status"
+t_assert_contains "$(status_text)" "plugin harness is not loaded" "missing plugin cause"
+t_assert_eq 1 "$(launches)" "missing plugin is not retried"
+mkproj pluginerr
+XENV=(STUB_SEQ="pluginerr")
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "plugin errors fail"
+t_assert_contains "$(status_text)" "plugin_errors is not empty" "plugin errors cause"
+
+# ---- stuck stream, per-wave deadline, stage timeout, lingering process (fake clock)
+BASE="$(python3 -I -c 'import time; print(int(time.time()))')"
+mkproj stuck
+printf '%s\n' "$BASE" >"$work/stuck.clock"
+XENV=(STUB_SEQ="hang ok" HARNESS_RUN_CLOCK_FILE="$work/stuck.clock" STUB_CLOCK_FILE="$work/stuck.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_RETRIES=2)
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "stuck stream is interrupted and retried"
+t_assert_contains "$(dlog)" "stream silent for 90 minutes" "watchdog message"
+t_assert_eq 2 "$(launches)" "stuck launch plus retry"
+mkproj wave
+mkdir -p "$TD/plan"
+printf '{"waves":[{"id":0,"parts":["01"],"time_budget_min":30}]}\n' >"$TD/plan/waves.json"
+printf '{"status":"executing","phases":{"execution":{"status":"in_progress","waves_total":1,"waves_done":0}}}\n' >"$TD/state.json"
+printf '%s\n' "$BASE" >"$work/wave.clock"
+XENV=(STUB_SEQ="wave" HARNESS_RUN_CLOCK_FILE="$work/wave.clock" STUB_CLOCK_FILE="$work/wave.clock" STUB_CLOCK_BASE="$BASE")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "a wave over its deadline parks"
+t_assert_eq "STATE: PARKED" "$(status1)" "deadline status"
+t_assert_contains "$(status_text)" "wave 0 exceeded time_budget_min 30" "deadline cause"
+t_assert_contains "$(cat "$UD/PARKED.md")" "wave 0 exceeded time_budget_min 30" "deadline parked entry"
+mkproj slow
+printf '%s\n' "$BASE" >"$work/slow.clock"
+XENV=(STUB_SEQ="slow" HARNESS_RUN_CLOCK_FILE="$work/slow.clock" STUB_CLOCK_FILE="$work/slow.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_STAGE_TIMEOUT_S=60 HARNESS_RUN_RETRIES=0)
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "a stage over its timeout fails"
+t_assert_contains "$(dlog)" "stage timeout of 60 seconds" "timeout message"
+mkproj linger
+XENV=(STUB_SEQ="ok-linger")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "a process that outlives its result event is ended and counted as ok"
+t_assert_contains "$(dlog)" "kept running after its result event" "linger message"
+
+# ---- cost cap
+mkproj cap
+XENV=(STUB_SEQ="ok ok ok")
+drive --max-usd 0.30
+t_assert_eq 1 "$RC" "cost cap stops the run"
+t_assert_eq 2 "$(launches)" "two launches before the cap"
+t_assert_contains "$(status_text)" "USD cap reached" "cap cause"
+mkproj cap-env
+XENV=(STUB_SEQ="ok ok ok" HARNESS_MAX_USD_PER_RUN=5)
+drive
+t_assert_eq 0 "$RC" "the environment cap satisfies the fail-closed start"
+mkproj cap-allow
+XENV=(STUB_SEQ="ok ok ok")
+drive --allow-unbudgeted
+t_assert_eq 0 "$RC" "--allow-unbudgeted starts without a cap"
+
+# ---- --resume uses the stored session id, only for its stage
+mkproj resume
+mkdir -p "$UD"
+printf '{"session_id":"sess-abc","stage":"build"}\n' >"$UD/session.json"
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build --resume
+t_assert_eq 0 "$RC" "resume run exit"
+t_assert_contains "$(stublog)" "--resume sess-abc" "stored session id passed"
+t_assert_eq sess-fixture-1 "$(jq -r '.session_id' "$UD/session.json")" "session record refreshed"
+
+# ---- STOP file
+mkproj stop-pre
+mkdir -p "$UD"
+: >"$UD/STOP"
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "a STOP file refuses the start"
+t_assert_eq 0 "$(launches)" "STOP before the start launches nothing"
+mkproj stop-mid
+XENV=(STUB_SEQ="stop")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "a STOP file written during a stage parks"
+t_assert_eq "STATE: PARKED" "$(status1)" "stop status"
+t_assert_contains "$(status_text)" "STOP file present" "stop cause"
+
+# ---- preflight refusal
+mkproj pf
+XENV=(STUB_SEQ="ok" STUB_PREFLIGHT_RC=12)
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "a refused preflight fails"
+t_assert_contains "$(status_text)" "preflight refused stage build (exit 12)" "preflight cause"
+t_assert_eq 0 "$(launches)" "a refused preflight launches nothing"
+
+# ---- one driver per task
+mkproj lock
+mkdir -p "$TD/execution/locks"
+"$PL/bin/harness-lock" driver --scope "dir:$TD/execution/locks" -- /bin/sleep 4 2>/dev/null &
+holder=$!
+LOCKWAIT=0
+while [ ! -d "$TD/execution/locks/driver.lock" ] && [ "$LOCKWAIT" -lt 100 ]; do
+  /bin/sleep 0.1
+  LOCKWAIT=$((LOCKWAIT + 1))
+done
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+t_assert_eq 1 "$RC" "a second driver for the same task exits 1"
+t_assert_contains "$OUT" "another driver is already running" "lock message"
+t_assert_eq 0 "$(launches)" "the second driver launches nothing"
+wait "$holder" || true
+
+# ---- simulations
+mkproj sim
+drive --simulate usage-limit
+t_assert_eq 0 "$RC" "simulated usage limit exit"
+t_assert_eq "STATE: WAITING-USAGE-LIMIT" "$(status1)" "simulated limit status"
+t_assert_contains "$(status_text)" "resume_after: 20" "simulated limit carries resume_after"
+t_assert_eq 0 "$(launches)" "simulation launches nothing"
+drive --simulate parked
+t_assert_eq 20 "$RC" "simulated park"
+drive --simulate auth-expired
+t_assert_eq 21 "$RC" "simulated auth expiry"
+drive --simulate failed
+t_assert_eq 1 "$RC" "simulated failure"
+drive --simulate bogus
+t_assert_eq 2 "$RC" "bad simulation value"
+
+# ---- permission allowlist: every stage launch carries --allowedTools and --disallowedTools from the template
+# rule_list <flag> <log line>: the value that follows a flag in a stub log line (the stub joins its arguments
+# with spaces and rules contain spaces, so the value runs up to the next " --" option)
+rule_list() { printf '%s\n' "$2" | sed -e "s/.*$1 //" -e 's/ --.*//'; }
+has_rule() { # <comma list> <rule>
+  case ",$1," in *",$2,"*) return 0 ;; esac
+  return 1
+}
+mkproj perms
+XENV=(STUB_SEQ="ok ok ok")
+drive --max-usd 5
+t_assert_eq 0 "$RC" "allowlist run exit"
+t_assert_eq 3 "$(launches)" "allowlist run launches three stages"
+for st in task build release; do
+  line="$(grep '^launch ' "$P/stub.log" | grep -- "/harness:$st " | head -n 1)"
+  al="$(rule_list --allowedTools "$line")"
+  dn="$(rule_list --disallowedTools "$line")"
+  t_assert_contains "$line" "--allowedTools " "$st launch passes --allowedTools"
+  t_assert_contains "$line" "--disallowedTools " "$st launch passes --disallowedTools"
+  for r in Read Edit Write Glob Grep 'Bash(harness-state:*)' 'Bash(harness-verify:*)' 'Bash(harness-ladder:*)' 'Bash(jq:*)' 'Bash(git status:*)' 'Bash(bash:*)' 'Bash(env:*)'; do
+    if has_rule "$al" "$r"; then t_assert_eq ok ok "$st allows $r"; else t_assert_eq "$r" "missing" "$st allows $r"; fi
+  done
+  for r in 'Bash(git push:*)' 'Bash(git reset:*)' 'Bash(git clean:*)' 'Bash(git branch -D:*)' 'Bash(git commit:*)' 'Bash(git merge:*)' 'Bash(git rebase:*)' 'Bash(rm -rf:*)' 'Bash(curl:*)' 'Bash(wget:*)' 'Bash(ssh:*)' 'Bash(scp:*)'; do
+    if has_rule "$dn" "$r"; then t_assert_eq ok ok "$st denies $r"; else t_assert_eq "$r" "missing" "$st denies $r"; fi
+  done
+done
+# no allowed rule may open a prefix the deny list closes
+for bad in 'git push' 'git reset' 'git clean' 'git commit' 'git merge' 'git rebase' 'curl' 'wget' 'ssh' 'scp' 'rm -rf'; do
+  if has_rule "$al" "Bash($bad:*)"; then t_assert_eq "no allowed $bad" "allowed" "no allowed $bad rule"; else t_assert_eq ok ok "no allowed $bad rule"; fi
+done
+t_assert_not_contains "$al" "Bash(*" "no catch-all Bash rule"
+# the dry run prints both lists
+mkproj perms-dry
+drive --dry-run --allow-unbudgeted
+t_assert_contains "$OUT" "PLAN allowed: Read,Edit,Write,Glob,Grep,Bash(harness-state:*)" "dry run prints the allowed list"
+t_assert_contains "$OUT" "Bash(bash:*),Bash(env:*)" "dry run lists the gates tier"
+t_assert_contains "$OUT" "PLAN denied: Bash(git push:*),Bash(git reset:*)" "dry run prints the denied list"
+t_assert_contains "$OUT" "--allowedTools" "dry run command carries --allowedTools"
+t_assert_contains "$OUT" "PLAN add-dir: $PLR" "dry run prints the add-dir plugin root"
+t_assert_contains "$OUT" "--add-dir $PLR" "dry run command carries --add-dir"
+# HARNESS_RUN_NO_GATE_SHELL=1 drops the gates tier
+mkproj perms-dry-nogate
+XENV=(HARNESS_RUN_NO_GATE_SHELL=1)
+drive --dry-run --allow-unbudgeted
+t_assert_not_contains "$OUT" "Bash(bash:*)" "NO_GATE_SHELL removes Bash(bash:*)"
+t_assert_not_contains "$OUT" "Bash(env:*)" "NO_GATE_SHELL removes Bash(env:*)"
+t_assert_contains "$OUT" "Bash(harness-state:*)" "NO_GATE_SHELL keeps the core tier"
+mkproj perms-nogate
+XENV=(STUB_SEQ="ok" HARNESS_RUN_NO_GATE_SHELL=1)
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "NO_GATE_SHELL run exit"
+line="$(grep '^launch ' "$P/stub.log" | head -n 1)"
+if has_rule "$(rule_list --allowedTools "$line")" 'Bash(bash:*)'; then t_assert_eq absent present "launch without the gates tier"; else t_assert_eq ok ok "launch without the gates tier"; fi
+t_assert_contains "$(rule_list --disallowedTools "$line")" "Bash(git push:*)" "NO_GATE_SHELL keeps the deny list"
+# HARNESS_RUN_ALLOWED_TOOLS replaces the allowed list entirely, the deny list stays
+mkproj perms-override
+XENV=(STUB_SEQ="ok" HARNESS_RUN_ALLOWED_TOOLS="Read,Bash(harness-state:*)")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "override run exit"
+line="$(grep '^launch ' "$P/stub.log" | head -n 1)"
+t_assert_eq "Read,Bash(harness-state:*)" "$(rule_list --allowedTools "$line")" "the override replaces the allowed list"
+t_assert_contains "$(rule_list --disallowedTools "$line")" "Bash(git commit:*)" "the override keeps the deny list"
+mkproj perms-dry-badov
+XENV=(HARNESS_RUN_ALLOWED_TOOLS="Read,,Edit")
+drive --dry-run --allow-unbudgeted
+t_assert_eq 2 "$RC" "an override with an empty entry exits 2"
+# a missing or malformed template: exit 2, nothing launched
+PL3="$work/plugin-badtpl"
+cp -R "$PL" "$PL3"
+TPL3="$PL3/docs/templates/unattended-allowlist.json"
+printf '{"schema": 1, "core": [' >"$TPL3"
+mkproj perms-bad
+XENV=(STUB_SEQ="ok")
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" STUB_FIXTURES="$FX" STUB_LOG="$P/stub.log" STUB_TASK_DIR="$TD" STUB_UD="$UD" \
+  STUB_PREFLIGHT_LOG="$P/preflight.log" STUB_NOTIFY_LOG="$P/notify.log" STUB_SEQ=ok "$PL3/bin/harness-run" --task "$TID" --max-usd 5 --stages build 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "a malformed template exits 2"
+t_assert_contains "$OUT" "allowlist template is malformed" "malformed template message"
+t_assert_eq 0 "$(launches)" "a malformed template launches nothing"
+printf '{"schema": 2, "core": ["Read"], "gates": [], "deny": ["Bash(curl:*)"]}\n' >"$TPL3"
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" "$PL3/bin/harness-run" --task "$TID" --dry-run 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "a template with another schema exits 2"
+rm -f "$TPL3"
+RC=0
+OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" "$PL3/bin/harness-run" --task "$TID" --dry-run 2>&1)" || RC=$?
+t_assert_eq 2 "$RC" "a missing template exits 2"
+t_assert_contains "$OUT" "allowlist template is missing" "missing template message"
+t_assert_eq 0 "$(launches)" "a missing template launches nothing"
+
+# ---- live-budget metering: every launch is metered first
+mkbudget() { # <dir> <cap>
+  mkdir -p "$1/research" "$1/execution"
+  printf '# Answers\n\nLIVE-CLAUDE-CALLS: p01=%s p40=%s p44=%s\n' "$2" "$2" "$2" >"$1/research/answers.md"
+  printf '{"hosts":{"fixture.example":5},"attempts_allowed":5,"attempts_used":0,"source":"research/answers.md LIVE-CLAUDE-CALLS"}\n' >"$1/execution/live-budget.json"
+}
+mkproj meter-cap
+BUD1="$work/bud-cap1"
+mkbudget "$BUD1" 1
+XENV=(STUB_SEQ="transient transient" STUB_METER_FILE="$BUD1/execution/p40-calls.txt")
+drive --max-usd 5 --stages build --budget-task-dir "$BUD1" --budget-key p40 --budget-file "$BUD1/execution/p40-calls.txt"
+t_assert_eq 1 "$RC" "the retry beyond the cap is refused: exit 1"
+t_assert_eq 1 "$(launches)" "claude launched exactly once"
+t_assert_eq "STATE: FAILED" "$(status1)" "refused retry status"
+t_assert_contains "$(status_text)" "live budget exhausted" "refused retry cause"
+t_assert_contains "$(stublog)" "meter=1" "the counter was incremented before the stub ran"
+t_assert_eq 1 "$(wc -l <"$BUD1/execution/p40-calls.txt" | tr -d ' ')" "one counter line"
+mkproj meter-two
+BUD2="$work/bud-cap3"
+mkbudget "$BUD2" 3
+XENV=(STUB_SEQ="transient ok" STUB_METER_FILE="$BUD2/execution/p40-calls.txt")
+drive --max-usd 5 --stages build --budget-task-dir "$BUD2" --budget-key p40 --budget-file "$BUD2/execution/p40-calls.txt"
+t_assert_eq 0 "$RC" "metered run with room exits 0"
+t_assert_eq 2 "$(launches)" "two metered launches"
+t_assert_contains "$(stublog)" "launch n=1 scenario=transient meter=1" "first launch metered first"
+t_assert_contains "$(stublog)" "launch n=2 scenario=ok meter=2" "retry metered first"
+t_assert_eq 2 "$(jq -r '.attempts_used' "$BUD2/execution/live-budget.json")" "attempts_used incremented"
+mkproj meter-missing
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build --budget-task-dir "$work" --budget-key p40 --budget-file "$work/none-counter.txt"
+t_assert_eq 1 "$RC" "a missing budget file refuses the launch (fail closed)"
+t_assert_eq 0 "$(launches)" "no launch without a budget file"
+
+# ---- the source tree must not carry the retired constructs
+if grep -nE -- '--bare' "$root/plugins/harness/bin/harness-run" "$root/plugins/harness/lib/run-common.sh"; then t_assert_eq clean found "no --bare in the driver"; else t_assert_eq ok ok "no --bare in the driver"; fi
+
+t_summary

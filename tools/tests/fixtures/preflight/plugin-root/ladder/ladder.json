@@ -1,0 +1,423 @@
+{
+  "schema": 1,
+  "defaults": {
+    "mode": "full",
+    "profile": "light",
+    "skip": [],
+    "max_parallel": 2,
+    "critic_cap": 2,
+    "allow_high_risk": false,
+    "unattended": false,
+    "uat": "defer",
+    "usage_limit_max_wait_hours": null
+  },
+  "modes": {
+    "full": {
+      "skip": []
+    },
+    "lean": {
+      "skip": []
+    }
+  },
+  "profiles": {
+    "light": {
+      "stages": [
+        "prepare",
+        "research",
+        "plan",
+        "build",
+        "release"
+      ]
+    },
+    "full": {
+      "stages": [
+        "prepare",
+        "research",
+        "spec",
+        "plan",
+        "build",
+        "release"
+      ]
+    }
+  },
+  "never_skip": {
+    "steps": [
+      "prepare.preflight",
+      "prepare.isolation",
+      "research.researcher",
+      "research.topic.stack",
+      "spec.requirements",
+      "plan.planner",
+      "plan.critique",
+      "build.snapshots",
+      "build.executors",
+      "build.final-verifier",
+      "release.close"
+    ],
+    "always_on": [
+      "preflight",
+      "state-writes"
+    ]
+  },
+  "preflight_mode": "inject+hook",
+  "stages": [
+    {
+      "id": "prepare",
+      "command": "task",
+      "order": 1,
+      "requires": {
+        "state": {},
+        "files": [],
+        "audit_prev": false
+      },
+      "produces": []
+    },
+    {
+      "id": "research",
+      "command": "task",
+      "order": 2,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "keys": [
+            "isolation"
+          ]
+        },
+        "files": [
+          "task.md",
+          "state.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "spec",
+      "command": "task",
+      "order": 3,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "keys": [
+            "isolation"
+          ]
+        },
+        "files": [
+          "task.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "plan",
+      "command": "task",
+      "order": 4,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ]
+        },
+        "files": [
+          "task.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "build",
+      "command": "build",
+      "order": 5,
+      "requires": {
+        "state": {
+          "status": [
+            "planned",
+            "executing"
+          ],
+          "phases": {
+            "critique": "pass"
+          }
+        },
+        "files": [
+          "plan/index.md",
+          "plan/waves.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "release",
+      "command": "release",
+      "order": 6,
+      "requires": {
+        "state": {
+          "status": [
+            "executing"
+          ],
+          "phases": {
+            "execution": "done"
+          }
+        },
+        "files": [
+          "verification/verification.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    }
+  ],
+  "steps": [
+    {
+      "id": "prepare.preflight",
+      "stage": "prepare",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for prepare.preflight.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "prepare.isolation",
+      "stage": "prepare",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for prepare.isolation.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "research.researcher",
+      "stage": "research",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for research.researcher.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "research.topic.stack",
+      "stage": "research",
+      "order": 60,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for research.topic.stack.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "spec.requirements",
+      "stage": "spec",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for spec.requirements.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "plan.planner",
+      "stage": "plan",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for plan.planner.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "plan.critique",
+      "stage": "plan",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "opus",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for plan.critique.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "build.snapshots",
+      "stage": "build",
+      "order": 10,
+      "owner": "agent",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.snapshots.",
+      "legacy": null,
+      "note": "",
+      "applies_when": {
+        "isolation": "in-place"
+      }
+    },
+    {
+      "id": "build.executors",
+      "stage": "build",
+      "order": 20,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.executors.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "build.final-verifier",
+      "stage": "build",
+      "order": 70,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for build.final-verifier.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "release.close",
+      "stage": "release",
+      "order": 90,
+      "owner": "agent",
+      "agent": null,
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for release.close.",
+      "legacy": null,
+      "note": ""
+    }
+  ],
+  "transitions": {
+    "status": [
+      {
+        "from": null,
+        "to": "planning",
+        "stage": "prepare"
+      },
+      {
+        "from": "*",
+        "to": "failed",
+        "stage": "*"
+      }
+    ]
+  }
+}

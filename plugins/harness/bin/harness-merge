@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-merge: merges a finished task branch into the main branch of the project, under the repository
+# merge lock. Steps: rebase the task branch on main, run the pre-verify command, check that main did not
+# move, merge with a merge commit (so exactly that merge can be reverted later), record merge.from and
+# merge.to in state.json. Nothing is pushed unless --push is given (or --push-only is used by the card
+# loop after a green smoke run). History is never rewritten on main and nothing is pushed forcibly.
+#
+# Usage:
+#   harness-merge <task_dir> [--main BRANCH] [--pre-verify CMD] [--lock-timeout S] [--push] [--remote NAME]
+#   harness-merge --unlock --root DIR
+#   harness-merge --push-only --root DIR [--main BRANCH] [--remote NAME]
+#
+# <task_dir> is <project root>/.tasks/<TASK_ID> of a task with worktree isolation (state.json records the
+# branch and the worktree). The main branch is --main, else $HARNESS_MAIN_BRANCH, else main, else master;
+# the main checkout must have it checked out and clean. The pre-verify command (--pre-verify, else
+# $HARNESS_PRE_VERIFY_CMD, else `harness-verify records <task_dir>`) runs through bash in the worktree after
+# the rebase, with TASK_DIR exported; a non-zero exit stops the merge.
+# Lock: the repository lock named merge (the same one `harness-lock merge --scope repo` takes), waited for
+# up to --lock-timeout seconds (default $HARNESS_MERGE_LOCK_TIMEOUT, else 1800).
+# Night runner: with NIGHT_RUN=1 and HARNESS_NIGHT_PID=<pid of the runner> a successful merge keeps the lock
+# and hands it to that pid, so the smoke run happens before any other merge; the runner then calls
+# `harness-merge --unlock --root DIR` (a no-op unless the lock is held by HARNESS_NIGHT_PID). A runner that
+# dies leaves a stale lock, which the next waiter takes over.
+# Exit codes: 0 merged, 1 gates red after the rebase (pre-verify failed), 2 usage or a precondition, 3 rebase
+# conflict (the rebase is aborted and the task branch is left as it was), 4 main moved, the main checkout is
+# not on main or is dirty, the merge was refused, or the push was rejected, 11 lock timeout.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+SELF="$here/${BASH_SOURCE[0]##*/}"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+# shellcheck source=plugins/harness/lib/lock.sh
+. "$here/../lib/lock.sh"
+
+usage() {
+  echo "usage: harness-merge <task_dir> [--main BRANCH] [--pre-verify CMD] [--lock-timeout S] [--push] [--remote NAME]" >&2
+  echo "       harness-merge --unlock --root DIR" >&2
+  echo "       harness-merge --push-only --root DIR [--main BRANCH] [--remote NAME]" >&2
+}
+die() {
+  echo "harness-merge: $*" >&2
+  exit 2
+}
+
+ORIG_ARGS=()
+if [ $# -gt 0 ]; then ORIG_ARGS=("$@"); fi
+
+TASK_DIR_ARG="" MAIN="" PRE_VERIFY="" LOCK_TIMEOUT="" PUSH=no REMOTE=origin ROOT_OPT="" MODE=merge
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --main) [ $# -ge 2 ] || die "--main needs a branch"; MAIN="$2"; shift 2 ;;
+    --pre-verify) [ $# -ge 2 ] || die "--pre-verify needs a command"; PRE_VERIFY="$2"; shift 2 ;;
+    --lock-timeout) [ $# -ge 2 ] || die "--lock-timeout needs seconds"; LOCK_TIMEOUT="$2"; shift 2 ;;
+    --push) PUSH=yes; shift ;;
+    --remote) [ $# -ge 2 ] || die "--remote needs a name"; REMOTE="$2"; shift 2 ;;
+    --root) [ $# -ge 2 ] || die "--root needs a directory"; ROOT_OPT="$2"; shift 2 ;;
+    --unlock) MODE=unlock; shift ;;
+    --push-only) MODE=push-only; shift ;;
+    -*) usage; die "unknown argument: $1" ;;
+    *)
+      [ -z "$TASK_DIR_ARG" ] || die "only one task directory is accepted"
+      TASK_DIR_ARG="$1"
+      shift
+      ;;
+  esac
+done
+
+h_have git || die "git is required"
+LOCK_TIMEOUT="${LOCK_TIMEOUT:-${HARNESS_MERGE_LOCK_TIMEOUT:-1800}}"
+case "$LOCK_TIMEOUT" in '' | *[!0-9]*) die "the lock timeout must be whole seconds" ;; esac
+[[ $REMOTE =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad remote name"
+if [ -n "$MAIN" ]; then
+  [[ $MAIN =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "bad main branch name"
+fi
+
+TASK_ID="" TASK_DIR="" ROOT="" BRANCH="" WT=""
+if [ "$MODE" = merge ]; then
+  [ -n "$TASK_DIR_ARG" ] || { usage; die "a task directory is required"; }
+  [ -d "$TASK_DIR_ARG" ] || die "not a directory: $TASK_DIR_ARG"
+  TASK_DIR="$(cd "$TASK_DIR_ARG" && pwd -P)"
+  TASK_ID="${TASK_DIR##*/}"
+  [[ $TASK_ID =~ ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$ ]] || die "the task directory name is not a TASK_ID: $TASK_ID"
+  parent="${TASK_DIR%/*}"
+  [ "${parent##*/}" = .tasks ] || die "the task directory is not under a .tasks directory"
+  ROOT="${parent%/*}"
+  [ -f "$TASK_DIR/state.json" ] || die "no state.json in the task directory"
+  iso="$("$here/harness-state" get "$TASK_DIR" isolation 2>/dev/null || true)"
+  [ "$iso" = worktree ] || die "only worktree isolation can be merged (isolation is '$iso')"
+  BRANCH="$("$here/harness-state" get "$TASK_DIR" branch 2>/dev/null || true)"
+  WT="$("$here/harness-state" get "$TASK_DIR" worktree 2>/dev/null || true)"
+  [ -n "$BRANCH" ] && [ -n "$WT" ] || die "state.json records no branch or worktree"
+  [[ $BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "bad branch name in state.json"
+  [ -d "$WT" ] || die "the recorded worktree does not exist: $WT"
+else
+  [ -n "$ROOT_OPT" ] || die "--root is required"
+  [ -d "$ROOT_OPT" ] || die "--root is not a directory"
+  [ -z "$TASK_DIR_ARG" ] || die "no task directory is accepted here"
+fi
+if [ -n "$ROOT_OPT" ]; then ROOT="$(cd "$ROOT_OPT" && pwd -P)"; fi
+
+COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "not a git repository: $ROOT"
+LOCKS="$COMMON/harness/locks"
+LOCK_DIR="$LOCKS/merge.lock"
+
+# resolve_main: sets MAIN to a branch that exists.
+resolve_main() {
+  local c
+  if [ -n "$MAIN" ]; then
+    git -C "$ROOT" rev-parse --verify --quiet "refs/heads/$MAIN" >/dev/null || die "no branch $MAIN"
+    return 0
+  fi
+  for c in "${HARNESS_MAIN_BRANCH:-}" main master; do
+    [ -n "$c" ] || continue
+    if git -C "$ROOT" rev-parse --verify --quiet "refs/heads/$c" >/dev/null; then
+      MAIN="$c"
+      return 0
+    fi
+  done
+  die "no main branch found (tried HARNESS_MAIN_BRANCH, main, master); pass --main"
+}
+
+# ---------------------------------------------------------------- unlock and push-only
+
+if [ "$MODE" = unlock ]; then
+  holder="$(h_lock_holder "$LOCK_DIR")"
+  if [ -n "$holder" ] && [ "$holder" = "${HARNESS_NIGHT_PID:-}" ]; then
+    rm -f "$LOCK_DIR/pid" "$LOCK_DIR/since"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    echo "unlocked merge lock held by $holder"
+  else
+    echo "merge lock not held by this runner; nothing to unlock"
+  fi
+  exit 0
+fi
+if [ "$MODE" = push-only ]; then
+  resolve_main
+  if ! out="$(git -C "$ROOT" push "$REMOTE" "$MAIN" 2>&1)"; then
+    echo "harness-merge: push rejected: ${out%%$'\n'*}" >&2
+    exit 4
+  fi
+  echo "pushed $MAIN to $REMOTE"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- the merge
+
+# merge_body: runs under the lock; returns the exit code of the table above.
+merge_body() {
+  local cur base pv_rc=0 to out cmd
+  resolve_main
+  cur="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [ "$cur" != "$MAIN" ]; then
+    echo "harness-merge: the main checkout is on '${cur:-a detached head}', not on $MAIN" >&2
+    return 4
+  fi
+  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "harness-merge: the main checkout has uncommitted changes" >&2
+    return 4
+  fi
+  git -C "$ROOT" rev-parse --verify --quiet "refs/heads/$BRANCH" >/dev/null || { echo "harness-merge: no branch $BRANCH" >&2; return 2; }
+  cur="$(git -C "$WT" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [ "$cur" != "$BRANCH" ]; then
+    echo "harness-merge: the worktree is on '${cur:-a detached head}', not on $BRANCH" >&2
+    return 2
+  fi
+  if [ -n "$(git -C "$WT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "harness-merge: the worktree has uncommitted changes; commit them first" >&2
+    return 2
+  fi
+  if [ "$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")" = "$(git -C "$ROOT" rev-parse "refs/heads/$BRANCH")" ] \
+    || git -C "$ROOT" merge-base --is-ancestor "refs/heads/$BRANCH" "refs/heads/$MAIN" 2>/dev/null; then
+    echo "harness-merge: nothing to merge: $BRANCH has no commit beyond $MAIN" >&2
+    return 2
+  fi
+  base="$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")"
+
+  if ! out="$(git -C "$WT" rebase "$MAIN" 2>&1)"; then
+    git -C "$WT" rebase --abort >/dev/null 2>&1 || true
+    echo "harness-merge: rebase conflict, the rebase was aborted: ${out%%$'\n'*}" >&2
+    return 3
+  fi
+
+  cmd="${PRE_VERIFY:-${HARNESS_PRE_VERIFY_CMD:-}}"
+  if [ -n "$cmd" ]; then
+    (cd "$WT" && TASK_DIR="$TASK_DIR" bash -c "$cmd") >&2 || pv_rc=$?
+  else
+    (cd "$WT" && "$here/harness-verify" records "$TASK_DIR") >&2 || pv_rc=$?
+  fi
+  if [ "$pv_rc" != 0 ]; then
+    echo "harness-merge: the pre-verify command failed (exit $pv_rc) after the rebase; nothing was merged" >&2
+    return 1
+  fi
+
+  if [ "$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")" != "$base" ]; then
+    echo "harness-merge: $MAIN moved while the task was being verified; nothing was merged, run the merge again" >&2
+    return 4
+  fi
+  if ! out="$(git -C "$ROOT" merge --no-ff -m "Merge branch '$BRANCH'" "refs/heads/$BRANCH" 2>&1)"; then
+    git -C "$ROOT" merge --abort >/dev/null 2>&1 || true
+    echo "harness-merge: the merge was refused: ${out%%$'\n'*}" >&2
+    return 4
+  fi
+  to="$(git -C "$ROOT" rev-parse HEAD)"
+  if ! "$here/harness-state" set "$TASK_DIR" "merge.from=\"$base\"" "merge.to=\"$to\"" "merge.main=\"$MAIN\"" >/dev/null; then
+    echo "harness-merge: merged $base..$to but state.json was not updated; record merge.from and merge.to by hand" >&2
+    return 1
+  fi
+  if [ "$PUSH" = yes ]; then
+    if ! out="$(git -C "$ROOT" push "$REMOTE" "$MAIN" 2>&1)"; then
+      echo "harness-merge: merged locally ($base..$to) but the push was rejected: ${out%%$'\n'*}" >&2
+      return 4
+    fi
+  fi
+  echo "merged $BRANCH into $MAIN: from=$base to=$to"
+  return 0
+}
+
+night=no
+if [ "${NIGHT_RUN:-}" = 1 ]; then
+  case "${HARNESS_NIGHT_PID:-}" in
+    '' | *[!0-9]*) ;;
+    *) night=yes ;;
+  esac
+fi
+
+if [ "$night" = yes ]; then
+  # the runner keeps the lock for its smoke run: take it here and hand it over after a successful merge
+  mkdir -p "$LOCKS"
+  lrc=0
+  h_lock_acquire "$LOCK_DIR" "$LOCK_TIMEOUT" || lrc=$?
+  if [ "$lrc" = 75 ]; then
+    echo "harness-merge: gave up after ${LOCK_TIMEOUT}s waiting for the merge lock" >&2
+    exit 11
+  fi
+  [ "$lrc" = 0 ] || exit "$lrc"
+  rc=0
+  merge_body || rc=$?
+  if [ "$rc" = 0 ]; then
+    printf '%s\n' "$HARNESS_NIGHT_PID" >"$LOCK_DIR/pid"
+  else
+    h_lock_release "$LOCK_DIR" || true
+  fi
+  exit "$rc"
+fi
+
+if [ "${HARNESS_MERGE_INNER:-}" != 1 ]; then
+  rc=0
+  (cd "$ROOT" && HARNESS_MERGE_INNER=1 "$here/harness-lock" merge --scope repo --timeout "$LOCK_TIMEOUT" -- "$SELF" "${ORIG_ARGS[@]}") || rc=$?
+  if [ "$rc" = 75 ]; then
+    echo "harness-merge: gave up after ${LOCK_TIMEOUT}s waiting for the merge lock" >&2
+    exit 11
+  fi
+  exit "$rc"
+fi
+
+rc=0
+merge_body || rc=$?
+exit "$rc"

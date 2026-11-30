@@ -1,0 +1,755 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# The card loop of the unattended driver (`harness-run --cards`): takes the next ready card from the board,
+# runs it unattended with `claude -p "/harness:run-card <ID> --unattended"`, checks that it merged under the
+# merge lock, smoke-tests main while the lock is still held, and reverts exactly that merge when the smoke run
+# is red. Lanes, a time window, caps and a report. harness-run executes this file; it can also be sourced
+# (the functions are then available and nothing runs).
+#
+# Usage (through harness-run, which passes its original arguments):
+#   harness-run --cards [--until HH:MM] [--lane NAME] [--lanes N] [--max-cards N] [--max-usd N]
+#                       [--allow-unbudgeted] [--dry-run] [--plugin-root R] [--plugin-dir DIR] [--model M]
+#                       [--board-dir DIR]
+#
+# Run directory: <project root>/.night/<date>/ with report.md, cards.txt (every card taken), done.txt
+# (cards merged with a green smoke run), spent.tsv, STOP (the owner creates it to stop all lanes), STOPPED
+# (a lane wrote it for a stop that concerns every lane), smoke-<card>.log and one stream log per card.
+# Rollback of a whole night: the tag night-start-YYYYMMDD, created in the project repository at the start
+# of a real run (never by a dry run), points at main before the first merge.
+#
+# Per card: preflight (stage prepare, or stage build when the recorded state is `planned`) BEFORE the launch;
+# a refusal means no launch, the card becomes `blocked`, the cause goes to report.md and the failed-card
+# counter is untouched. After the launch: classifier of lib/run-common.sh; a merge recorded in state.json
+# (merge.to) is smoke-tested under the merge lock (the card ran harness-merge with NIGHT_RUN=1, which kept
+# the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
+# A card that failed is moved to `blocked` with the cause, so it is not retried by the next run on its own.
+# Stops: window over (--until), no ready cards, USD cap (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over
+# every lane), usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards,
+# a STOP file. Fail closed: a real run needs a cap or --allow-unbudgeted.
+# Exit codes: 0 finished (window, no ready cards, max cards, STOP), 1 stopped on failure (failed cards,
+# smoke red, USD cap, lane busy), 2 usage, 20 usage limit, 21 authentication expired.
+#
+# Environment: HARNESS_PROJECT_ROOT, HARNESS_SMOKE_CMD (run in the project root after every merge; unset
+# means the smoke run is skipped and the report says so), HARNESS_SMOKE_TIMEOUT_S (1800), HARNESS_PUSH=1 (push
+# main after a green smoke run; never otherwise), HARNESS_CARD_TIMEOUT_S (21600, 0 = none), HARNESS_RUN_POLL_S,
+# HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE,
+# HARNESS_RUN_CLOCK_FILE (test clock), HARNESS_MAX_USD_PER_RUN.
+
+CARDS_SELF="${BASH_SOURCE[0]}"
+CARDS_HERE="${CARDS_SELF%/*}"
+[ "$CARDS_HERE" != "$CARDS_SELF" ] || CARDS_HERE=.
+CARDS_HERE="$(cd "$CARDS_HERE" && pwd -P)"
+CARDS_FILE="$CARDS_HERE/${CARDS_SELF##*/}"
+SELF_ROOT="$(cd "$CARDS_HERE/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$SELF_ROOT/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/lock.sh
+. "$SELF_ROOT/lib/lock.sh"
+# shellcheck source=plugins/harness/lib/run-common.sh
+. "$SELF_ROOT/lib/run-common.sh"
+
+cards_die() {
+  echo "harness-run --cards: $*" >&2
+  exit 2
+}
+
+cards_usage() {
+  awk '/^# Usage/{f=1} /^#$/{f=0} f{sub(/^# ?/,""); print}' "$CARDS_FILE"
+}
+
+# cards_fmt EPOCH FORMAT: local time of an epoch (strftime format).
+cards_fmt() {
+  python3 -I -c 'import sys, time; print(time.strftime(sys.argv[2], time.localtime(int(sys.argv[1]))))' "$1" "$2"
+}
+
+# cards_sod EPOCH: local seconds since midnight.
+cards_sod() {
+  python3 -I -c 'import sys, time; t = time.localtime(int(sys.argv[1])); print(t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec)' "$1"
+}
+
+CARD_ID_RE='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
+
+# ---------------------------------------------------------------- options
+
+OPT_UNTIL="" OPT_LANE="" OPT_LANES=1 OPT_MAX_CARDS="" OPT_MAX_USD="" OPT_UNBUDGETED=no OPT_DRY=no
+OPT_PLUGIN_ROOT="" OPT_PLUGIN_DIR="" OPT_MODEL=sonnet OPT_BOARD_DIR=""
+
+cards_parse() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cards) shift ;;
+      -h | --help) cards_usage; exit 0 ;;
+      --until) [ $# -ge 2 ] || cards_die "--until needs HH:MM"; OPT_UNTIL="$2"; shift 2 ;;
+      --lane) [ $# -ge 2 ] || cards_die "--lane needs a name"; OPT_LANE="$2"; shift 2 ;;
+      --lanes) [ $# -ge 2 ] || cards_die "--lanes needs a number"; OPT_LANES="$2"; shift 2 ;;
+      --max-cards) [ $# -ge 2 ] || cards_die "--max-cards needs a number"; OPT_MAX_CARDS="$2"; shift 2 ;;
+      --max-usd) [ $# -ge 2 ] || cards_die "--max-usd needs a value"; OPT_MAX_USD="$2"; shift 2 ;;
+      --allow-unbudgeted) OPT_UNBUDGETED=yes; shift ;;
+      --dry-run) OPT_DRY=yes; shift ;;
+      --plugin-root) [ $# -ge 2 ] || cards_die "--plugin-root needs a value"; OPT_PLUGIN_ROOT="$2"; shift 2 ;;
+      --plugin-dir) [ $# -ge 2 ] || cards_die "--plugin-dir needs a value"; OPT_PLUGIN_DIR="$2"; shift 2 ;;
+      --model) [ $# -ge 2 ] || cards_die "--model needs a value"; OPT_MODEL="$2"; shift 2 ;;
+      --board-dir) [ $# -ge 2 ] || cards_die "--board-dir needs a value"; OPT_BOARD_DIR="$2"; shift 2 ;;
+      *) cards_die "unknown argument: $1" ;;
+    esac
+  done
+  if [ -n "$OPT_UNTIL" ]; then
+    [[ $OPT_UNTIL =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || cards_die "--until must be HH:MM (24 hour clock)"
+  fi
+  if [ -n "$OPT_LANE" ]; then
+    [[ $OPT_LANE =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || cards_die "--lane has unsafe characters"
+  fi
+  [[ $OPT_LANES =~ ^[1-8]$ ]] || cards_die "--lanes must be a number from 1 to 8"
+  if [ -n "$OPT_MAX_CARDS" ]; then
+    [[ $OPT_MAX_CARDS =~ ^[1-9][0-9]*$ ]] || cards_die "--max-cards must be a positive whole number"
+  fi
+  [[ $OPT_MODEL =~ ^[A-Za-z0-9._:-]+$ ]] || cards_die "--model has unsafe characters"
+  if [ -n "$OPT_PLUGIN_DIR" ]; then
+    [ -d "$OPT_PLUGIN_DIR" ] || cards_die "--plugin-dir is not a directory"
+  fi
+  MAX_USD="${OPT_MAX_USD:-${HARNESS_MAX_USD_PER_RUN:-}}"
+  if [ -n "$MAX_USD" ]; then
+    rc_usd_valid "$MAX_USD" || cards_die "the USD cap must be a positive number"
+  elif [ "$OPT_UNBUDGETED" != yes ] && [ "$OPT_DRY" != yes ]; then
+    cards_die "refusing to start without a spending cap: pass --max-usd N or set HARNESS_MAX_USD_PER_RUN, or pass --allow-unbudgeted"
+  fi
+  PLUGIN_ROOT="$SELF_ROOT"
+  if [ -n "$OPT_PLUGIN_ROOT" ]; then
+    [ -d "$OPT_PLUGIN_ROOT/bin" ] || cards_die "--plugin-root has no bin directory"
+    PLUGIN_ROOT="$(cd "$OPT_PLUGIN_ROOT" && pwd -P)"
+  fi
+  PBIN="$SELF_ROOT/bin"
+  PF_BIN="$PLUGIN_ROOT/bin"
+  RC_BIN_DIR="$PBIN"
+  POLL_S="${HARNESS_RUN_POLL_S:-5}"
+  STUCK_MINUTES="${HARNESS_RUN_STUCK_MIN:-90}"
+  KILL_GRACE="${HARNESS_RUN_KILL_GRACE_S:-60}"
+  RESULT_GRACE="${HARNESS_RUN_RESULT_GRACE_S:-20}"
+  CARD_TIMEOUT="${HARNESS_CARD_TIMEOUT_S:-21600}"
+  SMOKE_TIMEOUT="${HARNESS_SMOKE_TIMEOUT_S:-1800}"
+  local v
+  for v in "$POLL_S" "$STUCK_MINUTES" "$KILL_GRACE" "$RESULT_GRACE" "$CARD_TIMEOUT" "$SMOKE_TIMEOUT"; do
+    case "$v" in '' | *[!0-9]*) cards_die "a HARNESS_* timing setting is not a whole number" ;; esac
+  done
+  [ "$POLL_S" -gt 0 ] || cards_die "HARNESS_RUN_POLL_S must be positive"
+  PERM_MODE="${HARNESS_RUN_PERMISSION_MODE:-}"
+  case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) cards_die "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
+  BOARD=("$PBIN/harness-board")
+  if [ -n "$OPT_BOARD_DIR" ]; then BOARD[${#BOARD[@]}]=--board-dir; BOARD[${#BOARD[@]}]="$OPT_BOARD_DIR"; fi
+}
+
+# ---------------------------------------------------------------- board helpers
+
+board_status() {
+  "${BOARD[@]}" show "$1" 2>/dev/null | awk -F': *' '/^status:/ { print $2; exit }' || true
+}
+
+# list_candidates: ready cards, one per line. The board's own choice first (it may be an invalid id, the
+# caller checks), then the other ready cards in id order, so lanes never need the same card.
+list_candidates() {
+  local first rc=0 listing line lane id st deps d ok dst
+  first="$("${BOARD[@]}" next ${OPT_LANE:+"$OPT_LANE"} 2>/dev/null)" || rc=$?
+  if [ "$rc" = 0 ] && [ -n "$first" ]; then printf '%s\n' "$first"; fi
+  [ "$rc" = 0 ] || [ "$rc" = 3 ] || return 0
+  listing="$("${BOARD[@]}" list 2>/dev/null)" || return 0
+  while IFS= read -r line; do
+    IFS=' ' read -r lane id st _ <<<"$line"
+    [ -n "$st" ] || continue
+    [ "$lane" != _modules ] || continue
+    if [ -n "$OPT_LANE" ] && [ "$lane" != "$OPT_LANE" ]; then continue; fi
+    case "$st" in new | planning | critique | implementation | testing) ;; *) continue ;; esac
+    [[ $id =~ $CARD_ID_RE ]] || continue
+    [ "$id" != "$first" ] || continue
+    deps="$("${BOARD[@]}" show "$id" 2>/dev/null | awk -F': *' '/^deps:/ { print $2; exit }' || true)"
+    ok=yes
+    for d in $(printf '%s' "$deps" | tr ',' ' '); do
+      dst="$(printf '%s\n' "$listing" | awk -v d="$d" '$2 == d { print $3; exit }')"
+      [ "$dst" = done ] || ok=no
+    done
+    if [ "$ok" = yes ]; then printf '%s\n' "$id"; fi
+  done <<EOF
+$listing
+EOF
+}
+
+# board_finish ID: steps a merged card forward to done, one status at a time (the board allows no skips).
+board_finish() {
+  local id="$1" st nxt n=0
+  while [ "$n" -lt 6 ]; do
+    n=$((n + 1))
+    st="$(board_status "$id")"
+    case "$st" in
+      new) nxt=planning ;;
+      planning) nxt=critique ;;
+      critique) nxt=implementation ;;
+      implementation) nxt=testing ;;
+      testing) nxt=done ;;
+      *) return 0 ;;
+    esac
+    if ! "${BOARD[@]}" move "$id" "$nxt" --note "night run: merged, smoke green" >/dev/null 2>&1; then
+      report "NOTE $id: the board refused the move $st -> $nxt; the card stays $st"
+      return 0
+    fi
+  done
+}
+
+board_block() { # ID NOTE
+  "${BOARD[@]}" move "$1" blocked --note "$2" >/dev/null 2>&1 || report "NOTE $1: the board refused to block the card"
+}
+
+# ---------------------------------------------------------------- run directory, report, accounting
+
+report() {
+  printf '%s\n' "$*" >>"$REPORT"
+  rc_log "$*"
+}
+
+spent_total() {
+  if [ -s "$RUN_DIR/spent.tsv" ]; then awk -F'\t' '{ s += $2 } END { printf "%.6f", s }' "$RUN_DIR/spent.tsv"; else printf '0'; fi
+}
+
+state_get() { "$PBIN/harness-state" get "$ROOT/.tasks/$1" "$2" 2>/dev/null || true; }
+
+# set_window: HH:MM today (local time), or tomorrow when that moment already passed at the start.
+set_window() {
+  UNTIL_EPOCH=""
+  [ -n "$OPT_UNTIL" ] || return 0
+  local now sod target hh mm
+  now="$(rc_now)"
+  sod="$(cards_sod "$now")"
+  hh="${OPT_UNTIL%%:*}"
+  mm="${OPT_UNTIL##*:}"
+  target=$((now - sod + 10#$hh * 3600 + 10#$mm * 60))
+  if [ "$target" -le "$now" ]; then target=$((target + 86400)); fi
+  UNTIL_EPOCH="$target"
+}
+
+resolve_root() {
+  ROOT="$("$PBIN/harness-root" --cwd "$PWD")" || cards_die "no usable project root"
+}
+
+# ---------------------------------------------------------------- dry run: prints, creates nothing
+
+cards_dry_run() {
+  local day id st stage n=0 limit shown
+  day="$(cards_fmt "$(rc_now)" %Y-%m-%d)"
+  echo "PLAN card-loop root=$ROOT lanes=$OPT_LANES lane=${OPT_LANE:-any} model=$OPT_MODEL"
+  if [ -n "$OPT_UNTIL" ]; then echo "PLAN window: until $OPT_UNTIL local time"; else echo "PLAN window: none"; fi
+  echo "PLAN max cards: ${OPT_MAX_CARDS:-unlimited}"
+  if [ -n "$MAX_USD" ]; then
+    echo "PLAN cap: max_usd=$MAX_USD (summed over every lane)"
+  elif [ "$OPT_UNBUDGETED" = yes ]; then
+    echo "PLAN cap: unbudgeted (--allow-unbudgeted)"
+  else
+    echo "PLAN cap: none; a real run refuses to start without --max-usd, HARNESS_MAX_USD_PER_RUN or --allow-unbudgeted"
+  fi
+  echo "PLAN run dir: $ROOT/.night/$day (not created by a dry run)"
+  echo "PLAN rollback tag: night-start-$(printf '%s' "$day" | tr -d -) (created at the start of a real run when absent)"
+  echo "PLAN smoke: ${HARNESS_SMOKE_CMD:-none (the report will say the smoke run was skipped)}"
+  if [ "${HARNESS_PUSH:-}" = 1 ]; then echo "PLAN push: main is pushed after a green smoke run"; else echo "PLAN push: never (set HARNESS_PUSH=1 to allow it)"; fi
+  echo "PLAN stops: window over, no ready cards, USD cap, usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards, STOP file"
+  limit="${OPT_MAX_CARDS:-5}"
+  shown=0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    if [ "$shown" -ge "$limit" ]; then break; fi
+    if ! [[ $id =~ $CARD_ID_RE ]]; then
+      echo "PLAN card $id: rejected (not a task id); nothing would run for it"
+      continue
+    fi
+    shown=$((shown + 1))
+    st="$(state_get "$id" status)"
+    stage=prepare
+    if [ "$st" = planned ]; then stage=build; fi
+    echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT"
+    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL"
+  done <<EOF
+$(list_candidates)
+EOF
+  if [ "$shown" -eq 0 ]; then echo "PLAN no ready card on the board"; fi
+  n=$shown
+  echo "PLAN cards listed: $n"
+}
+
+# ---------------------------------------------------------------- picking and claiming
+
+claim() { # ID
+  mkdir "$CLAIMS/$1" 2>/dev/null || return 1
+  printf '%s\n' "$1" >>"$RUN_DIR/cards.txt"
+}
+
+reject_once() { # ID
+  if [ -f "$RUN_DIR/rejected.txt" ] && grep -qxF -- "$1" "$RUN_DIR/rejected.txt"; then return 0; fi
+  printf '%s\n' "$1" >>"$RUN_DIR/rejected.txt"
+  report "REJECTED card '$1': not a valid task id, nothing was run for it (fix the card id on the board)"
+}
+
+# pick_card: prints the claimed card id; exit 3 when there is none. Runs under the pick lock.
+pick_card() {
+  local id
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    if ! [[ $id =~ $CARD_ID_RE ]]; then
+      reject_once "$id"
+      continue
+    fi
+    if claim "$id"; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+  done <<EOF
+$(list_candidates)
+EOF
+  return 3
+}
+
+# ---------------------------------------------------------------- one card
+
+terminate() {
+  local pid="$1" first="${2:-INT}" s i
+  for s in "$first" TERM KILL; do
+    kill -"$s" "$pid" 2>/dev/null || return 0
+    i=0
+    while [ "$i" -lt "$KILL_GRACE" ]; do
+      kill -0 "$pid" 2>/dev/null || return 0
+      sleep 1
+      i=$((i + 1))
+    done
+  done
+  return 0
+}
+
+# launch_card ID: runs claude and watches it; sets CARD_RC, END_REASON, INIT_FAIL.
+launch_card() {
+  local id="$1" out err pid now start last hb=0 stopping=0 res_seen=0 res_polls=0 ic cause sid
+  out="$RUN_DIR/card-$id.stdout.jsonl"
+  err="$RUN_DIR/card-$id.stderr.txt"
+  CMD=(claude -p "/harness:run-card $id --unattended")
+  if [ -n "$OPT_PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$OPT_PLUGIN_DIR"; fi
+  CMD[${#CMD[@]}]=--model
+  CMD[${#CMD[@]}]="$OPT_MODEL"
+  CMD[${#CMD[@]}]=--permission-prompts
+  CMD[${#CMD[@]}]=none
+  if [ -n "$PERM_MODE" ]; then CMD[${#CMD[@]}]=--permission-mode; CMD[${#CMD[@]}]="$PERM_MODE"; fi
+  CMD[${#CMD[@]}]=--output-format
+  CMD[${#CMD[@]}]=stream-json
+  CMD[${#CMD[@]}]=--verbose
+  END_REASON=""
+  INIT_FAIL=""
+  CARD_RC=0
+  INIT_OK=0
+  start="$(rc_now)"
+  rc_log "launch card $id"
+  (cd "$ROOT" && NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" exec "${CMD[@]}") >"$out" 2>"$err" </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$POLL_S"
+    kill -0 "$pid" 2>/dev/null || break
+    now="$(rc_now)"
+    hb=$((hb + POLL_S))
+    if [ "$stopping" = 0 ] && { [ -e "$RUN_DIR/STOP" ] || [ -e "$RUN_DIR/STOPPED" ]; }; then
+      stopping=1
+      END_REASON=stop
+      terminate "$pid" INT
+      continue
+    fi
+    if [ "$INIT_OK" = 0 ] && [ "$stopping" = 0 ]; then
+      ic=0
+      cause="$(rc_init_check "$out")" || ic=$?
+      case "$ic" in
+        0) INIT_OK=1 ;;
+        1) ;;
+        *)
+          stopping=1
+          END_REASON=init
+          INIT_FAIL="$cause"
+          terminate "$pid" TERM
+          continue
+          ;;
+      esac
+    fi
+    if [ "$stopping" = 0 ] && [ "$res_seen" = 0 ] && rc_has_result "$out"; then res_seen=1; fi
+    if [ "$stopping" = 0 ] && [ "$res_seen" = 1 ]; then
+      res_polls=$((res_polls + 1))
+      if [ $((res_polls * POLL_S)) -ge "$RESULT_GRACE" ]; then
+        stopping=1
+        END_REASON=result-linger
+        terminate "$pid" TERM
+        continue
+      fi
+    fi
+    if [ "$stopping" = 0 ]; then
+      last="$(h_mtime "$out" 2>/dev/null || echo "$now")"
+      if [ $((now - last)) -gt $((STUCK_MINUTES * 60)) ]; then
+        stopping=1
+        END_REASON=stuck
+        terminate "$pid" INT
+        continue
+      fi
+    fi
+    if [ "$stopping" = 0 ] && [ "$CARD_TIMEOUT" -gt 0 ] && [ $((now - start)) -gt "$CARD_TIMEOUT" ]; then
+      stopping=1
+      END_REASON=card-timeout
+      terminate "$pid" INT
+      continue
+    fi
+  done
+  wait "$pid" || CARD_RC=$?
+  if [ "$INIT_OK" = 0 ] && [ -z "$INIT_FAIL" ]; then
+    ic=0
+    cause="$(rc_init_check "$out")" || ic=$?
+    case "$ic" in 2 | 3) INIT_FAIL="$cause" ;; esac
+  fi
+  sid="$(rc_session_id "$out")"
+  CARD_SID="$sid"
+}
+
+# account_card ID: adds the result cost to spent.tsv and the shared usage file.
+account_card() {
+  local id="$1" cost
+  cost="$(rc_result_cost "$RUN_DIR/card-$id.stdout.jsonl")"
+  [ -n "$cost" ] || return 0
+  printf '%s\t%s\n' "$id" "$cost" >>"$RUN_DIR/spent.tsv"
+  rc_usage_append "$ROOT/.harness/usage.tsv" "$id" run-card "${CARD_SID:-}" "$cost"
+  rc_log "cost of card $id: $cost USD, run total $(spent_total)"
+}
+
+# smoke_and_revert ID FROM TO: sets SMOKE_RESULT to green or red (revert attempted); the merge lock is held
+# by this runner and released by the caller.
+smoke_and_revert() {
+  local id="$1" from="$2" to="$3" log="$RUN_DIR/smoke-$1.log" rc=0 head
+  if [ -z "${HARNESS_SMOKE_CMD:-}" ]; then
+    report "SMOKE $id: skipped (HARNESS_SMOKE_CMD is not set)"
+    SMOKE_RESULT=green
+    return 0
+  fi
+  (cd "$ROOT" && h_timeout "$SMOKE_TIMEOUT" bash -c "$HARNESS_SMOKE_CMD") >"$log" 2>&1 </dev/null || rc=$?
+  if [ "$rc" = 0 ]; then
+    report "SMOKE $id: green (log smoke-$id.log)"
+    SMOKE_RESULT=green
+    return 0
+  fi
+  SMOKE_RESULT=red
+  report "SMOKE $id: RED (exit $rc, log smoke-$id.log); reverting exactly the merge $to"
+  head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if [ "$head" != "$to" ]; then
+    report "REVERT $id: NOT DONE, the main branch is at $head and not at the merge $to; the owner must look at it (rollback tag: night-start-*)"
+    return 0
+  fi
+  if git -C "$ROOT" revert -m 1 --no-edit "$to" >>"$log" 2>&1; then
+    report "REVERT $id: done, main was $to before the revert (the merge started from $from)"
+  else
+    git -C "$ROOT" revert --abort >/dev/null 2>&1 || true
+    report "REVERT $id: FAILED, the owner must revert $to by hand (rollback tag: night-start-*)"
+  fi
+}
+
+unlock_merge() {
+  HARNESS_NIGHT_PID="$$" "$PBIN/harness-merge" --unlock --root "$ROOT" >/dev/null 2>&1 || true
+}
+
+card_failed() { # ID REASON
+  CONSEC=$((CONSEC + 1))
+  FAILED_COUNT=$((FAILED_COUNT + 1))
+  report "FAILED $1: $2"
+  board_block "$1" "night run: failed: $2"
+  rc_notify failed
+}
+
+# process_card ID: sets STOP_NOW (empty or a reason) and STOP_RC.
+process_card() {
+  local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no
+  td="$ROOT/.tasks/$id"
+  st="$(state_get "$id" status)"
+  pf_stage=prepare
+  if [ "$st" = planned ]; then pf_stage=build; fi
+
+  "$PF_BIN/harness-preflight" --stage "$pf_stage" --task "$id" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" \
+    >"$RUN_DIR/preflight-$id.out" 2>"$RUN_DIR/preflight-$id.err" </dev/null || prc=$?
+  if [ "$prc" != 0 ]; then
+    msg="$(head -n 1 "$RUN_DIR/preflight-$id.err" 2>/dev/null || true)"
+    report "BLOCKED $id: preflight refused stage $pf_stage (exit $prc): $msg"
+    board_block "$id" "night run: preflight refused stage $pf_stage: $msg"
+    BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+    return 0
+  fi
+
+  before_merge="$(state_get "$id" merge.to)"
+  size_before="$(rc_fsize "$td/execution/unattended/PARKED.md")"
+  launch_card "$id"
+  account_card "$id"
+  size_after="$(rc_fsize "$td/execution/unattended/PARKED.md")"
+  grew=no
+  if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
+  pd=no
+  if [ "$(state_get "$id" status)" = done ]; then pd=yes; fi
+
+  # a merge that reached main is always smoke-tested, whatever the card process did afterwards
+  to="$(state_get "$id" merge.to)"
+  from="$(state_get "$id" merge.from)"
+  if [ -n "$to" ] && [ "$to" != "$before_merge" ]; then merged=yes; fi
+  if [ "$merged" = yes ]; then
+    smoke_and_revert "$id" "$from" "$to"
+    if [ "$SMOKE_RESULT" = red ]; then
+      unlock_merge
+      board_block "$id" "night run: smoke red, the merge was reverted"
+      SMOKE_RED=$((SMOKE_RED + 1))
+      STOP_NOW="smoke red after card $id"
+      STOP_RC=1
+      STOP_GLOBAL=yes
+      rc_notify failed
+      return 0
+    fi
+  fi
+
+  if [ "$END_REASON" = stop ]; then
+    unlock_merge
+    report "STOPPED $id: a STOP file ended the card"
+    STOP_NOW="STOP file"
+    STOP_RC=0
+    STOP_GLOBAL=yes
+    return 0
+  fi
+
+  class="$(rc_classify "$RUN_DIR/card-$id.stdout.jsonl" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$grew")"
+  rc_log "card $id ended: exit $CARD_RC, class $class${END_REASON:+, reason $END_REASON}"
+  if [ -n "$INIT_FAIL" ]; then class=failed; fi
+
+  case "$class" in
+    ok)
+      if [ "$merged" = yes ]; then
+        unlock_merge
+        if [ "${HARNESS_PUSH:-}" = 1 ]; then
+          if "$PBIN/harness-merge" --push-only --root "$ROOT" >/dev/null 2>&1; then
+            report "PUSH $id: main pushed after the green smoke run"
+          else
+            report "PUSH $id: the push was rejected; main is merged locally only"
+          fi
+        fi
+        board_finish "$id"
+        printf '%s\n' "$id" >>"$RUN_DIR/done.txt"
+        DONE_COUNT=$((DONE_COUNT + 1))
+        CONSEC=0
+        report "DONE $id: merged $from..$to"
+        rc_notify done
+      else
+        unlock_merge
+        card_failed "$id" "the card ended done but recorded no merge"
+      fi
+      ;;
+    parked)
+      unlock_merge
+      if [ "$(board_status "$id")" != blocked ]; then board_block "$id" "night run: a blocking question is in the inbox"; fi
+      BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+      report "BLOCKED $id: a blocking question went to the inbox; the run continues"
+      rc_notify parked
+      ;;
+    auth-expired)
+      unlock_merge
+      report "STOPPED $id: authentication expired"
+      STOP_NOW="authentication expired"
+      STOP_RC=21
+      STOP_GLOBAL=yes
+      rc_notify auth
+      ;;
+    usage-limit)
+      unlock_merge
+      line="$(rc_limit_line "$RUN_DIR/card-$id.stdout.jsonl" "$RUN_DIR/card-$id.stderr.txt")"
+      report "STOPPED $id: usage limit reached: ${line:-no limit line}"
+      STOP_NOW="usage limit"
+      STOP_RC=20
+      STOP_GLOBAL=yes
+      rc_notify parked
+      ;;
+    *)
+      unlock_merge
+      if [ -n "$INIT_FAIL" ]; then
+        card_failed "$id" "$INIT_FAIL"
+      elif [ "$CARD_RC" = 0 ] && [ "$merged" = no ]; then
+        card_failed "$id" "the card ended without closing the task or recording a merge"
+      else
+        card_failed "$id" "$class${END_REASON:+ ($END_REASON)}, exit $CARD_RC"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------- one lane
+
+lane_stop() { # REASON RC GLOBAL
+  report "STOP lane $LANE_NO: $1"
+  if [ "$3" = yes ] && [ ! -e "$RUN_DIR/STOPPED" ]; then printf '%s\n' "$1" >"$RUN_DIR/STOPPED"; fi
+  LANE_RC="$2"
+}
+
+run_lane() {
+  local id n total prc
+  CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
+  STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0
+  trap 'unlock_merge' EXIT
+  report "LANE $LANE_NO started"
+  while true; do
+    if [ -e "$RUN_DIR/STOP" ]; then lane_stop "STOP file present" 0 yes; break; fi
+    if [ -e "$RUN_DIR/STOPPED" ]; then lane_stop "another lane stopped the run: $(head -n 1 "$RUN_DIR/STOPPED")" 0 no; break; fi
+    if [ -n "$UNTIL_EPOCH" ] && [ "$(rc_now)" -ge "$UNTIL_EPOCH" ]; then lane_stop "window over (until $OPT_UNTIL)" 0 no; break; fi
+    if [ "$CONSEC" -ge 2 ]; then lane_stop "2 consecutive failed cards" 1 no; break; fi
+    total="$(spent_total)"
+    if [ -n "$MAX_USD" ] && rc_usd_ge "$total" "$MAX_USD"; then
+      lane_stop "USD cap reached: spent $total of $MAX_USD" 1 yes
+      rc_notify failed
+      break
+    fi
+    prc=0
+    h_lock_acquire "$RUN_DIR/pick.lock" 120 || prc=$?
+    [ "$prc" = 0 ] || { lane_stop "could not take the pick lock" 1 no; break; }
+    n=0
+    if [ -s "$RUN_DIR/cards.txt" ]; then n="$(wc -l <"$RUN_DIR/cards.txt" | tr -d ' ')"; fi
+    if [ -n "$OPT_MAX_CARDS" ] && [ "$n" -ge "$OPT_MAX_CARDS" ]; then
+      h_lock_release "$RUN_DIR/pick.lock"
+      lane_stop "max cards ($OPT_MAX_CARDS) reached" 0 no
+      break
+    fi
+    prc=0
+    id="$(pick_card)" || prc=$?
+    h_lock_release "$RUN_DIR/pick.lock"
+    if [ "$prc" != 0 ]; then lane_stop "no ready cards" 0 no; break; fi
+    report "CARD $id taken by lane $LANE_NO"
+    STOP_NOW=""
+    process_card "$id"
+    if [ -n "$STOP_NOW" ]; then lane_stop "$STOP_NOW" "$STOP_RC" "$STOP_GLOBAL"; break; fi
+  done
+  report "LANE $LANE_NO ended: done=$DONE_COUNT failed=$FAILED_COUNT blocked=$BLOCKED_COUNT smoke_red=$SMOKE_RED"
+  trap - EXIT
+  return "$LANE_RC"
+}
+
+# ---------------------------------------------------------------- main
+
+cards_login_check() {
+  local out rc=0 text
+  out="$(h_timeout 60 claude auth status 2>"$RUN_DIR/auth.stderr.txt" </dev/null)" || rc=$?
+  text="$out
+$(cat "$RUN_DIR/auth.stderr.txt" 2>/dev/null || true)"
+  if rc_has_auth_text "$text" || printf '%s' "$out" | jq -e '.loggedIn == false' >/dev/null 2>&1; then
+    report "STOP: login check reports that no valid login exists"
+    rc_notify auth
+    return 21
+  fi
+  return 0
+}
+
+cards_main() {
+  local i day ymd tag rc worst=0 pids=() lanes_rc=()
+  cards_parse "$@"
+  resolve_root
+  if [ "$OPT_DRY" = yes ]; then
+    cards_dry_run
+    return 0
+  fi
+  h_have claude || cards_die "claude is not on PATH"
+  h_have jq || cards_die "jq is required"
+  h_have python3 || cards_die "python3 is required"
+
+  if [ -n "${HARNESS_CARDS_LANE:-}" ]; then
+    # a lane process started by the main run below
+    LANE_NO="$HARNESS_CARDS_LANE"
+    RUN_DIR="${HARNESS_CARDS_RUN_DIR:?}"
+    UNTIL_EPOCH="${HARNESS_CARDS_UNTIL_EPOCH:-}"
+    cards_lane_setup
+    rc=0
+    run_lane || rc=$?
+    return "$rc"
+  fi
+
+  day="$(cards_fmt "$(rc_now)" %Y-%m-%d)"
+  ymd="$(printf '%s' "$day" | tr -d -)"
+  RUN_DIR="$ROOT/.night/$day"
+  mkdir -p "$RUN_DIR"
+  LANE_NO=0
+  CLAIMS="$RUN_DIR/claims.$$"
+  cards_lane_setup
+  if [ -e "$RUN_DIR/STOP" ]; then
+    report "STOP: a STOP file is present in $RUN_DIR, refusing to start"
+    return 0
+  fi
+  rm -f "$RUN_DIR/STOPPED"
+  report "RUN start $(rc_utc_now): lanes=$OPT_LANES lane=${OPT_LANE:-any} until=${OPT_UNTIL:-none} max_cards=${OPT_MAX_CARDS:-unlimited} max_usd=${MAX_USD:-unbudgeted} smoke=$(if [ -n "${HARNESS_SMOKE_CMD:-}" ]; then echo set; else echo none; fi)"
+  rc=0
+  cards_login_check || rc=$?
+  if [ "$rc" != 0 ]; then return "$rc"; fi
+
+  tag="night-start-$ymd"
+  if git -C "$ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    if git -C "$ROOT" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null 2>&1; then
+      report "TAG $tag already exists; the rollback point of this date is the older one"
+    elif git -C "$ROOT" tag "$tag" >/dev/null 2>&1; then
+      report "TAG $tag created at $(git -C "$ROOT" rev-parse --short HEAD); rollback of the whole night: reset the main branch to it by hand"
+    else
+      report "TAG $tag could not be created"
+    fi
+  else
+    report "TAG none: the project is not a git repository with a commit"
+  fi
+
+  set_window
+  i=1
+  while [ "$i" -le "$OPT_LANES" ]; do
+    (
+      HARNESS_CARDS_LANE="$i" HARNESS_CARDS_RUN_DIR="$RUN_DIR" HARNESS_CARDS_UNTIL_EPOCH="${UNTIL_EPOCH:-}" HARNESS_CARDS_CLAIMS="$CLAIMS" \
+        exec "$PBIN/harness-lock" "lane-$i" --scope "$(lane_scope)" --timeout 1 -- bash "$CARDS_FILE" "${ORIG_CARDS_ARGS[@]}"
+    ) &
+    pids[${#pids[@]}]=$!
+    i=$((i + 1))
+  done
+  for i in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[$i]}" || rc=$?
+    lanes_rc[${#lanes_rc[@]}]="$rc"
+    case "$rc" in
+      21) worst=21 ;;
+      20) if [ "$worst" != 21 ]; then worst=20; fi ;;
+      75) report "STOP lane $((i + 1)): another runner already holds this lane"; if [ "$worst" = 0 ]; then worst=1; fi ;;
+      0) ;;
+      *) if [ "$worst" = 0 ]; then worst=1; fi ;;
+    esac
+  done
+  for i in "$CLAIMS"/*; do
+    if [ -d "$i" ]; then rmdir "$i" 2>/dev/null || true; fi
+  done
+  rmdir "$CLAIMS" 2>/dev/null || true
+  rm -f "$RUN_DIR/STOPPED"
+  report "RUN end $(rc_utc_now): cards taken=$(if [ -s "$RUN_DIR/cards.txt" ]; then wc -l <"$RUN_DIR/cards.txt" | tr -d ' '; else echo 0; fi) done=$(if [ -s "$RUN_DIR/done.txt" ]; then wc -l <"$RUN_DIR/done.txt" | tr -d ' '; else echo 0; fi) spent_usd=$(spent_total) exit=$worst"
+  return "$worst"
+}
+
+# lane_scope: the lock scope of the lane locks (the repository when there is one).
+lane_scope() {
+  if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    echo repo
+  else
+    mkdir -p "$RUN_DIR/locks"
+    echo "dir:$RUN_DIR/locks"
+  fi
+}
+
+# cards_lane_setup: variables every process of the run needs.
+cards_lane_setup() {
+  UD="$RUN_DIR"
+  TASK_ID=night
+  REPORT="$RUN_DIR/report.md"
+  CLAIMS="${HARNESS_CARDS_CLAIMS:-${CLAIMS:-$RUN_DIR/claims}}"
+  mkdir -p "$CLAIMS"
+}
+
+# run_cards ARGS...: the entry point; harness-run passes its original arguments.
+run_cards() {
+  ORIG_CARDS_ARGS=("$@")
+  cards_main "$@"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  rcx=0
+  run_cards "$@" || rcx=$?
+  exit "$rcx"
+fi

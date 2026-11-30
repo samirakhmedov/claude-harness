@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-role: runs one headless `claude -p` job for one role, with the model tier taken from the ladder.
+#
+# Usage:
+#   harness-role --list
+#   harness-role <role> "<task text>" [--dry-run]
+#
+# Rows of --list, one per role, tab separated as role, tier, agent (in this order):
+#   researcher     step research.researcher    agent wf-researcher
+#   planner        step plan.planner           agent wf-planner
+#   critique       step plan.critique          agent wf-critique
+#   executor       step build.executors        agent wf-executor
+#   verifier       step build.final-verifier   agent wf-verifier
+#   critic         step research.critic        agent fl-critic
+#   device-tester  step build.device-test      agent harness-testing:device-tester (always listed)
+#   linter         no ladder step: tier from the model: line of agents/fl-linter.md, agent fl-linter
+# Ladder tiers come from `harness-ladder model <step>`. Every tier is haiku, sonnet or opus, and
+# docs/conventions.md section 13 must agree with each mapped agent (checked by the tests).
+#
+# --dry-run prints the claude command line and the log path. It creates nothing: no directory, no file.
+# A real run executes `claude -p "<task>" --model <tier> --output-format stream-json --verbose`, shows its
+# output and tees it to <project>/.harness/logs/<YYYYMMDD-HHMMSS>-<role>-<pid>.log. The pid keeps two runs
+# started in the same second apart. The log directory is created only for a real run.
+#
+# Environment: HARNESS_PROJECT_ROOT (project root, resolved by harness-root).
+# Exit status: 0 ok; for a real run the status of claude; 2 usage or data error; 3 claude not on PATH.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+plugin_root="$(cd "$here/.." && pwd -P)"
+
+ROLES="researcher planner critique executor verifier critic device-tester linter"
+
+die() {
+  local code="$1"
+  shift
+  echo "harness-role: $*" >&2
+  exit "$code"
+}
+
+# role_source <role>: sets STEP (ladder step id, empty for the linter) and AGENT; exit 2 for an unknown role.
+role_source() {
+  case "$1" in
+    researcher) STEP=research.researcher AGENT=wf-researcher ;;
+    planner) STEP=plan.planner AGENT=wf-planner ;;
+    critique) STEP=plan.critique AGENT=wf-critique ;;
+    executor) STEP=build.executors AGENT=wf-executor ;;
+    verifier) STEP=build.final-verifier AGENT=wf-verifier ;;
+    critic) STEP=research.critic AGENT=fl-critic ;;
+    device-tester) STEP=build.device-test AGENT=harness-testing:device-tester ;;
+    linter) STEP="" AGENT=fl-linter ;;
+    *) die 2 "unknown role: $1 (roles: $ROLES)" ;;
+  esac
+}
+
+# role_tier: prints the tier of the role set by role_source; read-only.
+role_tier() {
+  local tier
+  if [ -n "$STEP" ]; then
+    tier="$("$here/harness-ladder" model "$STEP")" || die 2 "harness-ladder has no model for step $STEP"
+  else
+    tier="$(awk '/^---[ \t]*$/ { n++; next } n == 1 && /^model:/ { sub(/^model:[ \t]*/, ""); sub(/[ \t]+$/, ""); print; exit }' "$plugin_root/agents/$AGENT.md")" ||
+      die 2 "cannot read the model of agent $AGENT"
+  fi
+  case "$tier" in
+    haiku | sonnet | opus) printf '%s\n' "$tier" ;;
+    *) die 2 "no valid tier for agent $AGENT (got: ${tier:-none})" ;;
+  esac
+}
+
+usage() {
+  echo "usage: harness-role --list"
+  echo "       harness-role <role> \"<task text>\" [--dry-run]"
+  echo "roles: $ROLES"
+}
+
+MODE=run
+DRY=0
+ROLE=""
+TASK=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list) MODE=list; shift ;;
+    --dry-run) DRY=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    -*) die 2 "unknown option: $1" ;;
+    *)
+      if [ -z "$ROLE" ]; then
+        ROLE="$1"
+      elif [ -z "$TASK" ]; then
+        TASK="$1"
+      else
+        die 2 "unexpected argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [ "$MODE" = list ]; then
+  for r in $ROLES; do
+    role_source "$r"
+    tier="$(role_tier)"
+    printf '%s\t%s\t%s\n' "$r" "$tier" "$AGENT"
+  done
+  exit 0
+fi
+
+[ -n "$ROLE" ] || die 2 "a role is required (see --list)"
+[ -n "$TASK" ] || die 2 "a task text is required after the role"
+role_source "$ROLE"
+TIER="$(role_tier)"
+CMD=(claude -p "$TASK" --model "$TIER" --output-format stream-json --verbose)
+
+ROOT="$("$here/harness-root" --cwd "$PWD")" || die 2 "no usable project root"
+LOG_DIR="$ROOT/.harness/logs"
+LOG="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-$ROLE-$$.log"
+
+if [ "$DRY" = 1 ]; then
+  printf 'CMD'
+  printf ' %q' "${CMD[@]}"
+  printf '\n'
+  printf 'LOG %s\n' "$LOG"
+  exit 0
+fi
+
+command -v claude >/dev/null 2>&1 || die 3 "claude is not on PATH"
+mkdir -p "$LOG_DIR"
+printf 'LOG %s\n' "$LOG"
+rc=0
+"${CMD[@]}" 2>&1 | tee "$LOG" || rc=$?
+exit "$rc"

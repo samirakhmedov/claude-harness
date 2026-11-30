@@ -1,0 +1,775 @@
+#!/usr/bin/env bash
+# harness-setup: owner-facing preparation lifecycle (check, plan, install, bootstrap, verify, teardown)
+# and consented settings changes. The plain CLI behind /harness:setup.
+set -euo pipefail
+# Usage: harness-setup <subcommand> [options]
+#   check                 read-only OK/WARN/FAIL rows (harness-doctor check) plus the setup-state row
+#   plan                  print proposed installs (never run) and the settings diffs
+#   install [--item ID] [--yes]
+#                         run recorded install lines after consent; --yes skips the prompt only for
+#                         items flagged safe (user-space); lines that start with an elevation command are refused
+#   bootstrap             create the data dir and <project>/.tasks/_harness idempotently, recording created paths
+#   verify [--net]        re-measure into a temp file, print what changed; --net checks git access and prints
+#                         the plugin version and the owner login commands
+#   teardown              remove only the paths recorded in the setup state
+#   settings-diff --target user|project      print the proposed change as a unified diff, write nothing
+#   settings-apply --target user|project [--yes]
+#                         show the diff, ask, write <file>.bak-<UTC> first, then write; "n" changes nothing
+#   project-claude [--yes]  append a 10-line pointer block to <project>/CLAUDE.md after consent
+# Options: --data-dir D  --project-root D  --plugin-root D  --items-file F  --net  --yes
+# Data directory: --data-dir > HARNESS_HOME > $HOME/.claude/harness (the file the preflight hook reads).
+# Setup state: <data dir>/setup-state.json. The runtime profile comes only from harness-doctor --profile.
+# Item file format (one per line, "|" separated, "#" comments): id|os|safe|tool|description|command
+#   os = any|darwin|linux, safe = yes|no, tool = the command whose presence means "installed".
+# Exit codes: 0 ok, 1 FAIL rows or a refused or failed action, 2 usage, 3 not applicable on this OS.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+SELF_ROOT="$(cd "$here/.." && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$SELF_ROOT/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/capabilities.sh
+. "$SELF_ROOT/lib/capabilities.sh"
+
+MARKETPLACE_REMOTE='git@github.com:samirakhmedov/claude-harness.git'
+
+die() {
+  echo "harness-setup: $*" >&2
+  exit 2
+}
+
+usage() {
+  cat <<'EOF'
+usage: harness-setup check|plan|install|bootstrap|verify|teardown|settings-diff|settings-apply|project-claude
+       options: --item ID  --yes  --net  --target user|project  --data-dir D  --project-root D
+                --plugin-root D  --items-file F
+EOF
+}
+
+if [ $# -eq 0 ]; then
+  usage >&2
+  exit 2
+fi
+sub="$1"
+shift
+case "$sub" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  check | plan | install | bootstrap | verify | teardown | settings-diff | settings-apply | project-claude) ;;
+  *)
+    usage >&2
+    die "unknown subcommand: $sub"
+    ;;
+esac
+
+data_arg=""
+project_arg=""
+plugin_arg=""
+items_file=""
+item_id=""
+target=""
+net=0
+yes=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes)
+      yes=1
+      shift
+      ;;
+    --net)
+      net=1
+      shift
+      ;;
+    --item | --target | --data-dir | --project-root | --plugin-root | --items-file)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --item) item_id="$2" ;;
+        --target) target="$2" ;;
+        --data-dir) data_arg="$2" ;;
+        --project-root) project_arg="$2" ;;
+        --plugin-root) plugin_arg="$2" ;;
+        --items-file) items_file="$2" ;;
+      esac
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+OS="$(h_os)"
+if [ "$OS" = unknown ] && [ "$sub" != check ]; then
+  echo "harness-setup: not applicable on this OS ($(uname -s)); supported: macOS and Linux" >&2
+  exit 3
+fi
+
+DATA="$(cap_data_dir "$data_arg")" || die "cannot resolve the data directory"
+while [ "${DATA%/}" != "$DATA" ] && [ "$DATA" != "/" ]; do DATA="${DATA%/}"; done
+case "$DATA" in
+  /*) ;;
+  *) die "the data directory must be an absolute path: $DATA" ;;
+esac
+STATE="$DATA/setup-state.json"
+DOCTOR="$SELF_ROOT/bin/harness-doctor"
+plugin_root="${plugin_arg:-$SELF_ROOT}"
+TEMPLATE="$plugin_root/docs/templates/deny-list.json"
+[ -f "$TEMPLATE" ] || TEMPLATE="$SELF_ROOT/docs/templates/deny-list.json"
+
+PROJECT=""
+if [ -n "$project_arg" ]; then
+  [ -d "$project_arg" ] || die "project root does not exist: $project_arg"
+  PROJECT="$(h_realpath "$project_arg")"
+  if [ "$PROJECT" = "/" ] || { [ -n "${HOME:-}" ] && [ "$PROJECT" = "$(h_realpath "$HOME")" ]; }; then
+    die "refusing to use $PROJECT as the project root"
+  fi
+fi
+
+DOC_ARGS=(--plugin-root "$plugin_root" --data-dir "$DATA")
+if [ -n "$PROJECT" ]; then
+  DOC_ARGS[${#DOC_ARGS[@]}]=--project-root
+  DOC_ARGS[${#DOC_ARGS[@]}]="$PROJECT"
+fi
+
+need_project() {
+  [ -n "$PROJECT" ] || die "this subcommand needs --project-root"
+}
+
+profile() {
+  "$DOCTOR" --profile 2>/dev/null || echo unknown
+}
+
+ts() {
+  h_iso_from_epoch "$(h_epoch_now)"
+}
+
+# ---------------------------------------------------------------- python helpers (always python3 -I)
+
+IFS= read -r -d '' STATE_PY <<'PY' || true
+import json, os, sys
+
+path, op = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+doc = {"schema": 1, "created": [], "installs": [], "backups": [], "applied": []}
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as fh:
+        doc.update(json.load(fh))
+
+if op == "list-created":
+    for e in reversed(doc["created"]):
+        print("%s\t%s" % (e.get("kind", "dir"), e["path"]))
+    sys.exit(0)
+if op == "list":
+    for e in doc.get(args[0], []):
+        print(e.get(args[1], ""))
+    sys.exit(0)
+
+if op == "created":
+    p, kind, at = args
+    if not any(e.get("path") == p for e in doc["created"]):
+        doc["created"].append({"path": p, "kind": kind, "at": at})
+elif op == "install":
+    iid, cmd, rc, at = args
+    doc["installs"].append({"id": iid, "command": cmd, "rc": int(rc), "at": at})
+elif op == "backup":
+    f, b, at = args
+    doc["backups"].append({"file": f, "backup": b, "at": at})
+elif op == "applied":
+    t, f, at = args
+    doc["applied"].append({"target": t, "file": f, "at": at})
+else:
+    sys.exit(2)
+
+tmp = "%s.tmp.%d" % (path, os.getpid())
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+
+IFS= read -r -d '' SETTINGS_PY <<'PY' || true
+import copy, difflib, json, os, shutil, sys
+
+mode, target, path, template = sys.argv[1:5]
+TELEMETRY = (
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+)
+CLEANUP_DAYS = 30
+PLUGIN_KEY = "harness@samirakhmedov-harness"
+
+
+def fail(msg):
+    print("harness-setup: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def dump(doc):
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+exists = os.path.isfile(path)
+if os.path.exists(path) and not exists:
+    fail("not a regular file: %s" % path)
+doc = {}
+current = ""
+if exists:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if text.strip():
+            doc = json.loads(text)
+            current = dump(doc) if isinstance(doc, dict) else ""
+    except (OSError, ValueError) as exc:
+        fail("cannot read %s as JSON: %s" % (path, exc))
+    if not isinstance(doc, dict):
+        fail("%s is not a JSON object" % path)
+
+new = copy.deepcopy(doc)
+
+
+def section(parent, key, kind):
+    v = parent.setdefault(key, kind())
+    if not isinstance(v, kind):
+        fail("%s: key %s has the wrong type" % (path, key))
+    return v
+
+
+if target == "user":
+    try:
+        with open(template, encoding="utf-8") as fh:
+            want = json.load(fh)["permissions"]["deny"]
+    except (OSError, ValueError, KeyError) as exc:
+        fail("cannot read the deny-list template %s: %s" % (template, exc))
+    perms = section(new, "permissions", dict)
+    deny = section(perms, "deny", list)
+    for rule in want:
+        if rule not in deny:
+            deny.append(rule)
+    days = new.get("cleanupPeriodDays")
+    if not isinstance(days, int) or isinstance(days, bool) or days < CLEANUP_DAYS:
+        new["cleanupPeriodDays"] = CLEANUP_DAYS
+    env = section(new, "env", dict)
+    for k, v in TELEMETRY:
+        env.setdefault(k, v)
+elif target == "project":
+    plugins = section(new, "enabledPlugins", dict)
+    plugins.setdefault(PLUGIN_KEY, True)
+else:
+    fail("unknown target %s" % target)
+
+proposed = dump(new)
+if proposed == current:
+    sys.exit(5)
+if mode == "diff":
+    a = current.splitlines(True)
+    b = proposed.splitlines(True)
+    sys.stdout.writelines(
+        difflib.unified_diff(a, b, fromfile=("a" + path) if exists else "/dev/null", tofile="b" + path)
+    )
+    sys.exit(0)
+if mode == "apply":
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(proposed)
+    if exists:
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+    sys.exit(0)
+fail("unknown mode %s" % mode)
+PY
+
+IFS= read -r -d '' ELEVATION_PY <<'PY' || true
+import re, sys
+
+cmd = sys.argv[1]
+prefix = r"(?:(?:env(?:\s+-\S+|\s+\w+=\S*)*|command|exec|nohup|time|builtin)\s+)*"
+name = r"(?:\S*/)?(?:su[d]o|doas|pkexec|su|runas)"
+pat = re.compile(r"(?:^|[;&|(`{]|\$\(|\bthen\b|\bdo\b|\belse\b)\s*" + prefix + name + r"(?=\s|$|[;&|)])")
+sys.exit(0 if pat.search(cmd) else 1)
+PY
+
+IFS= read -r -d '' COMPARE_PY <<'PY' || true
+import json, sys
+
+
+def flat(v, p=""):
+    out = {}
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out.update(flat(x, "%s.%s" % (p, k) if p else k))
+    else:
+        out[p] = json.dumps(v, sort_keys=True)
+    return out
+
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    old = flat(json.load(fh))
+with open(sys.argv[2], encoding="utf-8") as fh:
+    new = flat(json.load(fh))
+lines = []
+for k in sorted(set(old) | set(new)):
+    if k == "measured_utc":
+        continue
+    if k not in old:
+        lines.append("+ %s = %s" % (k, new[k]))
+    elif k not in new:
+        lines.append("- %s (was %s)" % (k, old[k]))
+    elif old[k] != new[k]:
+        lines.append("~ %s: %s -> %s" % (k, old[k], new[k]))
+if lines:
+    print("CHANGED %d value(s) since the previous capability file:" % len(lines))
+    for ln in lines:
+        print("  " + ln)
+else:
+    print("no changes since the previous capability file")
+PY
+
+state_do() {
+  python3 -I -c "$STATE_PY" "$STATE" "$@"
+}
+
+state_record() {
+  [ -d "$DATA" ] || mk_recorded "$DATA"
+  state_do "$@"
+}
+
+# mk_recorded <dir>: creates the missing ancestors top-down and records every directory it created.
+mk_recorded() {
+  local d="$1" p stack="" q made=""
+  p="$d"
+  while [ ! -d "$p" ]; do
+    stack="$p
+$stack"
+    p="$(dirname "$p")"
+  done
+  while IFS= read -r q; do
+    [ -n "$q" ] || continue
+    mkdir "$q"
+    made="$made$q
+"
+  done <<EOF
+$stack
+EOF
+  [ -n "$made" ] || return 0
+  while IFS= read -r q; do
+    [ -n "$q" ] || continue
+    state_do created "$q" dir "$(ts)"
+  done <<EOF
+$made
+EOF
+}
+
+is_elevation() {
+  python3 -I -c "$ELEVATION_PY" "$1"
+}
+
+# ---------------------------------------------------------------- items
+
+items_builtin() {
+  cat <<'EOF'
+# id|os|safe|tool|description|command
+jq|darwin|yes|jq|JSON processor used by gates|brew install jq
+shellcheck|darwin|yes|shellcheck|shell linter for gate lines|brew install shellcheck
+coreutils|darwin|yes|gtimeout|GNU timeout and date names (optional)|brew install coreutils
+gh|darwin|yes|gh|GitHub command line (optional)|brew install gh
+pipx|darwin|yes|pipx|isolated Python tool installer (optional)|brew install pipx
+playwright|any|no|playwright|Web driver backend (optional)|npm install -g playwright
+rustup|any|no|rustup|Rust toolchain (optional)|curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+EOF
+}
+
+items_text() {
+  if [ -n "$items_file" ]; then
+    [ -f "$items_file" ] || die "no such items file: $items_file"
+    cat "$items_file"
+  else
+    items_builtin
+  fi | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' || true
+}
+
+# ---------------------------------------------------------------- settings
+
+settings_file() {
+  case "$1" in
+    user)
+      [ -n "${HOME:-}" ] || die "HOME is not set"
+      printf '%s\n' "$HOME/.claude/settings.json"
+      ;;
+    project)
+      need_project
+      printf '%s\n' "$PROJECT/.claude/settings.json"
+      ;;
+    *) die "--target must be user or project" ;;
+  esac
+}
+
+settings_py() { # mode target file
+  python3 -I -c "$SETTINGS_PY" "$1" "$2" "$3" "$TEMPLATE"
+}
+
+# settings_show <target>: prints the diff or "no changes"; returns 0 diff shown, 5 no change, 1 error.
+settings_show() {
+  local f rc=0 out
+  f="$(settings_file "$1")"
+  out="$(settings_py diff "$1" "$f")" || rc=$?
+  case "$rc" in
+    0)
+      printf '%s\n' "$out"
+      return 0
+      ;;
+    5)
+      echo "no changes: $f already has the proposed content"
+      return 5
+      ;;
+  esac
+  return 1
+}
+
+backup_of() { # file: copies to <file>.bak-<UTC>, prints the backup path
+  local f="$1" stamp b n=1
+  stamp="$(ts | tr -d ':-')"
+  b="$f.bak-$stamp"
+  while [ -e "$b" ]; do
+    n=$((n + 1))
+    b="$f.bak-$stamp.$n"
+  done
+  cp -p "$f" "$b"
+  printf '%s\n' "$b"
+}
+
+# ---------------------------------------------------------------- subcommands
+
+cmd_check() {
+  local rc=0 args
+  args=(check "${DOC_ARGS[@]}")
+  if [ "$net" = 1 ]; then args[${#args[@]}]=--net; fi
+  "$DOCTOR" "${args[@]}" || rc=$?
+  if [ -f "$STATE" ]; then
+    echo "OK setup-state: $STATE"
+  else
+    echo "WARN setup-state: not recorded yet; run bootstrap"
+  fi
+  return "$rc"
+}
+
+cmd_plan() {
+  local line id os safe tool desc icmd status f rc t
+  echo "== harness-setup plan (profile $(profile), os $OS) =="
+  echo "-- installs (printed only, never run by plan) --"
+  while IFS='|' read -r -u 3 id os safe tool desc icmd; do
+    [ -n "$id" ] || continue
+    if [ "$os" != any ] && [ "$os" != "$OS" ]; then
+      echo "n/a      $id [$os only]: $desc"
+      continue
+    fi
+    if h_have "$tool"; then status=present; else status=missing; fi
+    echo "$status  $id [safe=$safe]: $desc"
+    if [ "$status" = missing ]; then echo "         $icmd"; fi
+  done 3<<EOF
+$(items_text)
+EOF
+  if [ "$OS" = linux ]; then
+    echo "note: on Linux install system packages with your distribution package manager (needs elevation, never run here)"
+  fi
+  echo "-- settings --"
+  for t in user project; do
+    if [ "$t" = project ] && [ -z "$PROJECT" ]; then
+      echo "project: skipped (no --project-root)"
+      continue
+    fi
+    f="$(settings_file "$t")"
+    echo "$t: $f"
+    rc=0
+    settings_show "$t" || rc=$?
+    if [ "$rc" -eq 1 ]; then echo "ERROR $t: could not compute the proposal" >&2; fi
+  done
+  return 0
+}
+
+consent_item() { # id safe prompt
+  if [ "$yes" = 1 ] && [ "$2" = yes ]; then
+    return 0
+  fi
+  if [ "$yes" = 1 ]; then
+    echo "note: --yes does not apply to $1 (not flagged safe user-space); asking" >&2
+  fi
+  if [ "$2" = yes ]; then
+    h_confirm "$3"
+    return $?
+  fi
+  (
+    unset ASSUME_YES
+    h_confirm "$3"
+  )
+}
+
+cmd_install() {
+  local id os safe tool desc icmd matched=0 failed=0 rc at
+  while IFS='|' read -r -u 3 id os safe tool desc icmd; do
+    [ -n "$id" ] || continue
+    if [ -n "$item_id" ] && [ "$id" != "$item_id" ]; then continue; fi
+    matched=1
+    if [ "$os" != any ] && [ "$os" != "$OS" ]; then
+      if [ -n "$item_id" ]; then
+        echo "harness-setup: item $id is for $os only; not applicable on $OS" >&2
+        exit 3
+      fi
+      echo "skip $id: $os only"
+      continue
+    fi
+    if h_have "$tool"; then
+      echo "skip $id: $tool is already installed"
+      continue
+    fi
+    if is_elevation "$icmd"; then
+      echo "REFUSED $id: the install line starts with an elevation command; run it yourself if you accept that" >&2
+      failed=1
+      continue
+    fi
+    echo "item $id: $desc"
+    echo "  line: $icmd"
+    if ! consent_item "$id" "$safe" "Run this install line for $id?"; then
+      echo "skipped $id (no consent)"
+      continue
+    fi
+    rc=0
+    bash -c "$icmd" </dev/null || rc=$?
+    at="$(ts)"
+    if [ "$rc" -eq 0 ]; then
+      state_record install "$id" "$icmd" "$rc" "$at"
+      echo "installed $id"
+    else
+      echo "FAIL $id: the install line exited $rc" >&2
+      failed=1
+    fi
+  done 3<<EOF
+$(items_text)
+EOF
+  if [ -n "$item_id" ] && [ "$matched" = 0 ]; then
+    die "unknown item: $item_id"
+  fi
+  [ "$failed" = 0 ]
+}
+
+cmd_bootstrap() {
+  need_project
+  mk_recorded "$DATA"
+  mk_recorded "$PROJECT/.tasks"
+  mk_recorded "$PROJECT/.tasks/_harness"
+  echo "bootstrap: data dir $DATA"
+  echo "bootstrap: project dir $PROJECT/.tasks/_harness"
+}
+
+safe_path() {
+  local p="$1"
+  case "$p" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ "$p" != "/" ] || return 1
+  [ -z "${HOME:-}" ] || [ "$p" != "$HOME" ] || return 1
+  return 0
+}
+
+cmd_teardown() {
+  local list kind p removed=0 kept=0 gen
+  if [ ! -f "$STATE" ]; then
+    echo "teardown: nothing recorded ($STATE is absent)"
+    return 0
+  fi
+  list="$(state_do list-created)"
+  while IFS="$(printf '\t')" read -r kind p; do
+    [ -n "$p" ] || continue
+    if ! safe_path "$p"; then
+      echo "kept $p (not a safe absolute path)"
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ "$kind" = file ]; then
+      if [ -f "$p" ]; then
+        rm -f "$p"
+        echo "removed $p"
+        removed=$((removed + 1))
+      fi
+      continue
+    fi
+    [ -d "$p" ] || continue
+    if [ "$p" = "$DATA" ]; then
+      for gen in "$DATA/$CAP_FILE_NAME" "$STATE"; do
+        if [ -f "$gen" ]; then rm -f "$gen"; fi
+      done
+    fi
+    if rmdir "$p" 2>/dev/null; then
+      echo "removed $p"
+      removed=$((removed + 1))
+    else
+      echo "kept $p (not empty)"
+      kept=$((kept + 1))
+    fi
+  done <<EOF
+$list
+EOF
+  if [ -f "$STATE" ]; then rm -f "$STATE"; fi
+  echo "teardown: $removed removed, $kept kept"
+  echo "note: installed tools and settings backups are not touched"
+}
+
+drop_tmp() {
+  case "$1" in
+    */harness-setup.??????*) rm -rf "$1" ;;
+  esac
+}
+
+verify_changes() {
+  local tmp rc=0 out newfile oldfile args
+  tmp="$(h_mktemp_dir harness-setup)"
+  mkdir "$tmp/data"
+  if [ -d "$DATA/drivers.d" ]; then ln -s "$DATA/drivers.d" "$tmp/data/drivers.d"; fi
+  if [ -d "$DATA/drivers" ]; then ln -s "$DATA/drivers" "$tmp/data/drivers"; fi
+  args=(write --plugin-root "$plugin_root" --data-dir "$tmp/data")
+  if [ -n "$PROJECT" ]; then
+    args[${#args[@]}]=--project-root
+    args[${#args[@]}]="$PROJECT"
+  fi
+  if [ "$net" = 1 ]; then args[${#args[@]}]=--net; fi
+  out="$("$DOCTOR" "${args[@]}" 2>/dev/null)" || rc=$?
+  newfile="$tmp/data/$CAP_FILE_NAME"
+  oldfile="$DATA/$CAP_FILE_NAME"
+  if [ "$rc" -ne 0 ] || [ ! -f "$newfile" ]; then
+    echo "FAIL measure: harness-doctor write exited $rc"
+    drop_tmp "$tmp"
+    return 1
+  fi
+  echo "PASS measure: re-measured into a temp file (the stored file is unchanged)"
+  if [ -f "$oldfile" ]; then
+    python3 -I -c "$COMPARE_PY" "$oldfile" "$newfile"
+  else
+    echo "no previous capability file at $oldfile; run /harness:setup to write it"
+  fi
+  drop_tmp "$tmp"
+  return 0
+}
+
+cmd_verify() {
+  local rc=0 grc=0
+  verify_changes || rc=1
+  if [ "$net" = 1 ]; then
+    if ! h_have git; then
+      echo "FAIL git-access: git not found"
+      rc=1
+    else
+      (
+        export GIT_TERMINAL_PROMPT=0
+        export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes"
+        h_timeout 30 git ls-remote "$MARKETPLACE_REMOTE" >/dev/null 2>&1 </dev/null
+      ) || grc=$?
+      if [ "$grc" -eq 0 ]; then
+        echo "PASS git-access: git ls-remote reached the marketplace repository"
+      else
+        echo "FAIL git-access: git ls-remote exited $grc (private repository needs login)"
+        rc=1
+      fi
+    fi
+    echo "PASS plugin-version: $(cap_plugin_version "$plugin_root")"
+    echo "owner commands if access fails: gh auth login ; gh auth setup-git"
+  else
+    echo "git-access: not checked (pass --net)"
+  fi
+  return "$rc"
+}
+
+cmd_settings_diff() {
+  local rc=0
+  [ -n "$target" ] || die "--target user|project required"
+  settings_show "$target" || rc=$?
+  [ "$rc" -ne 1 ]
+}
+
+cmd_settings_apply() {
+  local f rc=0 b="" existed=0
+  [ -n "$target" ] || die "--target user|project required"
+  f="$(settings_file "$target")"
+  settings_show "$target" || rc=$?
+  if [ "$rc" -eq 5 ]; then return 0; fi
+  [ "$rc" -eq 0 ] || return 1
+  if [ "$yes" != 1 ] && ! h_confirm "Apply this change to $f?"; then
+    echo "not applied: $f unchanged"
+    return 0
+  fi
+  if [ -f "$f" ]; then
+    existed=1
+    b="$(backup_of "$f")"
+  else
+    mkdir -p "$(dirname "$f")"
+  fi
+  settings_py apply "$target" "$f"
+  if [ "$existed" = 1 ]; then
+    state_record backup "$f" "$b" "$(ts)"
+    echo "backup: $b"
+  else
+    echo "backup: none needed ($f did not exist)"
+  fi
+  state_record applied "$target" "$f" "$(ts)"
+  echo "applied: $f"
+}
+
+claude_block() {
+  cat <<'EOF'
+<!-- harness:begin -->
+## Harness
+This project uses the harness plugin from the claude-harness marketplace.
+- Hard rules are printed at session start by the plugin; follow them.
+- Start work with /harness:task, build with /harness:build, close with /harness:release.
+- Durable state lives only under .tasks/; plans are in .tasks/<task-id>/plan/.
+- Check host capabilities with /harness:doctor; prepare a host with /harness:setup.
+- Replies use the language of the plugin option owner_language (default English).
+- Never push, tag or merge without an explicit owner request; never print secrets.
+<!-- harness:end -->
+EOF
+}
+
+cmd_project_claude() {
+  local f b=""
+  need_project
+  f="$PROJECT/CLAUDE.md"
+  if [ -f "$f" ] && grep -qF -- '<!-- harness:begin -->' "$f"; then
+    echo "no changes: $f already has the harness block"
+    return 0
+  fi
+  echo "proposed addition to $f:"
+  claude_block | sed 's/^/+ /'
+  if [ "$yes" != 1 ] && ! h_confirm "Append this block to $f?"; then
+    echo "not applied: $f unchanged"
+    return 0
+  fi
+  if [ -f "$f" ]; then
+    b="$(backup_of "$f")"
+    state_record backup "$f" "$b" "$(ts)"
+    echo "backup: $b"
+    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf '\n' >>"$f"; fi
+  fi
+  claude_block >>"$f"
+  state_record applied project-claude "$f" "$(ts)"
+  echo "applied: $f"
+}
+
+case "$sub" in
+  check) cmd_check ;;
+  plan) cmd_plan ;;
+  install) cmd_install ;;
+  bootstrap) cmd_bootstrap ;;
+  verify) cmd_verify ;;
+  teardown) cmd_teardown ;;
+  settings-diff) cmd_settings_diff ;;
+  settings-apply) cmd_settings_apply ;;
+  project-claude) cmd_project_claude ;;
+esac

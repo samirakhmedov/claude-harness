@@ -1,0 +1,9 @@
+harness-status: 3 task(s)
+ABC-001-done-task  status=done  stage=release  step=release.close  hb=2h05m  parked=0  inbox=0
+  STATE: DONE
+ABC-002-parked-task  status=executing  stage=build  step=build.wave-2  hb=1m NEEDS-OWNER  parked=2  inbox=2
+  STATE: PARKED
+ABC-003-stale-task  status=executing  stage=build  step=build.wave-1  hb=1h00m STALE  parked=0  inbox=0
+  STATE: RUNNING
+pool: testing plugin not registered
+night report: .night/2026-11-29/report.md

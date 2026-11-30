@@ -4,6 +4,8 @@ allowed-tools: Read, Write, Edit, Bash, Agent, AskUserQuestion, Grep, Glob
 argument-hint: <TASK_ID of a task whose flow-research stage is done> [--mode full|lean] [--skip <id,id>] [--unattended] [--critic-cap N]
 model: sonnet
 ---
+> DEPRECATED: use /harness:task --profile full. This legacy command is removed in the cutover wave.
+
 
 # /flow-spec
 

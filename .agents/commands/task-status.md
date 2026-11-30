@@ -4,6 +4,8 @@ allowed-tools: Bash, Read, Glob
 argument-hint: [TASK_ID]
 model: haiku
 ---
+> DEPRECATED: use /harness:status. This legacy command is removed in the cutover wave.
+
 
 # task-status
 

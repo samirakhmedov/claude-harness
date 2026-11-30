@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Stub adb for the Android driver tests: never touches a real device or a real adb server.
+# Device table: $ANDROID_STUB_STATE/devices, one device per line: serial<TAB>state<TAB>model<TAB>boot (0|1).
+# Without ANDROID_STUB_STATE a built-in table is used and every mutation is a no-op.
+# Other state files under ANDROID_STUB_STATE: calls (every invocation), installed, launched, reverse.
+# Switches: ANDROID_STUB_UI_FAIL=1, ANDROID_STUB_INSTALL_FAIL=1, ANDROID_STUB_LAUNCH_ERROR=1,
+#           ANDROID_STUB_NO_PM=1 (pm path answers nothing).
+set -euo pipefail
+
+S="${ANDROID_STUB_STATE:-}"
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+TAB=$'\t'
+
+if [ -n "$S" ]; then
+  mkdir -p "$S"
+  printf '%s\n' "$*" >>"$S/calls"
+fi
+
+table() {
+  if [ -z "$S" ]; then
+    printf 'emulator-5554\tdevice\tStub_Phone\t1\nemulator-5556\toffline\tStub_Tablet\t1\n'
+  elif [ -f "$S/devices" ]; then
+    cat "$S/devices"
+  fi
+}
+
+# field <serial> <n>: column n of the serial's row; fails when the serial is unknown.
+field() {
+  table | awk -F'\t' -v s="$1" -v n="$2" '$1 == s { print $n; found = 1; exit } END { exit found ? 0 : 1 }'
+}
+
+serial=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s)
+      serial="$2"
+      shift 2
+      ;;
+    -P)
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+cmd="${1:-}"
+[ $# -eq 0 ] || shift
+
+need_device() {
+  local st
+  if [ -z "$serial" ]; then
+    echo "error: no serial given" >&2
+    exit 1
+  fi
+  if ! st="$(field "$serial" 2)"; then
+    echo "error: device '$serial' not found" >&2
+    exit 1
+  fi
+  if [ "$st" != device ] && [ "${1:-}" != any ]; then
+    echo "error: device offline" >&2
+    exit 1
+  fi
+}
+
+case "$cmd" in
+  version)
+    printf 'Android Debug Bridge version 1.0.41\nVersion 36.0.2-stub\nInstalled as stub-adb\n'
+    ;;
+  start-server | kill-server) ;;
+  devices)
+    echo "List of devices attached"
+    if [ "${1:-}" = -l ]; then
+      table | awk -F'\t' '{ printf "%-22s %s product:stub model:%s device:stub transport_id:1\n", $1, $2, $3 }'
+    else
+      table | awk -F'\t' '{ printf "%s\t%s\n", $1, $2 }'
+    fi
+    echo
+    ;;
+  get-state)
+    if [ -z "$serial" ]; then
+      echo "error: no serial given" >&2
+      exit 1
+    fi
+    if ! st="$(field "$serial" 2)"; then
+      echo "error: device '$serial' not found" >&2
+      exit 1
+    fi
+    echo "$st"
+    ;;
+  install)
+    need_device
+    if [ "${ANDROID_STUB_INSTALL_FAIL:-}" = 1 ]; then
+      echo "Failure [INSTALL_FAILED_STUB]"
+      exit 1
+    fi
+    [ -z "$S" ] || printf '%s %s\n' "$serial" "${!#}" >>"$S/installed"
+    printf 'Performing Streamed Install\nSuccess\n'
+    ;;
+  shell)
+    need_device
+    # the driver may pass the whole remote command as one argument, as the real adb accepts both
+    line="$*"
+    set -f
+    # shellcheck disable=SC2086
+    set -- $line
+    set +f
+    case "${1:-}" in
+      getprop)
+        case "${2:-}" in
+          sys.boot_completed)
+            b="$(field "$serial" 4)"
+            if [ "$b" = 1 ]; then echo 1; else echo; fi
+            ;;
+          ro.product.model) field "$serial" 3 ;;
+          *) echo ;;
+        esac
+        ;;
+      rm) ;;
+      uiautomator)
+        if [ "${ANDROID_STUB_UI_FAIL:-}" = 1 ]; then
+          echo "ERROR: could not get idle state."
+        else
+          echo "UI hierarchy dumped to: /sdcard/window_dump.xml"
+        fi
+        ;;
+      pm)
+        if [ "${ANDROID_STUB_NO_PM:-}" != 1 ]; then echo "package:/system/framework/framework-res.apk"; fi
+        ;;
+      am | monkey)
+        [ -z "$S" ] || printf '%s %s\n' "$serial" "$*" >>"$S/launched"
+        if [ "${ANDROID_STUB_LAUNCH_ERROR:-}" = 1 ]; then
+          echo "Error: Activity class {stub/stub.Main} does not exist."
+        elif [ "$1" = monkey ]; then
+          echo "Events injected: 1"
+        else
+          echo "Starting: Intent { stub }"
+        fi
+        ;;
+      *)
+        echo "stub adb: unsupported shell command: $*" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  exec-out)
+    need_device
+    case "${1:-}" in
+      screencap)
+        python3 -I -c '
+import struct, sys, zlib
+
+def chunk(tag, data):
+    body = tag + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+w, h = 1080, 40
+raw = b"".join(b"\x00" + b"\x20\x40\x80" * w for _ in range(h))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+sys.stdout.buffer.write(png)
+'
+        ;;
+      cat) cat "$here/uiautomator-dump.xml" ;;
+      *)
+        echo "stub adb: unsupported exec-out: $*" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  reverse)
+    need_device
+    case "${1:-}" in
+      --list)
+        [ -z "$S" ] || [ ! -f "$S/reverse" ] || awk -v s="$serial" '$1 == s { print "host-" s " " $2 " " $3 }' "$S/reverse"
+        ;;
+      --remove)
+        if [ -n "$S" ] && [ -f "$S/reverse" ]; then
+          awk -v s="$serial" -v t="$2" '!($1 == s && $2 == t)' "$S/reverse" >"$S/reverse.tmp" || true
+          mv "$S/reverse.tmp" "$S/reverse"
+        fi
+        ;;
+      *)
+        [ -z "$S" ] || printf '%s %s %s\n' "$serial" "$1" "$2" >>"$S/reverse"
+        ;;
+    esac
+    ;;
+  logcat)
+    need_device
+    printf '%s\n' "--------- beginning of main" \
+      "1700000001.100  1000  1000 I StubTag: first line" \
+      "1700000002.200  1000  1000 W StubTag: second line" \
+      "1700000003.300  1000  1000 E StubTag: third line"
+    ;;
+  emu)
+    need_device
+    case "${1:-}" in
+      kill)
+        if [ -n "$S" ] && [ -f "$S/devices" ]; then
+          awk -F'\t' -v s="$serial" '$1 != s' "$S/devices" >"$S/devices.tmp" || true
+          mv "$S/devices.tmp" "$S/devices"
+        fi
+        echo "OK: killing emulator, bye bye"
+        ;;
+      avd) field "$serial" 3 ;;
+      *)
+        echo "stub adb: unsupported emu command: $*" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "stub adb: unsupported command: $cmd" >&2
+    exit 1
+    ;;
+esac

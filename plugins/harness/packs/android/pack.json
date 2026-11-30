@@ -1,0 +1,15 @@
+{
+  "name": "android",
+  "detect": "test -f gradlew || ls *.gradle *.gradle.kts >/dev/null 2>&1",
+  "probes": [
+    {"id": "java", "command": "java -version 2>&1", "kind": "version"},
+    {"id": "gradle_wrapper", "command": "test -f gradlew", "kind": "bool"},
+    {"id": "android_sdk_root", "command": "for d in \"${ANDROID_SDK_ROOT:-}\" \"${ANDROID_HOME:-}\" \"$HOME/Library/Android/sdk\" \"$HOME/Android/Sdk\"; do if [ -n \"$d\" ] && [ -d \"$d\" ]; then exit 0; fi; done; exit 1", "kind": "bool"},
+    {"id": "build_tools", "command": "for d in \"${ANDROID_SDK_ROOT:-}\" \"${ANDROID_HOME:-}\" \"$HOME/Library/Android/sdk\" \"$HOME/Android/Sdk\"; do if [ -n \"$d\" ] && [ -d \"$d/build-tools\" ]; then ls \"$d/build-tools\" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1; exit 0; fi; done; exit 1", "kind": "version"},
+    {"id": "adb", "command": "command -v adb >/dev/null 2>&1", "kind": "bool"},
+    {"id": "emulator_binary", "command": "if command -v emulator >/dev/null 2>&1; then exit 0; fi; for d in \"${ANDROID_SDK_ROOT:-}\" \"${ANDROID_HOME:-}\" \"$HOME/Library/Android/sdk\" \"$HOME/Android/Sdk\"; do if [ -n \"$d\" ] && [ -x \"$d/emulator/emulator\" ]; then exit 0; fi; done; exit 1", "kind": "bool"},
+    {"id": "kvm", "command": "[ \"$(uname -s)\" = Linux ] && [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]", "kind": "bool"},
+    {"id": "binfmt_misc", "command": "[ \"$(uname -s)\" = Linux ] && [ -e /proc/sys/fs/binfmt_misc/status ]", "kind": "bool"},
+    {"id": "aapt2", "command": "[ \"$(uname -s)\" = Linux ] && command -v dpkg >/dev/null 2>&1 && dpkg -L aapt android-sdk-build-tools 2>/dev/null | grep aapt2 >/dev/null", "kind": "bool"}
+  ]
+}

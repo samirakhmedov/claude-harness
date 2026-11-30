@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Loopback driver (interface 1): devices are directories under $HARNESS_DRIVER_STATE_DIR/devices.
+# Needs no hardware, so CI can exercise the pool and the conformance suite everywhere.
+# Usage: driver <op> [args]. Ops: detect list attach release capacity boot install launch shot ui logs serve.
+# Exit codes: 0 ok, 1 op failed, 2 usage, 3 op not declared in driver.json, 10 unreachable, 11 timeout.
+# Environment:
+#   HARNESS_DRIVER_STATE_DIR      required for every op except detect (writable)
+#   HARNESS_LOOPBACK_DEVICES      devices present from the start (default 2: loop-1, loop-2)
+#   HARNESS_LOOPBACK_MAX          instance ceiling for boot and capacity (default 4)
+#   HARNESS_LOOPBACK_OFFLINE      space-separated ids reported offline (attach and device ops exit 10)
+#   HARNESS_LOOPBACK_BOOT_FAIL    "timeout": boot exits 11 without starting anything
+#   HARNESS_FAKE_NOW              integer epoch replacing the wall clock (log timestamps)
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness-testing/lib/portable.sh
+. "$here/../../lib/portable.sh"
+
+KNOWN_OPS="detect list attach release capacity boot install launch shot ui logs serve"
+
+die_usage() {
+  echo "loopback: $*" >&2
+  exit 2
+}
+
+is_uint() {
+  case "${1-}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+# declared_ops: prints the ops listed in this driver's driver.json, one per line.
+declared_ops() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for op in json.load(fh).get("ops", []):
+        print(op)
+' "$here/driver.json"
+}
+
+op="${1:-}"
+[ -n "$op" ] || die_usage "missing op"
+shift
+case " $KNOWN_OPS " in
+  *" $op "*) ;;
+  *) die_usage "unknown op: $op" ;;
+esac
+declared="$(declared_ops)"
+case "
+$declared
+" in
+  *"
+$op
+"*) ;;
+  *)
+    echo "loopback: op not declared in driver.json: $op" >&2
+    exit 3
+    ;;
+esac
+
+MAX="${HARNESS_LOOPBACK_MAX:-4}"
+COUNT="${HARNESS_LOOPBACK_DEVICES:-2}"
+is_uint "$MAX" || die_usage "HARNESS_LOOPBACK_MAX must be a non-negative integer"
+is_uint "$COUNT" || die_usage "HARNESS_LOOPBACK_DEVICES must be a non-negative integer"
+
+# need_no_args: ops without arguments reject anything left on the command line.
+need_no_args() {
+  [ $# -eq 0 ] || die_usage "$op takes no arguments (got: $1)"
+}
+
+if [ "$op" = detect ]; then
+  need_no_args "$@"
+  printf '%s\n' '{"usable":true,"reason":"loopback driver needs no hardware","version":"1","platforms":["any"]}'
+  exit 0
+fi
+
+STATE="${HARNESS_DRIVER_STATE_DIR:-}"
+[ -n "$STATE" ] || die_usage "HARNESS_DRIVER_STATE_DIR is not set"
+DEV="$STATE/devices"
+
+# ensure_devices: creates the initial devices once.
+ensure_devices() {
+  local i=1
+  [ ! -f "$DEV/.init" ] || return 0
+  mkdir -p "$DEV"
+  while [ "$i" -le "$COUNT" ]; do
+    mkdir -p "$DEV/loop-$i"
+    i=$((i + 1))
+  done
+  : >"$DEV/.init"
+}
+
+check_id() {
+  case "${1-}" in
+    '' | -* | *[!A-Za-z0-9._-]*) die_usage "bad device id: ${1-}" ;;
+  esac
+}
+
+is_offline() {
+  case " ${HARNESS_LOOPBACK_OFFLINE:-} " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# require_online <id>: exit 10 when the id is unknown or offline.
+require_online() {
+  if [ ! -d "$DEV/$1" ] || is_offline "$1"; then
+    echo "loopback: device unreachable: $1" >&2
+    exit 10
+  fi
+}
+
+count_devices() {
+  local n=0 d
+  for d in "$DEV"/*/; do
+    [ -d "$d" ] || continue
+    n=$((n + 1))
+  done
+  echo "$n"
+}
+
+ensure_devices
+
+case "$op" in
+  list)
+    need_no_args "$@"
+    for d in "$DEV"/*/; do
+      [ -d "$d" ] || continue
+      id="${d%/}"
+      id="${id##*/}"
+      state=online
+      if is_offline "$id"; then state=offline; fi
+      printf '%s\t%s\tLoopback device %s\n' "$id" "$state" "$id"
+    done
+    ;;
+  capacity)
+    need_no_args "$@"
+    have="$(count_devices)"
+    if [ "$have" -ge "$MAX" ]; then
+      echo 0
+    else
+      echo $((MAX - have))
+    fi
+    ;;
+  attach)
+    [ $# -eq 1 ] || die_usage "usage: attach <id>"
+    check_id "$1"
+    require_online "$1"
+    echo "$1"
+    ;;
+  boot)
+    spec=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --spec)
+          [ $# -ge 2 ] || die_usage "--spec needs a value"
+          spec="$2"
+          shift 2
+          ;;
+        *) die_usage "usage: boot [--spec S]" ;;
+      esac
+    done
+    if [ "${HARNESS_LOOPBACK_BOOT_FAIL:-}" = timeout ]; then
+      echo "loopback: boot timed out (simulated)" >&2
+      exit 11
+    fi
+    if [ "$(count_devices)" -ge "$MAX" ]; then
+      echo "loopback: no capacity left" >&2
+      exit 1
+    fi
+    n=1
+    while [ -d "$DEV/loop-$n" ]; do n=$((n + 1)); done
+    mkdir -p "$DEV/loop-$n"
+    printf '%s\n' "$spec" >"$DEV/loop-$n/booted"
+    h_epoch_now >"$DEV/loop-$n/since"
+    echo "loop-$n"
+    ;;
+  install)
+    [ $# -eq 2 ] || die_usage "usage: install <id> <artifact>"
+    check_id "$1"
+    [ -e "$2" ] || die_usage "artifact not found: $2"
+    require_online "$1"
+    printf '%s\n' "${2##*/}" >>"$DEV/$1/installed"
+    ;;
+  launch)
+    [ $# -ge 2 ] || die_usage "usage: launch <id> <target> [args...]"
+    check_id "$1"
+    require_online "$1"
+    printf '%s\n' "$2" >>"$DEV/$1/launched"
+    ;;
+  shot)
+    [ $# -ge 2 ] || die_usage "usage: shot <id> <outfile> [--width W]"
+    id="$1"
+    out="$2"
+    shift 2
+    if [ $# -gt 0 ]; then
+      [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: shot <id> <outfile> [--width W]"
+    fi
+    check_id "$id"
+    require_online "$id"
+    python3 -I -c '
+import struct, sys, zlib
+
+def chunk(tag, data):
+    body = tag + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+raw = b"\x00" + b"\x20\x40\x80"
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+with open(sys.argv[1], "wb") as fh:
+    fh.write(png)
+' "$out"
+    ;;
+  ui)
+    [ $# -eq 1 ] || die_usage "usage: ui <id>"
+    check_id "$1"
+    require_online "$1"
+    printf '<node class="loopback.Root" id="%s"><node class="loopback.Label" text="hello" click="false"/></node>\n' "$1"
+    ;;
+  logs)
+    [ $# -ge 1 ] || die_usage "usage: logs <id> [--since EPOCH]"
+    id="$1"
+    shift
+    since=0
+    if [ $# -gt 0 ]; then
+      [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: logs <id> [--since EPOCH]"
+      since="$2"
+    fi
+    check_id "$id"
+    require_online "$id"
+    now="$(h_epoch_now)"
+    k=2
+    while [ "$k" -ge 0 ]; do
+      ts=$((now - k))
+      if [ "$ts" -ge "$since" ]; then
+        printf '%s I loopback %s fixture log line %s\n' "$ts" "$id" "$((2 - k + 1))"
+      fi
+      k=$((k - 1))
+    done
+    ;;
+  serve)
+    [ $# -eq 2 ] || die_usage "usage: serve <id> <dir>"
+    check_id "$1"
+    [ -d "$2" ] || die_usage "not a directory: $2"
+    require_online "$1"
+    url="file://$(h_realpath "$2")"
+    printf '%s\n' "$url" >"$DEV/$1/serving"
+    echo "$url"
+    ;;
+  release)
+    [ $# -eq 1 ] || die_usage "usage: release <id>"
+    check_id "$1"
+    if [ -d "$DEV/$1" ]; then
+      rm -f "$DEV/$1/serving"
+      if [ -f "$DEV/$1/booted" ]; then
+        rm -rf "$DEV/$1"
+      fi
+    fi
+    ;;
+esac

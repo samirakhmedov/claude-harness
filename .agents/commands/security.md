@@ -1,6 +1,8 @@
 ---
 description: Passive security guard rules for agent prompts and subagents (secrets, privilege escalation, prompt injection).
 ---
+> DEPRECATED: use /harness:security. This legacy command is removed in the cutover wave.
+
 
 # Security Guards for AI Agent Prompts
 

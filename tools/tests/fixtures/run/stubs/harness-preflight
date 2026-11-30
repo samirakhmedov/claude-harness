@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake harness-preflight for tools/tests/test-run.sh: logs its arguments, refuses when STUB_PREFLIGHT_RC is set.
+printf '%s\n' "$*" >>"${STUB_PREFLIGHT_LOG:?}"
+if [ -n "${STUB_PREFLIGHT_RC:-}" ] && [ "$STUB_PREFLIGHT_RC" != 0 ]; then
+  echo "preflight stub refuses the stage" >&2
+  exit "$STUB_PREFLIGHT_RC"
+fi
+echo "HARNESS_ROOT=stub"
+exit 0

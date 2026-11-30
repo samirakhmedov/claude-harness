@@ -1,0 +1,8 @@
+{
+  "name": "android",
+  "interface": 1,
+  "description": "Android devices and emulators over adb: physical devices, running emulators and headless emulator start",
+  "platforms": ["darwin", "linux"],
+  "ops": ["detect", "list", "attach", "release", "capacity", "boot", "install", "launch", "shot", "ui", "logs", "serve"],
+  "needs": ["adb"]
+}

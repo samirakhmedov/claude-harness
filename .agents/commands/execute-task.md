@@ -4,6 +4,8 @@ allowed-tools: Read, Write, Edit, Bash, Agent, Grep, Glob
 argument-hint: <TASK_ID> [--max-parallel N] [--from-wave N] [--auto] [--verify-each-wave] [--unattended]
 model: sonnet
 ---
+> DEPRECATED: use /harness:build. This legacy command is removed in the cutover wave.
+
 
 # /execute-task
 

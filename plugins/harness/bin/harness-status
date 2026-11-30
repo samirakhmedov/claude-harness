@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# harness-status: read-only one-screen view over the tasks of a project. It writes nothing and
+# prints file content only as data (control characters stripped, lines truncated).
+set -euo pipefail
+#
+#   harness-status [--tasks-dir D] [--json]
+#
+# Per task (every <tasks-dir>/*/ that holds a state.json): id, top-level status, stage and step
+# (the "stage:" and "step:" lines of execution/unattended/RESUME.md), the first line of
+# execution/unattended/STATUS.md, heartbeat age (modification time of STATUS.md; flagged STALE
+# when the first line says STATE: RUNNING and the age exceeds HARNESS_STALE_MIN minutes, default
+# 20), parked items (non-empty lines of PARKED.md), unanswered inbox questions (harness-inbox
+# list, else a heading count of inbox/questions.md minus answers.md) and the NEEDS-OWNER marker.
+# After the tasks: the optional device pool block and the newest night-run report path.
+# Pool block: the lease tool named by HARNESS_LEASE_BIN, else <root>/../bin/harness-lease for a
+# root listed in <data dir>/drivers.d/*.path (data dir: HARNESS_HOME, else $HOME/.claude/harness).
+# Without such a tool it prints "pool: testing plugin not registered"; the core never needs it.
+# Tasks dir default: <harness-root>/.tasks. Night reports: <project>/.night/<date>/report.md.
+# Test hook: HARNESS_FAKE_NOW replaces the wall clock (see lib/portable.sh).
+# Exit codes: 0 ok (also with no tasks), 2 usage, python3 missing.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+if ! h_have python3; then
+  echo "harness-status: python3 is required" >&2
+  exit 2
+fi
+
+usage() {
+  echo "usage: harness-status [--tasks-dir D] [--json]" >&2
+}
+die() {
+  echo "harness-status: $*" >&2
+  exit 2
+}
+
+tasks_dir=""
+json=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tasks-dir)
+      [ $# -ge 2 ] || die "--tasks-dir needs a directory"
+      tasks_dir="$2"
+      shift 2
+      ;;
+    --json)
+      json=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+if [ -z "$tasks_dir" ]; then
+  root="$("$here/harness-root" 2>/dev/null)" || root="$PWD"
+  tasks_dir="$root/.tasks"
+fi
+
+now="$(h_epoch_now)"
+
+# One record per task: name, STATUS.md mtime (empty when absent), unanswered inbox questions.
+rec=""
+if [ -d "$tasks_dir" ]; then
+  for d in "$tasks_dir"/*/; do
+    [ -f "${d}state.json" ] || continue
+    d="${d%/}"
+    name="${d##*/}"
+    mt="$(h_mtime "$d/execution/unattended/STATUS.md" 2>/dev/null || true)"
+    open_q=0
+    if [ -f "$d/inbox/questions.md" ]; then
+      if [ -x "$here/harness-inbox" ]; then
+        open_q="$("$here/harness-inbox" list --task-dir "$d" 2>/dev/null | awk -F'\t' '$2 == "open" || $2 == "conflict" { c++ } END { print c + 0 }')" || open_q=0
+      else
+        nq="$(grep -c '^## ' "$d/inbox/questions.md" 2>/dev/null || true)"
+        na=0
+        if [ -f "$d/inbox/answers.md" ]; then
+          na="$(grep -c '^## ' "$d/inbox/answers.md" 2>/dev/null || true)"
+        fi
+        open_q=$((${nq:-0} - ${na:-0}))
+        if [ "$open_q" -lt 0 ]; then open_q=0; fi
+      fi
+    fi
+    rec="$rec$name	$mt	$open_q
+"
+  done
+fi
+
+# Optional pool block.
+pool_state="absent"
+pool_text=""
+lease="${HARNESS_LEASE_BIN:-}"
+if [ -z "$lease" ] || [ ! -x "$lease" ]; then
+  lease=""
+  data="${HARNESS_HOME:-${HOME:-/nonexistent}/.claude/harness}"
+  for f in "$data"/drivers.d/*.path; do
+    [ -f "$f" ] || continue
+    r=""
+    IFS= read -r r <"$f" || true
+    r="${r%$'\r'}"
+    if [ -n "$r" ] && [ -x "$r/../bin/harness-lease" ]; then
+      lease="$r/../bin/harness-lease"
+      break
+    fi
+  done
+fi
+if [ -n "$lease" ]; then
+  prc=0
+  pool_text="$(h_timeout 10 "$lease" board 2>&1)" || prc=$?
+  if [ "$prc" -eq 0 ]; then
+    pool_state="ok"
+  else
+    pool_state="error"
+    pool_text="lease board unavailable (exit $prc)"
+  fi
+fi
+
+HS_TASKS_DIR="$tasks_dir" HS_REC="$rec" HS_NOW="$now" HS_JSON="$json" \
+  HS_POOL_STATE="$pool_state" HS_POOL_TEXT="$pool_text" HS_STALE_MIN="${HARNESS_STALE_MIN:-20}" \
+  python3 -I - <<'PY'
+import glob
+import json
+import os
+import re
+
+env = os.environ
+tasks_dir = env["HS_TASKS_DIR"]
+now = int(env["HS_NOW"])
+as_json = env["HS_JSON"] == "1"
+stale_min = int(env["HS_STALE_MIN"]) if re.fullmatch(r"[0-9]+", env["HS_STALE_MIN"]) else 20
+project = os.path.dirname(os.path.abspath(tasks_dir))
+
+
+def clean(s, n=100):
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s).strip()
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+def read_lines(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().split("\n")
+    except OSError:
+        return None
+
+
+def resume_fields(path):
+    stage, step = "-", "-"
+    seen = set()
+    for line in read_lines(path) or []:
+        m = re.match(r"^[\s>*-]*(stage|step)(?: id)?\s*[:=]\s*(.+?)\s*$", line, re.I)
+        if not m:
+            continue
+        key = m.group(1).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        val = clean(m.group(2).strip("`"), 60) or "-"
+        if key == "stage":
+            stage = val
+        else:
+            step = val
+    return stage, step
+
+
+def age_text(sec):
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm" % (sec // 60)
+    return "%dh%02dm" % (sec // 3600, (sec % 3600) // 60)
+
+
+tasks = []
+for line in env["HS_REC"].split("\n"):
+    if not line:
+        continue
+    name, mt, open_q = line.split("\t")
+    d = os.path.join(tasks_dir, name)
+    ud = os.path.join(d, "execution", "unattended")
+    top = "-"
+    try:
+        with open(os.path.join(d, "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        top = clean(str(st.get("status", "-")), 30) if isinstance(st, dict) else "unreadable"
+    except (OSError, ValueError):
+        top = "unreadable"
+    stage, step = resume_fields(os.path.join(ud, "RESUME.md"))
+    sl = read_lines(os.path.join(ud, "STATUS.md"))
+    status_line = clean(sl[0]) if sl else ""
+    age = max(0, now - int(mt)) if mt else None
+    running = bool(re.match(r"STATE:\s*RUNNING\b", status_line))
+    stale = bool(running and age is not None and age > stale_min * 60)
+    pl = read_lines(os.path.join(ud, "PARKED.md")) or []
+    parked = len([x for x in pl if x.strip()])
+    tasks.append(
+        {
+            "id": name,
+            "status": top,
+            "stage": stage,
+            "step": step,
+            "status_line": status_line,
+            "heartbeat_age_s": age,
+            "stale": stale,
+            "parked": parked,
+            "inbox_open": int(open_q),
+            "needs_owner": os.path.exists(os.path.join(ud, "NEEDS-OWNER")),
+        }
+    )
+
+reports = sorted(glob.glob(os.path.join(project, ".night", "*", "report.md")))
+night = os.path.relpath(reports[-1], project) if reports else None
+
+ps = env["HS_POOL_STATE"]
+pool_text = env["HS_POOL_TEXT"].rstrip("\n")
+if as_json:
+    pool = {"registered": ps != "absent", "state": ps}
+    if ps != "absent":
+        pool["board"] = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", pool_text)
+    print(json.dumps({"tasks": tasks, "pool": pool, "night_report": night}, indent=2))
+else:
+    print("harness-status: %d task(s)" % len(tasks))
+    for t in tasks:
+        hb = "-" if t["heartbeat_age_s"] is None else age_text(t["heartbeat_age_s"])
+        flags = (" STALE" if t["stale"] else "") + (" NEEDS-OWNER" if t["needs_owner"] else "")
+        print(
+            "%s  status=%s  stage=%s  step=%s  hb=%s%s  parked=%d  inbox=%d"
+            % (t["id"], t["status"], t["stage"], t["step"], hb, flags, t["parked"], t["inbox_open"])
+        )
+        if t["status_line"]:
+            print("  " + t["status_line"])
+    if ps == "absent":
+        print("pool: testing plugin not registered")
+    else:
+        print("pool:")
+        for ln in pool_text.split("\n"):
+            print("  " + re.sub(r"[\x00-\x1f\x7f]", " ", ln))
+    print("night report: " + (night if night else "none"))
+PY
