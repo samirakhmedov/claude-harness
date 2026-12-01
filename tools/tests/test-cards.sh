@@ -407,6 +407,49 @@ t_assert_eq 4 "$(git -C "$P" log --merges --format=%s | grep -c "^Merge branch")
 t_assert_contains "$(report)" "LANE 1 started"
 t_assert_contains "$(report)" "LANE 2 started"
 t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released"
+t_assert_eq "PERMISSION_MODE=auto" "$(sed -n 3p "$P/stub.log")" "cards run in auto permission mode by default"
+
+# an idle lane waits while a card in flight may still make its dependants ready, instead of stopping
+newproj l9w
+addcard "$C1" "merge holdwait"
+HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$C2" "Card $C2" --deps "$C1" >/dev/null
+HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$C3" "Card $C3" --deps "$C1" >/dev/null
+loop --max-usd 10 --lanes 2
+t_assert_eq 0 "$RC" "waiting lanes exit: $OUT"
+t_assert_eq 3 "$(launches)" "three launches for three cards"
+t_assert_contains "$(report)" "WAIT lane"
+done_line="$(report | grep -n "^DONE $C1:" | head -n 1 | cut -d: -f1)"
+stop_line="$(report | grep -n "^STOP lane [0-9]*: no ready cards" | head -n 1 | cut -d: -f1)"
+t_assert_eq yes "$([ -n "$done_line" ] && [ -n "$stop_line" ] && [ "$done_line" -lt "$stop_line" ] && echo yes || echo no)" "no lane stopped before the dependency card was done"
+t_assert_eq 2 "$(report | grep -c "^STOP lane [0-9]*: no ready cards")" "both lanes stop once nothing is ready or in flight"
+t_assert_eq no "$(compgen -G "$(rundir)claims.*" >/dev/null && echo yes || echo no)" "claims and in-flight markers are cleaned up"
+
+# a failed card ends the wait: its dependants never become ready
+newproj l9x
+addcard "$C1" "fail holdwait"
+HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$C2" "Card $C2" --deps "$C1" >/dev/null
+loop --max-usd 10 --lanes 2
+t_assert_eq 1 "$(launches)" "only the failing card ran"
+t_assert_contains "$(report)" "WAIT lane"
+t_assert_eq 2 "$(report | grep -c "^STOP lane [0-9]*: no ready cards")" "both lanes stop after the failed card left flight"
+
+# an empty HARNESS_RUN_PERMISSION_MODE passes no mode, so the owner's settings decide
+newproj l9p
+addcard "$C1"
+XENV=(HARNESS_RUN_PERMISSION_MODE=)
+loop --max-usd 5
+t_assert_eq "PERMISSION_MODE=unset" "$(sed -n 3p "$P/stub.log")" "no --permission-mode with an empty setting"
+addcard "$C2"
+XENV=(HARNESS_RUN_PERMISSION_MODE=acceptEdits)
+loop --max-usd 5 --dry-run
+t_assert_contains "$OUT" "--permission-mode acceptEdits"
+XENV=()
+loop --max-usd 5 --dry-run
+t_assert_contains "$OUT" "PLAN permission mode: auto"
+XENV=(HARNESS_RUN_WAIT_S=0)
+loop --max-usd 5
+t_assert_eq 2 "$RC" "a zero wait is refused"
+XENV=()
 
 # --lane filters by board lane
 newproj l9b

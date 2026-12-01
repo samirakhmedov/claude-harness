@@ -6,10 +6,13 @@ set -euo pipefail
 # Words: merge (create the task, commit in its worktree, run harness-merge, mark the task done), bad (the
 # commit adds bad.txt, which the smoke command of the test rejects), fail (result event of an unclassified
 # failure, exit 1), nodone (ok result, no merge), parked (append to PARKED.md, ok result), limit, auth,
-# cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds).
+# cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds), holdwait (before
+# anything else, wait up to 10 seconds for a `WAIT lane` line in the night report, so another lane is
+# provably idle while this card is in flight).
 # A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
 # (an empty placeholder) still gets its worktree and state. Every launch logs a second line
-# `HARNESS_BOARD_DIR=<value or unset>` after the launch line.
+# `HARNESS_BOARD_DIR=<value or unset>` after the launch line and a third line
+# `PERMISSION_MODE=<value of --permission-mode or unset>`.
 log="${STUB_LOG:?}"
 
 if [ "${1:-}" = auth ]; then
@@ -18,20 +21,25 @@ if [ "${1:-}" = auth ]; then
 fi
 
 prompt=""
+perm="unset"
 prev=""
 for a in "$@"; do
   if [ "$prev" = -p ]; then prompt="$a"; fi
+  if [ "$prev" = --permission-mode ]; then perm="$a"; fi
   prev="$a"
 done
 id="${prompt#/harness:run-card }"
 id="${id%% *}"
-printf 'launch %s night=%s pid=%s\n' "$id" "${NIGHT_RUN:-}" "${HARNESS_NIGHT_PID:-}" >>"$log"
-printf 'HARNESS_BOARD_DIR=%s\n' "${HARNESS_BOARD_DIR-unset}" >>"$log"
+{
+  printf 'launch %s night=%s pid=%s\n' "$id" "${NIGHT_RUN:-}" "${HARNESS_NIGHT_PID:-}"
+  printf 'HARNESS_BOARD_DIR=%s\n' "${HARNESS_BOARD_DIR-unset}"
+  printf 'PERMISSION_MODE=%s\n' "$perm"
+} >>"$log"
 
 words="merge"
 if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
 cost=0.25
-merge=no bad=no fail=no parked=no limit=no auth=no advance=0
+merge=no bad=no fail=no parked=no limit=no auth=no advance=0 holdwait=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -43,6 +51,7 @@ for w in $words; do
     auth) auth=yes ;;
     cost=*) cost="${w#cost=}" ;;
     advance=*) advance="${w#advance=}" ;;
+    holdwait) holdwait=yes ;;
   esac
 done
 
@@ -57,6 +66,14 @@ fi
 echo "$init"
 root="${STUB_ROOT:?}"
 td="$root/.tasks/$id"
+
+if [ "$holdwait" = yes ]; then
+  n=0
+  until grep -qs 'WAIT lane' "$root"/.night/*/report.md || [ "$n" -ge 200 ]; do
+    /bin/sleep 0.05
+    n=$((n + 1))
+  done
+fi
 
 if [ "$limit" = yes ]; then
   emit_result error_during_execution true "You've hit your session limit · resets 3pm"
