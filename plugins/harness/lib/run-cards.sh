@@ -23,17 +23,21 @@ set -euo pipefail
 # (merge.to) is smoke-tested under the merge lock (the card ran harness-merge with NIGHT_RUN=1, which kept
 # the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
 # A card that failed is moved to `blocked` with the cause, so it is not retried by the next run on its own.
-# Stops: window over (--until), no ready cards, USD cap (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over
-# every lane), usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards,
-# a STOP file. Fail closed: a real run needs a cap or --allow-unbudgeted.
+# Stops: window over (--until), no ready cards while no other lane has a card in flight (an idle lane waits
+# HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready), USD cap
+# (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over every lane), usage limit, authentication expiry,
+# 2 consecutive failed cards per lane, smoke red, max cards, a STOP file. Fail closed: a real run needs a cap
+# or --allow-unbudgeted.
+# Card sessions run with --permission-prompts none, so nobody can approve a prompt; the permission mode is
+# HARNESS_RUN_PERMISSION_MODE, default auto (an empty value passes no mode and the owner's settings decide).
 # Exit codes: 0 finished (window, no ready cards, max cards, STOP), 1 stopped on failure (failed cards,
 # smoke red, USD cap, lane busy), 2 usage, 20 usage limit, 21 authentication expired.
 #
 # Environment: HARNESS_PROJECT_ROOT, HARNESS_SMOKE_CMD (run in the project root after every merge; unset
 # means the smoke run is skipped and the report says so), HARNESS_SMOKE_TIMEOUT_S (1800), HARNESS_PUSH=1 (push
 # main after a green smoke run; never otherwise), HARNESS_CARD_TIMEOUT_S (21600, 0 = none), HARNESS_RUN_POLL_S,
-# HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE,
-# HARNESS_RUN_CLOCK_FILE (test clock), HARNESS_MAX_USD_PER_RUN.
+# HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE
+# (auto), HARNESS_RUN_WAIT_S (30), HARNESS_RUN_CLOCK_FILE (test clock), HARNESS_MAX_USD_PER_RUN.
 
 CARDS_SELF="${BASH_SOURCE[0]}"
 CARDS_HERE="${CARDS_SELF%/*}"
@@ -127,12 +131,15 @@ cards_parse() {
   RESULT_GRACE="${HARNESS_RUN_RESULT_GRACE_S:-20}"
   CARD_TIMEOUT="${HARNESS_CARD_TIMEOUT_S:-21600}"
   SMOKE_TIMEOUT="${HARNESS_SMOKE_TIMEOUT_S:-1800}"
+  WAIT_S="${HARNESS_RUN_WAIT_S:-30}"
   local v
-  for v in "$POLL_S" "$STUCK_MINUTES" "$KILL_GRACE" "$RESULT_GRACE" "$CARD_TIMEOUT" "$SMOKE_TIMEOUT"; do
+  for v in "$POLL_S" "$STUCK_MINUTES" "$KILL_GRACE" "$RESULT_GRACE" "$CARD_TIMEOUT" "$SMOKE_TIMEOUT" "$WAIT_S"; do
     case "$v" in '' | *[!0-9]*) cards_die "a HARNESS_* timing setting is not a whole number" ;; esac
   done
   [ "$POLL_S" -gt 0 ] || cards_die "HARNESS_RUN_POLL_S must be positive"
-  PERM_MODE="${HARNESS_RUN_PERMISSION_MODE:-}"
+  [ "$WAIT_S" -gt 0 ] || cards_die "HARNESS_RUN_WAIT_S must be positive"
+  # unset means auto; set but empty means no --permission-mode at all (the owner's settings decide)
+  PERM_MODE="${HARNESS_RUN_PERMISSION_MODE-auto}"
   case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) cards_die "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
   BOARD=("$PBIN/harness-board")
   BOARD_ABS=""
@@ -259,7 +266,12 @@ cards_dry_run() {
   echo "PLAN rollback tag: night-start-$(printf '%s' "$day" | tr -d -) (created at the start of a real run when absent)"
   echo "PLAN smoke: ${HARNESS_SMOKE_CMD:-none (the report will say the smoke run was skipped)}"
   if [ "${HARNESS_PUSH:-}" = 1 ]; then echo "PLAN push: main is pushed after a green smoke run"; else echo "PLAN push: never (set HARNESS_PUSH=1 to allow it)"; fi
-  echo "PLAN stops: window over, no ready cards, USD cap, usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards, STOP file"
+  if [ -n "$PERM_MODE" ]; then
+    echo "PLAN permission mode: $PERM_MODE"
+  else
+    echo "PLAN permission mode: none passed (the settings of the owner decide)"
+  fi
+  echo "PLAN stops: window over, no ready cards and none in flight (idle lanes wait ${WAIT_S}s between picks), USD cap, usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards, STOP file"
   limit="${OPT_MAX_CARDS:-5}"
   shown=0
   while IFS= read -r id; do
@@ -274,7 +286,7 @@ cards_dry_run() {
     stage=prepare
     if [ "$st" = planned ]; then stage=build; fi
     echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT"
-    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL"
+    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL${PERM_MODE:+ --permission-mode $PERM_MODE}"
   done <<EOF
 $(list_candidates)
 EOF
@@ -288,6 +300,21 @@ EOF
 claim() { # ID
   mkdir "$CLAIMS/$1" 2>/dev/null || return 1
   printf '%s\n' "$1" >>"$RUN_DIR/cards.txt"
+  # marked in flight under the pick lock, so an idle lane never sees the card neither ready nor in flight
+  : >"$INFLIGHT/$1"
+}
+
+# In-flight markers: one empty file per card a lane is working on. An idle lane keeps waiting while any
+# exists, because a running card may still make its dependants ready.
+inflight_clear() { # ID
+  rm -f "$INFLIGHT/$1"
+}
+inflight_any() {
+  local f
+  for f in "$INFLIGHT"/*; do
+    if [ -e "$f" ]; then return 0; fi
+  done
+  return 1
 }
 
 reject_once() { # ID
@@ -600,10 +627,10 @@ lane_stop() { # REASON RC GLOBAL
 }
 
 run_lane() {
-  local id n total prc
+  local id n total prc waiting=no
   CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
-  STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0
-  trap 'unlock_merge' EXIT
+  STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD=""
+  trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; unlock_merge' EXIT
   report "LANE $LANE_NO started"
   while true; do
     if [ -e "$RUN_DIR/STOP" ]; then lane_stop "STOP file present" 0 yes; break; fi
@@ -629,10 +656,23 @@ run_lane() {
     prc=0
     id="$(pick_card)" || prc=$?
     h_lock_release "$RUN_DIR/pick.lock"
-    if [ "$prc" != 0 ]; then lane_stop "no ready cards" 0 no; break; fi
+    if [ "$prc" != 0 ]; then
+      if inflight_any; then
+        if [ "$waiting" = no ]; then report "WAIT lane $LANE_NO: no ready cards, waiting for the cards in flight"; fi
+        waiting=yes
+        sleep "$WAIT_S"
+        continue
+      fi
+      lane_stop "no ready cards" 0 no
+      break
+    fi
+    waiting=no
+    CUR_CARD="$id"
     report "CARD $id taken by lane $LANE_NO"
     STOP_NOW=""
     process_card "$id"
+    inflight_clear "$id"
+    CUR_CARD=""
     if [ -n "$STOP_NOW" ]; then lane_stop "$STOP_NOW" "$STOP_RC" "$STOP_GLOBAL"; break; fi
   done
   report "LANE $LANE_NO ended: done=$DONE_COUNT failed=$FAILED_COUNT blocked=$BLOCKED_COUNT smoke_red=$SMOKE_RED"
@@ -733,6 +773,8 @@ cards_main() {
   for i in "$CLAIMS"/*; do
     if [ -d "$i" ]; then rmdir "$i" 2>/dev/null || true; fi
   done
+  rm -f "$INFLIGHT"/* 2>/dev/null || true
+  rmdir "$INFLIGHT" 2>/dev/null || true
   rmdir "$CLAIMS" 2>/dev/null || true
   rm -f "$RUN_DIR/STOPPED"
   report "RUN end $(rc_utc_now): cards taken=$(if [ -s "$RUN_DIR/cards.txt" ]; then wc -l <"$RUN_DIR/cards.txt" | tr -d ' '; else echo 0; fi) done=$(if [ -s "$RUN_DIR/done.txt" ]; then wc -l <"$RUN_DIR/done.txt" | tr -d ' '; else echo 0; fi) spent_usd=$(spent_total) exit=$worst"
@@ -755,7 +797,8 @@ cards_lane_setup() {
   TASK_ID=night
   REPORT="$RUN_DIR/report.md"
   CLAIMS="${HARNESS_CARDS_CLAIMS:-${CLAIMS:-$RUN_DIR/claims}}"
-  mkdir -p "$CLAIMS"
+  INFLIGHT="$CLAIMS/.inflight"
+  mkdir -p "$CLAIMS" "$INFLIGHT"
 }
 
 # run_cards ARGS...: the entry point; harness-run passes its original arguments.
