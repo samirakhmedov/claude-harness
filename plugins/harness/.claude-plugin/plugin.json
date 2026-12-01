@@ -1,6 +1,6 @@
 {
   "name": "harness",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Core workflow harness: staged task flow, capability doctor, ledger and guards",
   "author": {
     "name": "Samir Akhmedov"
