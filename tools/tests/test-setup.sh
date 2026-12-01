@@ -249,7 +249,7 @@ rc=0
 out="$(hsx FAKE_GIT_LOG="$glog" -- verify --net --plugin-root "$PLUGIN" --project-root "$P" 2>&1)" || rc=$?
 t_assert_eq "0" "$rc" "verify --net passes with a reachable remote"
 t_assert_contains "$out" "PASS git-access" "git access row"
-t_assert_contains "$out" "PASS plugin-version: 0.1.0" "installed version printed"
+t_assert_contains "$out" "PASS plugin-version: 0.2.0" "installed version printed"
 t_assert_contains "$out" "gh auth login" "owner command printed"
 t_assert_contains "$out" "gh auth setup-git" "owner command printed"
 t_assert_not_contains "$out" "SECRET" "git output is suppressed"
