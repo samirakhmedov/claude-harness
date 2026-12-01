@@ -1,0 +1,392 @@
+{
+  "schema": 1,
+  "project": "ABC-001-shop",
+  "modules": [
+    {
+      "id": "core",
+      "title": "Core",
+      "deps": []
+    },
+    {
+      "id": "api",
+      "title": "API",
+      "deps": [
+        "core"
+      ]
+    },
+    {
+      "id": "ui",
+      "title": "UI",
+      "deps": [
+        "core",
+        "api"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "d1",
+      "title": "Pick the theme",
+      "status": "open",
+      "inbox_id": "ABC-001-shop-d1-Q1"
+    }
+  ],
+  "cards": [
+    {
+      "id": "scaffold",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Scaffold the repository",
+      "goal": "Create the package manifest and the entry point so that the repository builds.",
+      "acceptance": [
+        "The package manifest exists and lists the build script",
+        "The entry point compiles"
+      ],
+      "deps": [],
+      "areas": [
+        "package.json",
+        "src/index.ts"
+      ],
+      "needs": [
+        "cli:node@20",
+        "cli:git"
+      ],
+      "spec_refs": [
+        "FR-1"
+      ],
+      "size": "S"
+    },
+    {
+      "id": "ci",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Add the CI workflow",
+      "goal": "Add a continuous integration workflow that builds and tests the repository.",
+      "acceptance": [
+        "The workflow runs the build and the tests"
+      ],
+      "deps": [
+        "scaffold"
+      ],
+      "areas": [
+        ".github/workflows/**"
+      ],
+      "needs": [
+        "cli:git",
+        "env:HARNESS_FIXTURE_TOKEN"
+      ],
+      "spec_refs": [
+        "FR-1"
+      ],
+      "size": "S"
+    },
+    {
+      "id": "test-harness",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Add the test harness",
+      "goal": "Add shared test helpers and the test script entry in the manifest.",
+      "acceptance": [
+        "Helpers can be imported by every test file",
+        "The test script runs an example test"
+      ],
+      "deps": [
+        "scaffold"
+      ],
+      "areas": [
+        "tests/helpers/**",
+        "package.json"
+      ],
+      "needs": [
+        "cli:node@20",
+        "cli:bash"
+      ],
+      "spec_refs": [
+        "FR-1"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "config",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Add the typed configuration",
+      "goal": "Load the configuration from one typed module with defaults.",
+      "acceptance": [
+        "The default configuration loads without a file",
+        "An invalid value is rejected with a clear message"
+      ],
+      "deps": [
+        "scaffold"
+      ],
+      "areas": [
+        "src/config/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-2",
+        "sec:4"
+      ],
+      "size": "S"
+    },
+    {
+      "id": "logging",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Add structured logging",
+      "goal": "Write structured log lines with a level and a timestamp.",
+      "acceptance": [
+        "A log call writes one line with the level"
+      ],
+      "deps": [
+        "scaffold"
+      ],
+      "areas": [
+        "src/log/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-2"
+      ],
+      "size": "S"
+    },
+    {
+      "id": "data-model",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Define the data model",
+      "goal": "Define the catalogue entry type and its ordering rule.",
+      "acceptance": [
+        "The entry type is exported",
+        "Two entries are ordered by the documented rule"
+      ],
+      "deps": [
+        "config"
+      ],
+      "areas": [
+        "src/model/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-3"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "api-router",
+      "lane": "api",
+      "module": "api",
+      "type": "task",
+      "title": "Add the API router",
+      "goal": "Add the router that maps routes to handlers.",
+      "acceptance": [
+        "A known route reaches its handler",
+        "An unknown route returns a typed not-found result"
+      ],
+      "deps": [
+        "data-model",
+        "test-harness"
+      ],
+      "areas": [
+        "src/api/router.ts"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-4"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "api-users",
+      "lane": "api",
+      "module": "api",
+      "type": "task",
+      "title": "Add the users endpoints",
+      "goal": "Add the user list and user detail handlers and register them in the router.",
+      "acceptance": [
+        "The user list returns the stored users"
+      ],
+      "deps": [
+        "api-router"
+      ],
+      "areas": [
+        "src/api/users/**",
+        "src/api/router.ts"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-4"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "api-auth",
+      "lane": "api",
+      "module": "api",
+      "type": "task",
+      "title": "Add the authentication endpoints",
+      "goal": "Add login and logout handlers and register them in the router.",
+      "acceptance": [
+        "A valid login returns a session token",
+        "An invalid login is refused"
+      ],
+      "deps": [
+        "api-users"
+      ],
+      "areas": [
+        "src/api/auth/**",
+        "src/api/router.ts"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-4"
+      ],
+      "size": "L"
+    },
+    {
+      "id": "api-errors",
+      "lane": "api",
+      "module": "api",
+      "type": "task",
+      "title": "Add the shared error type",
+      "goal": "Add one error type and the mapping from errors to typed results.",
+      "acceptance": [
+        "Every handler error maps to a typed result"
+      ],
+      "deps": [
+        "api-router"
+      ],
+      "areas": [
+        "src/api/errors/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-4"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "ui-shell",
+      "lane": "ui",
+      "module": "ui",
+      "type": "task",
+      "title": "Add the UI shell",
+      "goal": "Add the page frame with navigation and a content area.",
+      "acceptance": [
+        "The shell renders the navigation",
+        "The shell has a test"
+      ],
+      "deps": [
+        "scaffold",
+        "test-harness"
+      ],
+      "areas": [
+        "src/ui/shell/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-5"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "ui-login",
+      "lane": "ui",
+      "module": "ui",
+      "type": "task",
+      "title": "Add the login page",
+      "goal": "Add the login form that calls the authentication endpoints.",
+      "acceptance": [
+        "A valid login opens the users page",
+        "An invalid login shows an error"
+      ],
+      "deps": [
+        "ui-shell",
+        "api-auth"
+      ],
+      "areas": [
+        "src/ui/login/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-5"
+      ],
+      "size": "L"
+    },
+    {
+      "id": "ui-users",
+      "lane": "ui",
+      "module": "ui",
+      "type": "task",
+      "title": "Add the users page",
+      "goal": "Add the page that lists users from the API.",
+      "acceptance": [
+        "The page lists the users returned by the API"
+      ],
+      "deps": [
+        "ui-shell",
+        "api-users"
+      ],
+      "areas": [
+        "src/ui/users/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-5"
+      ],
+      "size": "M"
+    },
+    {
+      "id": "ui-theme",
+      "lane": "ui",
+      "module": "ui",
+      "type": "task",
+      "title": "Add the theme",
+      "goal": "Add colour and spacing tokens used by the shell.",
+      "acceptance": [
+        "The tokens are exported"
+      ],
+      "deps": [
+        "ui-shell",
+        "d1"
+      ],
+      "areas": [
+        "src/ui/theme/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "FR-5"
+      ],
+      "size": "S"
+    },
+    {
+      "id": "docs",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Write the documentation",
+      "goal": "Write the user and developer documentation for the finished shop.",
+      "acceptance": [
+        "The documentation covers setup and usage"
+      ],
+      "deps": [
+        "api-auth",
+        "ui-login"
+      ],
+      "areas": [
+        "docs/**"
+      ],
+      "needs": [],
+      "spec_refs": [
+        "NFR-1"
+      ],
+      "size": "S"
+    }
+  ]
+}

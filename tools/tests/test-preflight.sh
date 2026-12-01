@@ -328,4 +328,65 @@ RC=0
 (cd "$work/mark" && pfenv "$BASH_BIN" "$PF" --hook --plugin-root "$PR" <"$work/with-cwd.json" >/dev/null 2>&1) || RC=$?
 t_assert_eq 0 "$RC" "hook: the payload cwd selects the project"
 
+# ---- project stages: decompose, sweep and launch are accepted and checked against the ladder
+mkproj() { # id jq-filter [files...]: a project-profile task derived from the build fixture, with the given files
+  local id="$1" filter="$2" f
+  shift 2
+  derive ABC-001-fixture-task "$id" ".status = \"planning\" | .profile = \"project\" | $filter"
+  mkwt "$id"
+  for f in "$@"; do
+    mkdir -p "$(dirname "$PROJ/.tasks/$id/$f")"
+    printf 'fixture\n' >"$PROJ/.tasks/$id/$f"
+  done
+}
+DONE='{"status": "done"}'
+LINT="{\"decompose.lint\": $DONE}"
+READY="{\"decompose.lint\": $DONE, \"sweep.readiness\": $DONE}"
+
+mkproj ABC-120-decompose-ok ".phases = {\"flow_spec\": $DONE} | .steps = {}" features.json
+run --stage decompose --task ABC-120-decompose-ok --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "stage decompose passes once the spec phase is done"
+t_assert_not_contains "$OUT" "unknown stage" "decompose is a known stage"
+mkproj ABC-121-decompose-no-spec '.phases = {} | .steps = {}' features.json
+run --stage decompose --task ABC-121-decompose-no-spec --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "stage decompose without the spec phase exits 12"
+t_assert_contains "$OUT" "phase flow_spec" "decompose names the missing phase"
+
+mkproj ABC-122-sweep-ok ".phases = {\"flow_decompose\": $DONE} | .steps = $LINT" plan/decomposition.json
+run --stage sweep --task ABC-122-sweep-ok --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "stage sweep passes once the decompose phase and its ledger are done"
+t_assert_not_contains "$OUT" "unknown stage" "sweep is a known stage"
+mkproj ABC-123-sweep-no-phase '.phases = {} | .steps = {}' plan/decomposition.json
+run --stage sweep --task ABC-123-sweep-no-phase --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "stage sweep without the decompose phase exits 12"
+t_assert_contains "$OUT" "phase flow_decompose" "sweep names the missing phase"
+mkproj ABC-124-sweep-no-ledger ".phases = {\"flow_decompose\": $DONE} | .steps = {}" plan/decomposition.json
+run --stage sweep --task ABC-124-sweep-no-ledger --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "stage sweep with an incomplete decompose ledger exits 12"
+t_assert_contains "$OUT" "AUDIT-MISSING decompose.lint" "sweep names the missing ledger step"
+
+mkproj ABC-125-launch-ok ".phases = {\"flow_sweep\": $DONE} | .steps = $READY" plan/access.md
+run --stage launch --task ABC-125-launch-ok --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "stage launch passes once the sweep phase and the ledger are done"
+t_assert_not_contains "$OUT" "unknown stage" "launch is a known stage"
+mkproj ABC-126-launch-no-phase ".phases = {} | .steps = $READY" plan/access.md
+run --stage launch --task ABC-126-launch-no-phase --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "stage launch without the sweep phase exits 12"
+t_assert_contains "$OUT" "phase flow_sweep" "launch names the missing phase"
+
+run --stage bogus --task ABC-120-decompose-ok --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 2 "$RC" "an unknown stage exits 2"
+t_assert_contains "$OUT" "unknown stage" "the unknown stage message is printed"
+
+# ---- placeholder directory (as harness-state alloc creates it) is tolerated everywhere
+mkdir "$PROJ/.tasks/ABC-102-placeholder"
+CHK="$(cd "$work/mark" && pfenv "$STATE" check --tasks-dir "$PROJ/.tasks" 2>&1 || true)"
+t_assert_not_contains "$CHK" "ABC-102-placeholder" "state check skips a directory without state.json"
+STAT="$(cd "$work/mark" && pfenv "$BASH_BIN" "$root/plugins/harness/bin/harness-status" --tasks-dir "$PROJ/.tasks" 2>&1 || true)"
+t_assert_not_contains "$STAT" "ABC-102-placeholder" "status does not list a directory without state.json"
+t_assert_eq no "$([ -e "$PROJ/.tasks/ABC-102-placeholder/state.json" ] && echo yes || echo no)" "the placeholder holds no state.json yet"
+run --stage prepare --task ABC-102-placeholder --ensure-isolation --plugin-root "$PR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "prepare --ensure-isolation fills an empty task directory"
+t_assert_eq yes "$([ -f "$PROJ/.tasks/ABC-102-placeholder/state.json" ] && echo yes || echo no)" "state.json created in the placeholder"
+
 t_summary

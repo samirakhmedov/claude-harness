@@ -35,7 +35,7 @@ ARGS = sys.argv[2:]
 LEGACY_ROWS = 32
 PREFLIGHT_MODES = ("inject+hook", "hook+driver", "driver-only")
 COND_KEYS = ("isolation", "driver_usable")
-STAGE_WORDS = ("prepare", "research", "spec", "plan", "build", "release")
+STAGE_WORDS = ("prepare", "research", "spec", "decompose", "sweep", "launch", "plan", "build", "release")
 TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_/.-])(" + "|".join(STAGE_WORDS) + r")\.([a-z][a-z0-9.-]*)"
 )

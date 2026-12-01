@@ -1,0 +1,8 @@
+[
+  {"id": "FR-1", "description": "Repository scaffold and tooling", "steps": ["install the scaffold", "run the build"], "passes": false},
+  {"id": "FR-2", "description": "Configuration and logging", "steps": ["start the process", "read the configuration"], "passes": false},
+  {"id": "FR-3", "description": "Catalogue ordering by pineapple weight", "steps": ["list two entries", "compare the order"], "passes": false},
+  {"id": "FR-4", "description": "API surface", "steps": ["call a known route", "check the typed result"], "passes": false},
+  {"id": "FR-5", "description": "Browser interface", "steps": ["open the login page", "check the shell"], "passes": false},
+  {"id": "NFR-1", "description": "Documentation", "steps": ["generate the documentation", "check the links"], "passes": false}
+]

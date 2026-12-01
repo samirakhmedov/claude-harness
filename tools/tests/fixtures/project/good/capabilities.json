@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "measured_utc": "2026-12-01T10:00:00Z",
+  "host_id": "fixture-host",
+  "profile": "host",
+  "os": "darwin",
+  "os_version": "27.2.0",
+  "arch": "arm64",
+  "shell": {"bash_version": "3.2.57"},
+  "tools": {
+    "bash": {"present": true, "path": "/bin/bash", "version": "3.2.57"},
+    "git": {"present": true, "path": "/usr/bin/git", "version": "2.54.0"},
+    "node": {"present": true, "path": "/usr/local/bin/node", "version": "20.11.0"}
+  },
+  "capabilities": {
+    "docker_daemon": false,
+    "network_github": true,
+    "git_ssh_github": true,
+    "loopback_ephemeral": true
+  },
+  "claude": {"version": "2.1.322", "plugin_version": "0.1.0"},
+  "drivers": {
+    "web": {"usable": true, "reason": "fixture", "platforms": ["darwin", "linux"], "version": "1"}
+  },
+  "packs": {},
+  "ttl_seconds": 86400
+}

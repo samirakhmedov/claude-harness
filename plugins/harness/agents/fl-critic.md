@@ -1,6 +1,6 @@
 ---
 name: fl-critic
-description: Flow stage critic - reviews the artefacts of one flow stage (research, spec, build, release) against a rubric, tries to falsify the top claims with real commands, and writes critique/<stage>.md with Verdict PASS or FAIL and concrete file-level revisions. Used by the critic gate of every flow stage command.
+description: Flow stage critic - reviews the artefacts of one flow stage (research, spec, decompose, build, release) against a rubric, tries to falsify the top claims with real commands, and writes critique/<stage>.md with Verdict PASS or FAIL and concrete file-level revisions. Used by the critic gate of every flow stage command.
 tools: Read, Write, Edit, Bash, Grep, Glob
 model: opus
 ---
@@ -16,7 +16,7 @@ Shared contracts (language, task layout, fragments, flow stages) live in `${CLAU
 ## Inputs the caller will hand you
 
 - `task_dir` - absolute path to `<project_root>/.tasks/<task-id>/`
-- `stage` - one of `research`, `spec`, `build`, `release`
+- `stage` - one of `research`, `spec`, `decompose`, `build`, `release`
 - `rubric_path` - absolute path to the rubric for this stage (`${CLAUDE_PLUGIN_ROOT}/docs/rubrics/<stage>.md`)
 - `artefact_paths` - list of absolute paths of the artefacts to review
 - `iteration` - critique round, including this one

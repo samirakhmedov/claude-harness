@@ -347,4 +347,43 @@ t_assert_eq 2 "$RC" "no command is a usage error"
 run "$S" frobnicate
 t_assert_eq 2 "$RC" "unknown command is a usage error"
 
+# ---- project profile: stage ids, phase transitions and project keys on the shipped ladder
+d="$(new_task proj)"
+for pair in decompose.decomposer:decompose decompose.lint:decompose decompose.coverage:decompose \
+  decompose.critic:decompose sweep.questions:sweep sweep.access:sweep sweep.readiness:sweep \
+  launch.approve:launch launch.materialize:launch launch.line:launch; do
+  run "$S" step "$d" "${pair%%:*}" done --stage "${pair##*:}"
+  t_assert_eq 0 "$RC" "project step ${pair%%:*} accepted at its stage"
+  t_assert_eq done "$("$S" get "$d" "steps.${pair%%:*}.status")" "project step ${pair%%:*} recorded"
+done
+run "$S" step "$d" decompose.lint done --stage sweep
+t_assert_eq 4 "$RC" "project step refused with a wrong stage"
+run "$S" step "$d" sweep.access done --stage launch
+t_assert_eq 4 "$RC" "sweep step refused at launch"
+run "$S" step "$d" launch.line skipped --reason r --stage launch
+t_assert_eq 4 "$RC" "project step with skippable no refused"
+for ph in flow_decompose:decompose flow_sweep:sweep flow_launch:launch; do
+  key="phases.${ph%%:*}.status"
+  stg="${ph##*:}"
+  run "$S" set "$d" "$key=in_progress" --stage "$stg"
+  t_assert_eq 0 "$RC" "$key null to in_progress"
+  run "$S" set "$d" "$key=failed" --stage "$stg"
+  t_assert_eq 0 "$RC" "$key in_progress to failed"
+  run "$S" set "$d" "$key=in_progress" --stage "$stg"
+  t_assert_eq 0 "$RC" "$key failed to in_progress"
+  run "$S" set "$d" "$key=done" --stage "$stg"
+  t_assert_eq 0 "$RC" "$key in_progress to done"
+done
+run "$S" set "$d" phases.flow_launch.status=in_progress --stage launch
+t_assert_eq 4 "$RC" "done back to in_progress refused"
+run "$S" set "$d" phases.flow_nothing.status=in_progress --stage launch
+t_assert_eq 4 "$RC" "status key without a transitions table refused"
+t_assert_eq planning "$("$S" get "$d" status)" "top-level status stays planning after flow_launch done"
+run "$S" set "$d" project.board_dir=board project.lane_prefix=PRJ project.max_cards=40 project.cards_total=12
+t_assert_eq 0 "$RC" "project keys accepted without a stage"
+t_assert_eq board "$("$S" get "$d" project.board_dir)" "project.board_dir stored"
+t_assert_eq PRJ "$("$S" get "$d" project.lane_prefix)" "project.lane_prefix stored"
+t_assert_eq 40 "$("$S" get "$d" project.max_cards)" "project.max_cards stored"
+t_assert_eq 12 "$("$S" get "$d" project.cards_total)" "project.cards_total stored"
+
 t_summary

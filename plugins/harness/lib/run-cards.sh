@@ -72,7 +72,7 @@ CARD_ID_RE='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
 # ---------------------------------------------------------------- options
 
 OPT_UNTIL="" OPT_LANE="" OPT_LANES=1 OPT_MAX_CARDS="" OPT_MAX_USD="" OPT_UNBUDGETED=no OPT_DRY=no
-OPT_PLUGIN_ROOT="" OPT_PLUGIN_DIR="" OPT_MODEL=sonnet OPT_BOARD_DIR=""
+OPT_PLUGIN_ROOT="" OPT_PLUGIN_DIR="" OPT_MODEL=sonnet OPT_BOARD_DIR="" BOARD_ABS=""
 
 cards_parse() {
   while [ $# -gt 0 ]; do
@@ -135,7 +135,12 @@ cards_parse() {
   PERM_MODE="${HARNESS_RUN_PERMISSION_MODE:-}"
   case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) cards_die "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
   BOARD=("$PBIN/harness-board")
-  if [ -n "$OPT_BOARD_DIR" ]; then BOARD[${#BOARD[@]}]=--board-dir; BOARD[${#BOARD[@]}]="$OPT_BOARD_DIR"; fi
+  BOARD_ABS=""
+  if [ -n "$OPT_BOARD_DIR" ]; then
+    BOARD[${#BOARD[@]}]=--board-dir
+    BOARD[${#BOARD[@]}]="$OPT_BOARD_DIR"
+    BOARD_ABS="$(cd "$OPT_BOARD_DIR" 2>/dev/null && pwd -P)" || cards_die "--board-dir is not a directory"
+  fi
 }
 
 # ---------------------------------------------------------------- board helpers
@@ -147,9 +152,13 @@ board_status() {
 # list_candidates: ready cards, one per line. The board's own choice first (it may be an invalid id, the
 # caller checks), then the other ready cards in id order, so lanes never need the same card.
 list_candidates() {
-  local first rc=0 listing line lane id st deps d ok dst
+  local first rc=0 listing line lane id st deps d ok dst shown ctype
   first="$("${BOARD[@]}" next ${OPT_LANE:+"$OPT_LANE"} 2>/dev/null)" || rc=$?
-  if [ "$rc" = 0 ] && [ -n "$first" ]; then printf '%s\n' "$first"; fi
+  if [ "$rc" = 0 ] && [ -n "$first" ]; then
+    # the board never returns a decision card here; a decision id is dropped all the same
+    ctype="$("${BOARD[@]}" show "$first" 2>/dev/null | awk -F': *' '/^type:/ { print $2; exit }' || true)"
+    if [ "$ctype" = decision ]; then first=""; else printf '%s\n' "$first"; fi
+  fi
   [ "$rc" = 0 ] || [ "$rc" = 3 ] || return 0
   listing="$("${BOARD[@]}" list 2>/dev/null)" || return 0
   while IFS= read -r line; do
@@ -160,7 +169,10 @@ list_candidates() {
     case "$st" in new | planning | critique | implementation | testing) ;; *) continue ;; esac
     [[ $id =~ $CARD_ID_RE ]] || continue
     [ "$id" != "$first" ] || continue
-    deps="$("${BOARD[@]}" show "$id" 2>/dev/null | awk -F': *' '/^deps:/ { print $2; exit }' || true)"
+    shown="$("${BOARD[@]}" show "$id" 2>/dev/null || true)"
+    ctype="$(printf '%s\n' "$shown" | awk -F': *' '/^type:/ { print $2; exit }' || true)"
+    [ "$ctype" != decision ] || continue
+    deps="$(printf '%s\n' "$shown" | awk -F': *' '/^deps:/ { print $2; exit }' || true)"
     ok=yes
     for d in $(printf '%s' "$deps" | tr ',' ' '); do
       dst="$(printf '%s\n' "$listing" | awk -v d="$d" '$2 == d { print $3; exit }')"
@@ -340,7 +352,11 @@ launch_card() {
   INIT_OK=0
   start="$(rc_now)"
   rc_log "launch card $id"
-  (cd "$ROOT" && NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" exec "${CMD[@]}") >"$out" 2>"$err" </dev/null &
+  (
+    cd "$ROOT"
+    if [ -n "$BOARD_ABS" ]; then export HARNESS_BOARD_DIR="$BOARD_ABS"; fi
+    NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" exec "${CMD[@]}"
+  ) >"$out" 2>"$err" </dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$POLL_S"

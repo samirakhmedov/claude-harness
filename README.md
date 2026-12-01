@@ -74,6 +74,7 @@ Core plugin `harness`:
 | `/harness:setup` | Measure the host, write the capability file, propose installs and settings changes, apply only what you approve. |
 | `/harness:doctor` | Read-only: print the capability file as JSON. |
 | `/harness:task "<brief>"` | Prepare, research, spec, plan and critique a task. Profiles `light` (default) and `full`; `--profile light\|full`, `--mode full\|lean`, `--skip ids`, `--unattended`, `--critic-cap N`, `--in-place`, `--task ID` to resume. |
+| `/harness:project "<brief>"` | Turn one large brief into a prepared board: research, spec, a critiqued card graph, owner questions, access sweep and a readiness check; after your approval it creates the board and prints the launch line. Flags `--project ID` (resume), `--lane-prefix P`, `--max-cards N`. It prepares a board and never starts the run. |
 | `/harness:build <TASK_ID>` | Run the approved plan wave by wave through executors, with pre-verify, optional device test, verifiers and owner checks. Resumable (`--from-wave N`). |
 | `/harness:release <TASK_ID>` | End-to-end checks, acceptance testing, retrospective and the closing sequence. This is the only place a task becomes done. |
 | `/harness:run <TASK_ID>` | Start the unattended driver: one fresh `claude` process per stage, with status files, a spending cap (`--max-usd N`), park and auth handling. A dry run is always shown first. |
@@ -92,7 +93,7 @@ The same logic is available as plain scripts under each plugin's `bin/` (for exa
 
 ### Unattended runs, inbox and board
 
-`/harness:run <TASK_ID> --max-usd N` runs the stages in the background and writes `execution/unattended/STATUS.md` in the task folder (first line `STATE: ...`). When a run cannot decide something it parks the question in the task inbox and stops with a `NEEDS-OWNER` marker; a desktop notification tells you. Answer with `/harness:inbox <TASK_ID>`, then restart the run. Without a spending cap a run refuses to start unless you pass `--allow-unbudgeted`. An empty file named `STOP` in `execution/unattended/` ends a run at the next check. `harness-board` keeps an optional file-based board of cards (one markdown file per card) for the card loop.
+`/harness:run <TASK_ID> --max-usd N` runs the stages in the background and writes `execution/unattended/STATUS.md` in the task folder (first line `STATE: ...`). When a run cannot decide something it parks the question in the task inbox and stops with a `NEEDS-OWNER` marker; a desktop notification tells you. Answer with `/harness:inbox <TASK_ID>`, then restart the run. Without a spending cap a run refuses to start unless you pass `--allow-unbudgeted`. An empty file named `STOP` in `execution/unattended/` ends a run at the next check. `harness-board` keeps an optional file-based board of cards (one markdown file per card) for the card loop. `/harness:project` prepares such a board from one large brief and prints the `harness-run --cards` line to start it by hand; the stages, the readiness block and the estimate rules are in `plugins/harness/docs/project-flow.md`.
 
 ## Testing plugin: pool and drivers
 

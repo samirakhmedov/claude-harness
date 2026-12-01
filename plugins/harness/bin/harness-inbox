@@ -495,7 +495,8 @@ def remove_blocks(path, ids):
 
 
 def board_unblock(ids, remaining):
-    """Moves a blocked card back to its previous status when no blocking question of it is open."""
+    """Moves a blocked card back to its previous status when no blocking question of it is open;
+    a new decision card goes straight to done once no blocking question of it is open."""
     result = {}
     cards = []
     for i in ids:
@@ -513,10 +514,17 @@ def board_unblock(ids, remaining):
             continue
         head = {}
         for line in shown.stdout.split("\n"):
-            m = re.match(r"^(status|prev):[ \t]*(.*)$", line)
+            m = re.match(r"^(status|prev|type):[ \t]*(.*)$", line)
             if m and m.group(1) not in head:
                 head[m.group(1)] = m.group(2).strip()
-        if head.get("status") != "blocked" or not head.get("prev"):
+        if head.get("type") == "decision" and head.get("status") == "new":
+            if still:
+                result[card] = "still-blocked: open " + ",".join(still)
+            else:
+                mv = subprocess.run(base + ["move", card, "done", "--note", "owner answered " + DAY],
+                                    capture_output=True, text=True)
+                result[card] = "decided" if mv.returncode == 0 else "move failed: " + flat(mv.stderr)
+        elif head.get("status") != "blocked" or not head.get("prev"):
             result[card] = "not-blocked"
         elif still:
             result[card] = "still-blocked: open " + ",".join(still)

@@ -6,7 +6,7 @@ Shared contracts (fragment I/O, agent input contracts, models) are defined in `$
 
 ## Inputs
 
-- `STAGE` - one of `prepare | research | spec | plan | build | release`.
+- `STAGE` - one of `prepare | research | spec | decompose | plan | build | release`.
 - `ARTEFACT_PATHS` - absolute paths of the artefacts the critic reviews.
 - `PRODUCER` - how to re-run the stage producer (the agent or step that wrote the artefacts). It must accept `critique_path` and `iteration`.
 - `RUBRIC_PATH` - absolute path of `${CLAUDE_PLUGIN_ROOT}/docs/rubrics/<STAGE>.md`.

@@ -38,6 +38,16 @@
         "build",
         "release"
       ]
+    },
+    "project": {
+      "stages": [
+        "prepare",
+        "research",
+        "spec",
+        "decompose",
+        "sweep",
+        "launch"
+      ]
     }
   },
   "never_skip": {
@@ -167,6 +177,66 @@
         },
         "files": [
           "verification/verification.md"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "decompose",
+      "command": "project",
+      "order": 7,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "phases": {
+            "flow_spec": "done"
+          }
+        },
+        "files": [
+          "features.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "sweep",
+      "command": "project",
+      "order": 8,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "phases": {
+            "flow_decompose": "done"
+          }
+        },
+        "files": [
+          "plan/decomposition.json"
+        ],
+        "audit_prev": true
+      },
+      "produces": []
+    },
+    {
+      "id": "launch",
+      "command": "project",
+      "order": 9,
+      "requires": {
+        "state": {
+          "status": [
+            "planning"
+          ],
+          "phases": {
+            "flow_sweep": "done"
+          }
+        },
+        "files": [
+          "plan/access.md"
         ],
         "audit_prev": true
       },
@@ -404,6 +474,66 @@
       "assumption": "Fixture assumption for release.close.",
       "legacy": null,
       "note": ""
+    },
+    {
+      "id": "decompose.lint",
+      "stage": "decompose",
+      "order": 20,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "project"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for decompose.lint.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "sweep.readiness",
+      "stage": "sweep",
+      "order": 30,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "project"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for sweep.readiness.",
+      "legacy": null,
+      "note": ""
+    },
+    {
+      "id": "launch.materialize",
+      "stage": "launch",
+      "order": 20,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "project"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [],
+      "assumption": "Fixture assumption for launch.materialize.",
+      "legacy": null,
+      "note": ""
     }
   ],
   "transitions": {
@@ -417,6 +547,72 @@
         "from": "*",
         "to": "failed",
         "stage": "*"
+      }
+    ],
+    "phases.flow_spec.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "spec"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "spec"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "spec"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "spec"
+      }
+    ],
+    "phases.flow_decompose.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "decompose"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "decompose"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "decompose"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "decompose"
+      }
+    ],
+    "phases.flow_sweep.status": [
+      {
+        "from": null,
+        "to": "in_progress",
+        "stage": "sweep"
+      },
+      {
+        "from": "in_progress",
+        "to": "done",
+        "stage": "sweep"
+      },
+      {
+        "from": "in_progress",
+        "to": "failed",
+        "stage": "sweep"
+      },
+      {
+        "from": "failed",
+        "to": "in_progress",
+        "stage": "sweep"
       }
     ]
   }

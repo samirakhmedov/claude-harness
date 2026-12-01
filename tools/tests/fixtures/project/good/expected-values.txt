@@ -1,0 +1,33 @@
+# Hand-computed values of the good fixture. Written by hand from the card table; no tool produced them.
+# One value per line: "<key> <value>". Lines starting with # are comments.
+#
+# Graph: 15 cards in 3 modules. Longest chain by card count has 8 cards and is unique.
+# Earliest-start levels (unit durations, roots on level 1):
+#   1 scaffold | 2 ci config logging test-harness | 3 data-model ui-shell | 4 api-router ui-theme
+#   5 api-errors api-users | 6 api-auth ui-users | 7 ui-login | 8 docs
+# The widest level is level 2 with 4 cards.
+# The largest set of cards with no dependency path between any two is 6 (ci, logging, api-errors,
+# api-auth, ui-users, ui-theme). It is recorded as information only and differs from the lane rule.
+cards 15
+modules 3
+critical-path-length 8
+critical-path scaffold -> config -> data-model -> api-router -> api-users -> api-auth -> ui-login -> docs
+asap-peak-width 4
+max-antichain 6 (information only)
+#
+# Sizes: S=6 (scaffold ci config logging ui-theme docs), M=7, L=2 (api-auth ui-login).
+# usd = 6*1 + 7*3 + 2*8 = 43.00; minutes = 6*10 + 7*30 + 2*75 = 420.
+# critical-minutes = 10+10+30+30+30+75+75+10 = 270 (scaffold config data-model api-router api-users
+# api-auth ui-login docs).
+ESTIMATE S=6 M=7 L=2 usd=43.00 minutes=420 critical-minutes=270
+#
+# Fixed clock: HARNESS_FAKE_NOW=1796119200 is 2026-12-01 10:00:00 UTC; run with TZ=UTC.
+# Default margin 25: max-usd = ceil(43 * 125 / 100) = ceil(53.75) = 54.
+# wall = max(270, 420/4) = max(270, 105) = 270; 270 * 125 / 100 = 337.5, rounded up to 338 minutes;
+# 10:00 + 5h38 = 15:38.
+fake-now 1796119200
+RECOMMEND max-usd=54 until=15:38 lanes=4
+#
+# Margin 33: max-usd = ceil(43 * 133 / 100) = ceil(57.19) = 58.
+# 270 * 133 / 100 = 359.1, rounded up to 360 minutes (floor would give 359); 10:00 + 6h = 16:00.
+RECOMMEND-MARGIN-33 max-usd=58 until=16:00 lanes=4

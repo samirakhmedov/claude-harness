@@ -4,8 +4,10 @@
 set -euo pipefail
 #
 #   harness-board init                                      create the board (idempotent)
-#   harness-board add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework]
-#   harness-board module <name> "<title>" [--deps A,B]      add a module card (lane _modules)
+#   harness-board add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework|decision]
+#                     [--set key=value]... [--body-file FILE]
+#   harness-board module <name> "<title>" [--deps A,B] [--set key=value]... [--body-file FILE]
+#                                                           add a module card (lane _modules)
 #   harness-board move <ID> <status> [--note "why"]         validated transition, appends to the card log
 #   harness-board next [lane]                               print the ID to take next (exit 3 = none)
 #   harness-board show <ID> | list [lane] | render          render writes <board>/BOARD.md
@@ -17,6 +19,7 @@ set -euo pipefail
 #   Card flow:   new -> planning -> critique -> implementation -> testing -> done
 #   Module flow: new -> planning -> implementation -> testing -> done
 # A step forward is one status at a time; a step back to any earlier status is allowed (rework).
+# A decision card has the one-step flow new -> done and is never returned by `next`.
 # `blocked` is reachable from any open status and remembers the status in `prev`; a blocked card
 # can only return to `prev`. A card is ready when every dep exists and is done; a forward move
 # and `next` both require readiness.
@@ -77,14 +80,18 @@ CARDS = os.path.join(root, "cards")
 CARD_FLOW = ["new", "planning", "critique", "implementation", "testing", "done"]
 MOD_FLOW = ["new", "planning", "implementation", "testing", "done"]
 STATUSES = ["new", "planning", "critique", "implementation", "testing", "done", "blocked"]
-TYPES = ("task", "bug", "rework")
+TYPES = ("task", "bug", "rework", "decision")
+DECISION_FLOW = ["new", "done"]
 MODULES = "_modules"
+SET_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+MAX_BODY_BYTES = 65536
 KEYS = ["id", "title", "type", "module", "status", "prev", "deps", "lane"]
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 USAGE = """usage: harness-board [--board-dir DIR] <command> ...
   init
-  add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework]
-  module <name> "<title>" [--deps A,B]
+  add <lane> <ID> "<title>" [--module M] [--deps A,B] [--type task|bug|rework|decision]
+      [--set key=value]... [--body-file FILE]
+  module <name> "<title>" [--deps A,B] [--set key=value]... [--body-file FILE]
   move <ID> <status> [--note "why"]
   next [lane]
   show <ID> | list [lane] | render"""
@@ -108,8 +115,12 @@ def stamp():
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(t))
 
 
-def flow(lane):
-    return MOD_FLOW if lane == MODULES else CARD_FLOW
+def flow(lane, ctype=None):
+    if lane == MODULES:
+        return MOD_FLOW
+    if ctype == "decision":
+        return DECISION_FLOW
+    return CARD_FLOW
 
 
 def check_id(value, what):
@@ -215,7 +226,7 @@ def find(cid):
     return c[cid]
 
 
-def opts(args, allowed):
+def opts(args, allowed, repeat=()):
     out = {}
     i = 0
     while i < len(args):
@@ -223,16 +234,61 @@ def opts(args, allowed):
             usage("unknown option %s" % args[i])
         if i + 1 >= len(args):
             usage("%s needs a value" % args[i])
-        out[args[i]] = args[i + 1]
+        if args[i] in repeat:
+            out.setdefault(args[i], []).append(args[i + 1])
+        else:
+            out[args[i]] = args[i + 1]
         i += 2
     return out
+
+
+def check_set(pairs):
+    """Validate repeated --set key=value pairs; returns a dict. Any refusal is exit 2."""
+    out = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            die(2, "--set needs key=value, got %r" % pair)
+        if not SET_KEY_RE.match(key) or len(key) > 32:
+            die(2, "invalid --set key %r (allowed: ^[a-z][a-z0-9_]*$, at most 32 characters)" % key)
+        if key in KEYS:
+            die(2, "--set key %r is reserved" % key)
+        if key in out:
+            die(2, "--set key %r given more than once" % key)
+        value = value.strip()
+        if not value or len(value) > 1000 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            die(2, "--set value of %s must be one non-empty line of at most 1000 characters without control characters" % key)
+        out[key] = value
+    return out
+
+
+def read_body_file(path):
+    """Read a card body from a file; returns the text. Any refusal is exit 2."""
+    if not os.path.isfile(path):
+        die(2, "--body-file %s is not a readable file" % path)
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_BODY_BYTES + 1)
+    except OSError as err:
+        die(2, "--body-file %s cannot be read: %s" % (path, err.strerror))
+    if len(raw) > MAX_BODY_BYTES:
+        die(2, "--body-file %s is larger than %d bytes" % (path, MAX_BODY_BYTES))
+    if b"\x00" in raw:
+        die(2, "--body-file %s contains a NUL byte" % path)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        die(2, "--body-file %s is not valid UTF-8" % path)
+    if any(line.startswith("## Log") for line in text.split("\n")):
+        die(2, "--body-file %s contains a line starting with '## Log' (the board owns that section)" % path)
+    return text
 
 
 def ready(head, allc):
     return all(d in allc and allc[d][1]["status"] == "done" for d in head["deps"])
 
 
-def new_card(lane, cid, title, deps, ctype, module):
+def new_card(lane, cid, title, deps, ctype, module, extra=None, body_text=None):
     check_id(cid, "card id")
     title = check_text(title, "title")
     if cid in deps:
@@ -241,7 +297,11 @@ def new_card(lane, cid, title, deps, ctype, module):
         die(1, "%s exists" % cid)
     head = {"id": cid, "title": title, "type": ctype, "module": module, "status": "new",
             "prev": "", "deps": deps, "lane": lane}
-    body = "\n## Goal\n\n## Acceptance\n\n## Log\n- %s created\n" % stamp()
+    head.update(extra or {})
+    if body_text is None:
+        body = "\n## Goal\n\n## Acceptance\n\n## Log\n- %s created\n" % stamp()
+    else:
+        body = "\n" + body_text.strip("\n") + "\n\n## Log\n- %s created\n" % stamp()
     try:
         write_card(card_path(cid), head, body, create=True)
     except FileExistsError:
@@ -261,22 +321,26 @@ def cmd_add(args):
         usage("add needs <lane> <ID> \"<title>\"")
     lane = check_id(args[0], "lane")
     need_board()
-    o = opts(args[3:], ("--module", "--deps", "--type"))
+    o = opts(args[3:], ("--module", "--deps", "--type", "--set", "--body-file"), repeat=("--set",))
     ctype = o.get("--type", "task")
     if ctype not in TYPES:
         die(2, "invalid type %r (allowed: %s)" % (ctype, " ".join(TYPES)))
     module = o.get("--module", "")
     if module:
         check_id(module, "module")
-    new_card(lane, args[1], args[2], split_deps(o.get("--deps", "")), ctype, module)
+    extra = check_set(o.get("--set", []))
+    body_text = read_body_file(o["--body-file"]) if "--body-file" in o else None
+    new_card(lane, args[1], args[2], split_deps(o.get("--deps", "")), ctype, module, extra, body_text)
 
 
 def cmd_module(args):
     if len(args) < 2:
         usage("module needs <name> \"<title>\"")
     need_board()
-    o = opts(args[2:], ("--deps",))
-    new_card(MODULES, args[0], args[1], split_deps(o.get("--deps", "")), "module", "")
+    o = opts(args[2:], ("--deps", "--set", "--body-file"), repeat=("--set",))
+    extra = check_set(o.get("--set", []))
+    body_text = read_body_file(o["--body-file"]) if "--body-file" in o else None
+    new_card(MODULES, args[0], args[1], split_deps(o.get("--deps", "")), "module", "", extra, body_text)
 
 
 def cmd_move(args):
@@ -290,7 +354,7 @@ def cmd_move(args):
     o = opts(args[2:], ("--note",))
     path, head, body = find(cid)
     cur = head["status"]
-    f = flow(head["lane"])
+    f = flow(head["lane"], head.get("type"))
     if status == "blocked":
         if cur in ("done", "blocked"):
             die(1, "cannot block %s from %s" % (cid, cur))
@@ -323,7 +387,7 @@ def cmd_next(args):
     need_board()
     allc = load_cards()
     pool = [h for _, h, _ in allc.values()
-            if h["lane"] != MODULES and (lane is None or h["lane"] == lane)
+            if h["lane"] != MODULES and h["type"] != "decision" and (lane is None or h["lane"] == lane)
             and h["status"] in CARD_FLOW[:-1] and ready(h, allc)]
     if not pool:
         sys.exit(3)

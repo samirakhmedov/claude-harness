@@ -188,6 +188,52 @@ run bash "$L" audit --task-dir "$FX/audit-inplace-no-snapshots" --stage build --
 t_assert_eq 2 "$RC" "unknown applies_when key exits 2"
 t_assert_contains "$OUT" "AUDIT-BAD-CONDITION build.snapshots" "bad condition named"
 
+# ---- project profile
+run bash "$L" resolve --profile project --plugin-root "$P"
+t_assert_eq 0 "$RC" "resolve project profile exit"
+t_assert_eq "prepare, research, spec, decompose, sweep, launch" "$(printf '%s' "$OUT" | jq -r '.profile_stages | join(", ")')" "project profile stages"
+run bash "$L" resolve --profile bogus --plugin-root "$P"
+t_assert_eq 2 "$RC" "unknown profile still exits 2"
+run bash "$L" steps --stage spec --profile project --plugin-root "$P"
+t_assert_contains "$OUT" "spec.requirements" "project spec stage has the topic steps"
+t_assert_contains "$OUT" "spec.critic" "project spec stage has the critic"
+t_assert_not_contains "$OUT" "spec.agile" "project spec stage has no agile step"
+run bash "$L" steps --stage plan --profile project --plugin-root "$P"
+t_assert_eq "" "$OUT" "project plan stage lists no step"
+run bash "$L" steps --stage research --profile project --plugin-root "$P"
+t_assert_not_contains "$OUT" "research.researcher" "project research stage has no light-only step"
+t_assert_contains "$OUT" "research.topic.stack" "project research stage has the topics"
+run bash "$L" steps --stage decompose --profile project --plugin-root "$P"
+t_assert_eq "decompose.decomposer
+decompose.lint
+decompose.coverage
+decompose.critic" "$OUT" "decompose steps in order"
+run bash "$L" steps --stage sweep --profile project --plugin-root "$P"
+t_assert_eq "sweep.questions
+sweep.access
+sweep.readiness" "$OUT" "sweep steps in order"
+run bash "$L" steps --stage launch --profile project --plugin-root "$P"
+t_assert_eq "launch.approve
+launch.materialize
+launch.line" "$OUT" "launch steps in order"
+t_assert_eq 10 "$(jq '[.steps[] | select(.profiles == ["project"])] | length' "$P/ladder/ladder.json")" "ten project-only steps"
+t_assert_eq 0 "$(jq '[.steps[] | select(.profiles == ["project"] and ((.assumption // "") | length) == 0)] | length' "$P/ladder/ladder.json")" "every project step has an assumption"
+t_assert_eq 0 "$(jq '[.steps[] | select((.id | test("^(plan|build|release)\\.")) and (.profiles | index("project")))] | length' "$P/ladder/ladder.json")" "no plan, build or release step in the project profile"
+t_assert_eq 32 "$(grep -c . "$P/ladder/legacy-step-table.tsv")" "legacy table keeps 32 rows"
+pt="$work/project-audit"
+mkdir -p "$pt"
+jq -n '{task_id: "ABC-001-fixture-task", status: "planning", isolation: "worktree", counters: {},
+  steps: {"decompose.decomposer": {status: "done", stage: "decompose", at: "2026-01-01T00:00:00Z"},
+          "decompose.lint": {status: "done", stage: "decompose", at: "2026-01-01T00:00:00Z"},
+          "decompose.coverage": {status: "done", stage: "decompose", at: "2026-01-01T00:00:00Z"}}}' >"$pt/state.json"
+run bash "$L" audit --task-dir "$pt" --stage decompose --profile project --plugin-root "$P"
+t_assert_eq 1 "$RC" "project audit fails with an unrecorded step"
+t_assert_contains "$OUT" "AUDIT-MISSING decompose.critic" "unrecorded project step named"
+jq '.steps["decompose.critic"] = {status: "done", stage: "decompose", at: "2026-01-01T00:00:00Z"}' "$pt/state.json" >"$pt/state.new"
+mv "$pt/state.new" "$pt/state.json"
+run bash "$L" audit --task-dir "$pt" --stage decompose --profile project --plugin-root "$P"
+t_assert_eq 0 "$RC" "project audit passes on a complete ledger"
+
 # ---- readme: idempotent, no legacy-retirement words
 rd="$work/rd"
 mkdir -p "$rd/ladder"
@@ -198,6 +244,8 @@ first="$(cat "$rd/ladder/README.md")"
 run bash "$L" readme --plugin-root "$rd"
 t_assert_eq "$first" "$(cat "$rd/ladder/README.md")" "readme idempotent"
 t_assert_contains "$first" "generated" "readme header"
+t_assert_contains "$first" "project" "readme lists the project profile"
+t_assert_eq "$(cat "$P/ladder/README.md")" "$first" "regenerated readme equals the committed file"
 w1=flow
 v13="${w1}-init|agent-sandbox|IMPORT-REFRESH|${w1}-bundle"
 if printf '%s\n' "$first" | grep -qE "$v13"; then

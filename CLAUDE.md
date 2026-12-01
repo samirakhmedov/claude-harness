@@ -28,13 +28,13 @@ Full text and enforcing hooks: `plugins/harness/docs/hard-rules.md` (numbering i
 
 ## Entry points
 
-`/harness:setup` (measure the host), `/harness:task`, `/harness:build`, `/harness:release`, `/harness:run` (unattended), `/harness:status`, `/harness:inbox` (owner questions), `/harness:doctor`; testing plugin: `/harness-testing:pool`. Review, research and worktrees: `review-diff`, `web-research`, `worktree-open`. Non-trivial work: `/harness:task`, then `/harness:build`; trivial work directly.
+`/harness:setup` (measure the host), `/harness:task`, `/harness:project` (a large brief into a prepared board), `/harness:build`, `/harness:release`, `/harness:run` (unattended), `/harness:status`, `/harness:inbox` (owner questions), `/harness:doctor`; testing plugin: `/harness-testing:pool`. Review, research and worktrees: `review-diff`, `web-research`, `worktree-open`. Non-trivial work: `/harness:task`, then `/harness:build`; trivial work directly.
 Legacy short commands (`plan-task`, `execute-task`, `flow-*`) remain until the cutover wave.
 
 ## Models
 
 - sonnet: wf-researcher, wf-planner, wf-verifier, review-lens, fl-topic, fl-scoper, fl-spec, fl-release
-- opus: wf-critique, review-synth, fl-critic
+- opus: wf-critique, review-synth, fl-critic, fl-decomposer
 - haiku: wf-executor (sonnet for judgement-heavy work), fl-linter
 
 Stage commands spawn the NAMED plugin agents; when one is not registered they stop with `FAIL - blocked-agent-not-registered` and tell the owner to install or enable the plugin; there is no inline fallback.

@@ -526,6 +526,108 @@ OUT="$(cd "$P" && env HARNESS_PROJECT_ROOT="$P" bash "$PBIN/harness-run" --cards
 t_assert_eq 0 "$RC" "harness-run --cards --dry-run: $OUT"
 t_assert_contains "$OUT" "PLAN card-loop"
 
+# ---------------------------------------------------------------- board dir export, decision cards, placeholders
+
+# --board-dir: the stub sees the absolute board path even when the option is relative
+newproj b1
+mkdir -p "$P/altboard"
+(cd "$P" && "$PBIN/harness-board" --board-dir altboard init >/dev/null)
+(cd "$P" && "$PBIN/harness-board" --board-dir altboard add shell "$C1" "Card $C1" >/dev/null)
+loop --max-usd 5 --board-dir altboard
+t_assert_eq 0 "$RC" "relative --board-dir run: $OUT"
+t_assert_eq "HARNESS_BOARD_DIR=$(cd "$P/altboard" && pwd -P)" "$(sed -n 2p "$P/stub.log")" "the stub logs the absolute board path"
+t_assert_eq done "$(cd "$P" && "$PBIN/harness-board" --board-dir altboard show "$C1" | awk -F': *' '/^status:/ { print $2; exit }')" "the card is done on the selected board"
+# a board directory that does not exist is refused before anything runs
+newproj b1m
+loop --max-usd 5 --board-dir "$P/no-such-board"
+t_assert_eq 2 "$RC" "a missing board directory is refused: $OUT"
+t_assert_eq 0 "$(launches)" "nothing launched for a missing board directory"
+
+# without the option the stub sees only what the test set
+newproj b2
+addcard "$C1"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "run without --board-dir: $OUT"
+t_assert_eq "HARNESS_BOARD_DIR=unset" "$(sed -n 2p "$P/stub.log")" "no HARNESS_BOARD_DIR without the option"
+newproj b2e
+addcard "$C1"
+XENV=("HARNESS_BOARD_DIR=$P/board")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "run with the variable set by the test: $OUT"
+t_assert_eq "HARNESS_BOARD_DIR=$P/board" "$(sed -n 2p "$P/stub.log")" "the stub sees the variable the test set"
+
+# a decision card is never launched or moved: the next path (real board), then forced paths through a board stub
+DEC=ABC-000-decide
+adddecision() { HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$DEC" "Decide $DEC" --type decision >/dev/null; }
+newproj dc1
+adddecision
+addcard "$C1"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "decision and task card, real run: $OUT"
+t_assert_eq "$C1" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "only the task card launched"
+t_assert_eq new "$(cstatus "$DEC")" "the decision card was not moved"
+t_assert_eq done "$(cstatus "$C1")" "the task card is done"
+newproj dc2
+adddecision
+addcard "$C1"
+loop --max-usd 5 --dry-run
+t_assert_eq 0 "$RC" "decision and task card, dry run: $OUT"
+t_assert_contains "$OUT" "PLAN card $C1: launch (not run now)"
+t_assert_not_contains "$OUT" "$DEC"
+
+PLUGCOPY="$work/plugcopy"
+mkdir -p "$PLUGCOPY"
+cp -R "$PLUG/." "$PLUGCOPY/"
+cat >"$PLUGCOPY/bin/harness-board" <<'BOARDSTUB'
+#!/usr/bin/env bash
+set -euo pipefail
+for a in "$@"; do
+  if [ "$a" = next ]; then
+    case "${FORCE_NEXT:-}" in
+      none) exit 3 ;;
+      ?*) printf '%s\n' "$FORCE_NEXT"; exit 0 ;;
+    esac
+  fi
+done
+exec "${STUB_REAL_BOARD:?}" "$@"
+BOARDSTUB
+chmod +x "$PLUGCOPY/bin/harness-board"
+RUNCARDS_REAL="$RUNCARDS"
+RUNCARDS="$PLUGCOPY/lib/run-cards.sh"
+# FORCE_NEXT=none: the list fallback is the only source; FORCE_NEXT=<decision id>: the board names a decision card
+for force in none "$DEC"; do
+  newproj "dc3-${force%%-*}"
+  adddecision
+  addcard "$C1"
+  XENV=("FORCE_NEXT=$force" "STUB_REAL_BOARD=$PBIN/harness-board")
+  loop --max-usd 5
+  t_assert_eq 0 "$RC" "forced next ($force), real run: $OUT"
+  t_assert_eq "$C1" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "only the task card launched (forced next $force)"
+  t_assert_eq new "$(cstatus "$DEC")" "the decision card was not moved (forced next $force)"
+  t_assert_eq done "$(cstatus "$C1")" "the task card is done (forced next $force)"
+  t_assert_contains "$(report)" "no ready cards"
+  newproj "dc4-${force%%-*}"
+  adddecision
+  addcard "$C1"
+  XENV=("FORCE_NEXT=$force" "STUB_REAL_BOARD=$PBIN/harness-board")
+  loop --max-usd 5 --dry-run
+  t_assert_eq 0 "$RC" "forced next ($force), dry run: $OUT"
+  t_assert_contains "$OUT" "PLAN card $C1: launch (not run now)"
+  t_assert_not_contains "$OUT" "$DEC"
+done
+RUNCARDS="$RUNCARDS_REAL"
+
+# a card whose empty task directory placeholder exists still gets its worktree and merges
+newproj ph1
+addcard "$C1"
+mkdir -p "$P/.tasks/$C1"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "placeholder run: $OUT"
+t_assert_eq done "$(cstatus "$C1")" "a card with a placeholder directory ends done"
+t_assert_eq done "$(sget "$C1" status)" "its state is done"
+t_assert_eq yes "$([ -n "$(sget "$C1" merge.to)" ] && echo yes || echo no)" "its merge is recorded"
+t_assert_contains "$(report)" "DONE $C1: merged"
+
 # ---------------------------------------------------------------- the command file and the sources
 
 has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }
@@ -544,6 +646,13 @@ if has_close_order "$mut"; then t_assert_eq rejected accepted "label-only mutant
 t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "exactly one injection line"
 t_assert_eq 0 "$(grep -E '^!`.*(\$ARGUMENTS|\$[0-9]|--task)' "$RUNCARD_MD" | wc -l | tr -d ' ')" "no user text in the injection"
 t_assert_eq yes "$(grep -qF -- '--stage prepare --task' "$RUNCARD_MD" && grep -qF -- '--stage build --task' "$RUNCARD_MD" && grep -qF -- '--stage release --task' "$RUNCARD_MD" && echo yes || echo no)" "stage preflights present"
+
+# Step 1 injects the project context for a card with a project key
+t_assert_eq yes "$(grep -qF -- 'harness-project" card-context' "$RUNCARD_MD" && echo yes || echo no)" "run-card names harness-project card-context"
+t_assert_eq yes "$(grep -qF -- 'a `project` key' "$RUNCARD_MD" && echo yes || echo no)" "run-card names the project key"
+t_assert_eq yes "$(grep -F -- 'card-context' "$RUNCARD_MD" | grep -qF -- 'harness-board move <ID> blocked --note' && echo yes || echo no)" "card-context failure blocks the card"
+t_assert_eq 0 "$(grep -E '^!`.*card-context' "$RUNCARD_MD" | wc -l | tr -d ' ')" "card-context is not in the injection line"
+t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "still exactly one injection line"
 
 # the real owner-checks and budget exit 0 on a card task that has neither file
 newproj v1

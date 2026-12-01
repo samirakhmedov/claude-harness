@@ -222,6 +222,40 @@ t_assert_eq "not-blocked" "$(jget "$OUT" 'd["board"]["'"$TID"'"]')" "an unblocke
 run ix apply --task-dir "$TD8" --locks-dir "$LOCKS" --board-dir "$work/missing/board"
 t_assert_eq 0 "$RC" "a missing board never fails apply"
 
+# ---- board: an answered decision card goes straight to done
+DID="ABC-001-shop-d1"
+TD9="$(new_task decision)"
+DB="$work/decision-root/board"
+mkdir -p "$work/decision-root"
+"$BB" --board-dir "$DB" init >/dev/null
+"$BB" --board-dir "$DB" add decisions "$DID" "Pick" --type decision >/dev/null
+"$BB" --board-dir "$DB" add L1 ABC-001-shop-c1 "Build" --deps "$DID" >/dev/null
+run "$BB" --board-dir "$DB" next L1
+t_assert_eq 3 "$RC" "a card waiting on an open decision is not ready"
+run ix ask --task-dir "$TD9" --id-prefix "$DID" --text "Which one?" --blocking --parked "ABC-001-shop-c1" \
+  --option 'One||first||' --option 'Two||second||'
+t_assert_eq "$DID-Q1" "$OUT" "decision question id is <decision id>-Q1"
+t_assert_contains "$(cat "$TD9/inbox/questions.md")" "## $DID-Q1" "decision question entry written"
+run ix ask --task-dir "$TD9" --id-prefix "$DID" --text "And also?" --blocking
+printf '## %s-Q1\nOne.\n' "$DID" >"$TD9/inbox/answers.md"
+run ix apply --task-dir "$TD9" --locks-dir "$LOCKS" --board-dir "$DB"
+t_assert_eq 0 "$RC" "apply with a decision card exits 0"
+t_assert_contains "$(jget "$OUT" 'd["board"]["'"$DID"'"]')" "still-blocked" "decision stays new while another blocking question is open"
+t_assert_contains "$("$BB" --board-dir "$DB" show "$DID")" "status: new" "decision card still new"
+printf '## %s-Q2\nYes.\n' "$DID" >"$TD9/inbox/answers.md"
+run ix apply --task-dir "$TD9" --locks-dir "$LOCKS" --board-dir "$DB"
+t_assert_eq "decided" "$(jget "$OUT" 'd["board"]["'"$DID"'"]')" "last answer decides the card"
+SHOWN="$("$BB" --board-dir "$DB" show "$DID")"
+t_assert_contains "$SHOWN" "status: done" "decision card is done"
+t_assert_contains "$SHOWN" "owner answered 2023-11-14" "done move carries the owner-answered note"
+run "$BB" --board-dir "$DB" next L1
+t_assert_eq "ABC-001-shop-c1" "$OUT" "a card depending on the decision is now ready"
+run ix ask --task-dir "$TD9" --id-prefix "$DID" --text "Late?"
+printf '## %s-Q3\nok\n' "$DID" >"$TD9/inbox/answers.md"
+run ix apply --task-dir "$TD9" --locks-dir "$LOCKS" --board-dir "$DB"
+t_assert_eq "not-blocked" "$(jget "$OUT" 'd["board"]["'"$DID"'"]')" "an already done decision card is left alone"
+t_assert_contains "$("$BB" --board-dir "$DB" show "$DID")" "status: done" "done decision card stays done"
+
 # ---- list and pair on a task without an inbox
 run ix pair --task-dir "$work/empty-none"
 t_assert_eq 3 "$RC" "missing inbox is exit 3"

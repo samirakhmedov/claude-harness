@@ -8,6 +8,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 
 - `full`: prepare, research, spec, plan, build, release
 - `light`: prepare, research, plan, build, release
+- `project`: prepare, research, spec, decompose, sweep, launch
 
 ## Stages and steps
 
@@ -15,7 +16,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 
 | Step | Owner | Model | Skippable | Lean | Profiles | Notes |
 |---|---|---|---|---|---|---|
-| `init.scope` | agent | sonnet | yes | keep | full | runs in prepare |
+| `init.scope` | agent | sonnet | yes | keep | full+project | runs in prepare |
 | `init.harness` | command | sonnet | yes | skip | full | retired |
 | `init.needs` | command | sonnet | yes | skip | full | retired |
 | `init.bundle` | script | haiku | yes | skip | full | retired |
@@ -25,36 +26,36 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 
 | Step | Owner | Model | Skippable | Lean | Profiles | Notes |
 |---|---|---|---|---|---|---|
-| `prepare.preflight` | script | haiku | no | keep | light+full |  |
-| `prepare.isolation` | script | haiku | no | keep | light+full |  |
+| `prepare.preflight` | script | haiku | no | keep | light+full+project |  |
+| `prepare.isolation` | script | haiku | no | keep | light+full+project |  |
 
 ### research
 
 | Step | Owner | Model | Skippable | Lean | Profiles | Notes |
 |---|---|---|---|---|---|---|
 | `research.researcher` | agent | sonnet | no | keep | light |  |
-| `research.topic.sources` | agent | sonnet | yes | skip-unless-needed | full |  |
-| `research.topic.resources` | agent | sonnet | yes | skip-unless-needed | full |  |
-| `research.topic.planning-approach` | agent | sonnet | yes | skip-unless-needed | full |  |
-| `research.topic.specialists` | agent | sonnet | yes | skip-unless-needed | full |  |
-| `research.topic.stack` | agent | sonnet | no | keep | full |  |
-| `research.topic.testing` | agent | sonnet | no | keep | full |  |
-| `research.qa` | command | sonnet | yes | assumptions | full |  |
-| `research.critic` | agent | opus | yes | skip | full |  |
+| `research.topic.sources` | agent | sonnet | yes | skip-unless-needed | full+project |  |
+| `research.topic.resources` | agent | sonnet | yes | skip-unless-needed | full+project |  |
+| `research.topic.planning-approach` | agent | sonnet | yes | skip-unless-needed | full+project |  |
+| `research.topic.specialists` | agent | sonnet | yes | skip-unless-needed | full+project |  |
+| `research.topic.stack` | agent | sonnet | no | keep | full+project |  |
+| `research.topic.testing` | agent | sonnet | no | keep | full+project |  |
+| `research.qa` | command | sonnet | yes | assumptions | full+project |  |
+| `research.critic` | agent | opus | yes | skip | full+project |  |
 
 ### spec
 
 | Step | Owner | Model | Skippable | Lean | Profiles | Notes |
 |---|---|---|---|---|---|---|
-| `spec.requirements` | agent | sonnet | no | keep | full |  |
-| `spec.testing` | agent | sonnet | no | keep | full |  |
-| `spec.architecture` | agent | sonnet | no | keep | full |  |
-| `spec.code-style` | agent | sonnet | yes | skip | full |  |
-| `spec.maintenance` | agent | sonnet | yes | skip | full |  |
-| `spec.design` | agent | sonnet | yes | skip | full |  |
-| `spec.lint-rules` | agent | sonnet | yes | skip | full |  |
+| `spec.requirements` | agent | sonnet | no | keep | full+project |  |
+| `spec.testing` | agent | sonnet | no | keep | full+project |  |
+| `spec.architecture` | agent | sonnet | no | keep | full+project |  |
+| `spec.code-style` | agent | sonnet | yes | skip | full+project |  |
+| `spec.maintenance` | agent | sonnet | yes | skip | full+project |  |
+| `spec.design` | agent | sonnet | yes | skip | full+project |  |
+| `spec.lint-rules` | agent | sonnet | yes | skip | full+project |  |
 | `spec.agile` | agent | sonnet | yes | skip | full |  |
-| `spec.critic` | agent | opus | yes | skip | full |  |
+| `spec.critic` | agent | opus | yes | skip | full+project |  |
 
 ### plan
 
@@ -85,6 +86,31 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 | `release.retro` | agent | sonnet | yes | skip | full |  |
 | `release.critic` | agent | opus | yes | skip | full |  |
 | `release.close` | command | sonnet | no | keep | light+full |  |
+
+### decompose
+
+| Step | Owner | Model | Skippable | Lean | Profiles | Notes |
+|---|---|---|---|---|---|---|
+| `decompose.decomposer` | agent | opus | no | keep | project |  |
+| `decompose.lint` | script | haiku | no | keep | project |  |
+| `decompose.coverage` | script | haiku | no | keep | project |  |
+| `decompose.critic` | agent | opus | no | keep | project |  |
+
+### sweep
+
+| Step | Owner | Model | Skippable | Lean | Profiles | Notes |
+|---|---|---|---|---|---|---|
+| `sweep.questions` | command | sonnet | no | keep | project |  |
+| `sweep.access` | command | sonnet | no | keep | project |  |
+| `sweep.readiness` | script | haiku | no | keep | project |  |
+
+### launch
+
+| Step | Owner | Model | Skippable | Lean | Profiles | Notes |
+|---|---|---|---|---|---|---|
+| `launch.approve` | command | sonnet | no | keep | project |  |
+| `launch.materialize` | script | haiku | no | keep | project |  |
+| `launch.line` | command | sonnet | no | keep | project |  |
 
 ## Lean mode skips
 

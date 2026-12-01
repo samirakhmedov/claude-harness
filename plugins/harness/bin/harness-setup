@@ -12,11 +12,17 @@ set -euo pipefail
 #   verify [--net]        re-measure into a temp file, print what changed; --net checks git access and prints
 #                         the plugin version and the owner login commands
 #   teardown              remove only the paths recorded in the setup state
-#   settings-diff --target user|project      print the proposed change as a unified diff, write nothing
-#   settings-apply --target user|project [--yes]
+#   settings-diff --target user|project [--allow-file FILE]
+#                         print the proposed change as a unified diff, write nothing
+#   settings-apply --target user|project [--yes] [--allow-file FILE]
 #                         show the diff, ask, write <file>.bak-<UTC> first, then write; "n" changes nothing
+#   --allow-file FILE     (settings-diff and settings-apply, --target project only) merge the permission rules
+#                         in FILE (one per line, "#" lines and blank lines ignored) into permissions.allow and
+#                         touch no other key; rules already present are kept once. A list with any refused rule
+#                         (bad form, over 200 characters, blanket Bash, elevation command, secret path) is
+#                         refused as a whole: a message per rule, exit 1, nothing written.
 #   project-claude [--yes]  append a 10-line pointer block to <project>/CLAUDE.md after consent
-# Options: --data-dir D  --project-root D  --plugin-root D  --items-file F  --net  --yes
+# Options: --data-dir D  --project-root D  --plugin-root D  --items-file F  --allow-file F  --net  --yes
 # Data directory: --data-dir > HARNESS_HOME > $HOME/.claude/harness (the file the preflight hook reads).
 # Setup state: <data dir>/setup-state.json. The runtime profile comes only from harness-doctor --profile.
 # Item file format (one per line, "|" separated, "#" comments): id|os|safe|tool|description|command
@@ -42,7 +48,7 @@ usage() {
   cat <<'EOF'
 usage: harness-setup check|plan|install|bootstrap|verify|teardown|settings-diff|settings-apply|project-claude
        options: --item ID  --yes  --net  --target user|project  --data-dir D  --project-root D
-                --plugin-root D  --items-file F
+                --plugin-root D  --items-file F  --allow-file F
 EOF
 }
 
@@ -68,6 +74,7 @@ data_arg=""
 project_arg=""
 plugin_arg=""
 items_file=""
+allow_file=""
 item_id=""
 target=""
 net=0
@@ -82,7 +89,7 @@ while [ $# -gt 0 ]; do
       net=1
       shift
       ;;
-    --item | --target | --data-dir | --project-root | --plugin-root | --items-file)
+    --item | --target | --data-dir | --project-root | --plugin-root | --items-file | --allow-file)
       [ $# -ge 2 ] || die "$1 needs a value"
       case "$1" in
         --item) item_id="$2" ;;
@@ -91,6 +98,7 @@ while [ $# -gt 0 ]; do
         --project-root) project_arg="$2" ;;
         --plugin-root) plugin_arg="$2" ;;
         --items-file) items_file="$2" ;;
+        --allow-file) allow_file="$2" ;;
       esac
       shift 2
       ;;
@@ -104,6 +112,15 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$allow_file" ]; then
+  case "$sub" in
+    settings-diff | settings-apply) ;;
+    *) die "--allow-file is valid only with settings-diff and settings-apply" ;;
+  esac
+  [ "$target" = project ] || die "--allow-file is valid with --target project only"
+  [ -f "$allow_file" ] && [ -r "$allow_file" ] || die "cannot read the allow file: $allow_file"
+fi
 
 OS="$(h_os)"
 if [ "$OS" = unknown ] && [ "$sub" != check ]; then
@@ -195,9 +212,11 @@ os.replace(tmp, path)
 PY
 
 IFS= read -r -d '' SETTINGS_PY <<'PY' || true
-import copy, difflib, json, os, shutil, sys
+import copy, difflib, json, os, re, shutil, subprocess, sys
 
 mode, target, path, template = sys.argv[1:5]
+allow_path = sys.argv[5] if len(sys.argv) > 5 else ""
+elevation_src = sys.argv[6] if len(sys.argv) > 6 else ""
 TELEMETRY = (
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("DISABLE_TELEMETRY", "1"),
@@ -243,7 +262,86 @@ def section(parent, key, kind):
     return v
 
 
-if target == "user":
+RULE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\([^()\n]*\))?")
+RULE_MAX = 200
+# Words of the secret list, matched against the rule text only; no named path is ever opened.
+SECRET_RES = tuple(
+    re.compile(p)
+    for p in (
+        r"\.env",
+        r"(?:^|[/\s(])secrets(?:/|$|\W)",
+        r"\.(?:pem|key|jks)(?![A-Za-z0-9_])",
+        r"\.keys(?![A-Za-z0-9_])",
+        r"id_rsa",
+        r"\.(?:ssh|aws|kube|gnupg)(?![A-Za-z0-9_])",
+        r"\.config/gh(?![A-Za-z0-9_])",
+    )
+)
+
+
+def is_elevation(cmd):
+    if not elevation_src:
+        return False
+    res = subprocess.run([sys.executable, "-I", "-c", elevation_src, cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+def refusal(rule):
+    # Returns the reason a rule is refused, or "" when it is acceptable.
+    if len(rule) > RULE_MAX:
+        return "longer than %d characters" % RULE_MAX
+    if any(ord(c) < 32 or ord(c) == 127 for c in rule):
+        return "contains a control character"
+    if rule == "*":
+        return "blanket grant"
+    if not RULE_RE.fullmatch(rule):
+        return "not of the form Tool or Tool(specifier)"
+    name, _, rest = rule.partition("(")
+    inner = rest[:-1] if rest else ""
+    if name == "Bash" and (not rest or inner.strip() in ("", "*", ":*")):
+        return "blanket Bash grant"
+    for rx in SECRET_RES:
+        if rx.search(rest):
+            return "names a secret path"
+    if name == "Bash" and is_elevation(re.sub(r"[:\s]*\*$", "", inner)):
+        return "elevation command"
+    return ""
+
+
+def read_allow_rules(src):
+    try:
+        with open(src, encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+    except (OSError, ValueError) as exc:
+        fail("cannot read the allow file %s: %s" % (src, exc))
+    rules, refused = [], []
+    for no, raw in enumerate(lines, 1):
+        rule = raw.strip()
+        if not rule or rule.startswith("#"):
+            continue
+        why = refusal(rule)
+        if why:
+            refused.append("line %d: refused rule (%s): %s" % (no, why, rule[:80]))
+        elif rule not in rules:
+            rules.append(rule)
+    if refused:
+        for msg in refused:
+            print("harness-setup: %s" % msg, file=sys.stderr)
+        fail("the allow file %s has refused rules; nothing written" % src)
+    return rules
+
+
+if allow_path:
+    if target != "project":
+        fail("--allow-file is valid with --target project only")
+    wanted = read_allow_rules(allow_path)
+    perms = section(new, "permissions", dict)
+    allow = section(perms, "allow", list)
+    added = [r for r in wanted if r not in allow]
+    if not added:
+        sys.exit(5)
+    allow.extend(added)
+elif target == "user":
     try:
         with open(template, encoding="utf-8") as fh:
             want = json.load(fh)["permissions"]["deny"]
@@ -412,8 +510,8 @@ settings_file() {
   esac
 }
 
-settings_py() { # mode target file
-  python3 -I -c "$SETTINGS_PY" "$1" "$2" "$3" "$TEMPLATE"
+settings_py() { # mode target file; reads the global allow_file (empty when --allow-file is absent)
+  python3 -I -c "$SETTINGS_PY" "$1" "$2" "$3" "$TEMPLATE" "$allow_file" "$ELEVATION_PY"
 }
 
 # settings_show <target>: prints the diff or "no changes"; returns 0 diff shown, 5 no change, 1 error.

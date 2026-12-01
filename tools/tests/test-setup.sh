@@ -260,4 +260,131 @@ t_assert_eq "1" "$rc" "verify --net fails when the remote is unreachable"
 t_assert_contains "$out" "FAIL git-access" "failed git access row"
 t_assert_not_contains "$out" "SECRET" "git error output is suppressed"
 
+# ---- settings-diff and settings-apply with --allow-file (project target)
+newenv
+mkdir -p "$P/.claude"
+cat >"$P/.claude/settings.json" <<'EOF'
+{
+  "permissions": {"allow": ["Bash(ls:*)"], "deny": ["Read(**/.env)"]},
+  "theme": "dark"
+}
+EOF
+orig="$work/orig-project-settings.json"
+cp "$P/.claude/settings.json" "$orig"
+rules="$work/rules-$n.txt"
+cat >"$rules" <<'EOF'
+# proposed rules
+Bash(git status:*)
+
+Read(./docs/**)
+Bash(git status:*)
+Bash(ls:*)
+EOF
+out="$(hs settings-diff --target project --project-root "$P" --allow-file "$rules")"
+t_assert_contains "$out" '+      "Bash(git status:*)",' "allow diff shows a new rule"
+t_assert_contains "$out" '+      "Read(./docs/**)"' "allow diff shows the second rule"
+t_assert_not_contains "$out" 'enabledPlugins' "allow diff touches no other key"
+t_assert_exit 0 cmp "$orig" "$P/.claude/settings.json"
+t_assert_eq "0" "$(find "$P/.claude" -name 'settings.json.bak-*' | wc -l | tr -d ' ')" "diff writes no backup"
+
+hs settings-apply --target project --project-root "$P" --allow-file "$rules" --yes >/dev/null
+t_assert_eq "1" "$(find "$P/.claude" -name 'settings.json.bak-*' | wc -l | tr -d ' ')" "allow apply writes one backup"
+bak="$(find "$P/.claude" -name 'settings.json.bak-*' | head -n 1)"
+t_assert_exit 0 cmp "$orig" "$bak"
+f="$P/.claude/settings.json"
+t_assert_eq '["Bash(ls:*)","Bash(git status:*)","Read(./docs/**)"]' "$(jq -c '.permissions.allow' "$f")" "each rule once, order kept"
+t_assert_eq '["Read(**/.env)"]' "$(jq -c '.permissions.deny' "$f")" "deny list untouched"
+t_assert_eq "dark" "$(jq -r '.theme' "$f")" "unrelated key kept"
+t_assert_eq "null" "$(jq -c '.enabledPlugins' "$f")" "no plugin key added by the allow path"
+t_assert_eq "1" "$(jq '.backups | length' "$H/.claude/harness/setup-state.json")" "allow backup recorded in the state"
+cp "$f" "$work/after-allow.json"
+out="$(hs settings-apply --target project --project-root "$P" --allow-file "$rules" --yes 2>&1)"
+t_assert_contains "$out" "no changes" "second allow apply is a no-op"
+t_assert_exit 0 cmp "$work/after-allow.json" "$f"
+t_assert_eq "1" "$(find "$P/.claude" -name 'settings.json.bak-*' | wc -l | tr -d ' ')" "no second backup"
+
+# a new settings file is created with only the allow list
+newenv
+printf 'Bash(git status:*)\n' >"$work/one-$n.txt"
+hs settings-apply --target project --project-root "$P" --allow-file "$work/one-$n.txt" --yes >/dev/null
+t_assert_eq '{"permissions":{"allow":["Bash(git status:*)"]}}' "$(jq -c '.' "$P/.claude/settings.json")" "allow rules create permissions.allow"
+
+# refused rules: message, non-zero exit, no write
+newenv
+mkdir -p "$P/.claude"
+printf '{\n  "theme": "dark"\n}\n' >"$P/.claude/settings.json"
+cp "$P/.claude/settings.json" "$orig"
+e1="su"
+e2="do"
+refuse_case() { # label, file: refused as a whole by diff and apply, nothing written
+  local rc=0 msg
+  msg="$(hs settings-diff --target project --project-root "$P" --allow-file "$2" 2>&1)" || rc=$?
+  t_assert_eq "1" "$rc" "$1: diff refused"
+  t_assert_contains "$msg" "refused rule" "$1: message names the refusal"
+  rc=0
+  hs settings-apply --target project --project-root "$P" --allow-file "$2" --yes >/dev/null 2>&1 || rc=$?
+  t_assert_eq "1" "$rc" "$1: apply refused"
+  t_assert_exit 0 cmp "$orig" "$P/.claude/settings.json"
+  t_assert_eq "0" "$(find "$P/.claude" -name '*.bak-*' | wc -l | tr -d ' ')" "$1: no backup"
+}
+printf 'Bash\n' >"$work/r1.txt"
+refuse_case "bare Bash" "$work/r1.txt"
+printf 'Bash(*)\n' >"$work/r2.txt"
+refuse_case "Bash(*)" "$work/r2.txt"
+printf '*\n' >"$work/r3.txt"
+refuse_case "star" "$work/r3.txt"
+printf 'Read(.env)\n' >"$work/r4.txt"
+refuse_case "secret path" "$work/r4.txt"
+printf 'Read(~/.ssh/**)\n' >"$work/r4b.txt"
+refuse_case "secret home path" "$work/r4b.txt"
+printf 'Bash(echo\nhi)\n' >"$work/r5.txt"
+refuse_case "newline in a rule" "$work/r5.txt"
+printf 'Bash(%0250d)\n' 0 >"$work/r6.txt"
+refuse_case "over 200 characters" "$work/r6.txt"
+printf 'Bash(%s%s ls:*)\n' "$e1" "$e2" >"$work/r7.txt"
+refuse_case "elevation command" "$work/r7.txt"
+printf 'Bash(%s%s:*)\n' "$e1" "$e2" >"$work/r7b.txt"
+refuse_case "elevation prefix rule" "$work/r7b.txt"
+printf 'Bash(true && %s%s ls)\n' "$e1" "$e2" >"$work/r7c.txt"
+refuse_case "elevation in a chain" "$work/r7c.txt"
+printf 'Bash(git status:*)\nBash(*)\n' >"$work/r8.txt"
+refuse_case "valid and refused mixed" "$work/r8.txt"
+printf 'not a rule\n' >"$work/r9.txt"
+refuse_case "bad form" "$work/r9.txt"
+
+# per-item decline: two single-rule files, "n" for the first and "y" for the second
+newenv
+mkdir -p "$P/.claude"
+printf '{\n  "theme": "dark"\n}\n' >"$P/.claude/settings.json"
+printf 'Bash(first rule:*)\n' >"$work/item1-$n.txt"
+printf 'Bash(second rule:*)\n' >"$work/item2-$n.txt"
+printf 'n\n' | hs settings-apply --target project --project-root "$P" --allow-file "$work/item1-$n.txt" >/dev/null 2>&1
+t_assert_eq "null" "$(jq -c '.permissions' "$P/.claude/settings.json")" "declined item writes nothing"
+t_assert_eq "0" "$(find "$P/.claude" -name '*.bak-*' | wc -l | tr -d ' ')" "declined item writes no backup"
+printf 'y\n' | hs settings-apply --target project --project-root "$P" --allow-file "$work/item2-$n.txt" >/dev/null 2>&1
+t_assert_eq '["Bash(second rule:*)"]' "$(jq -c '.permissions.allow' "$P/.claude/settings.json")" "only the accepted item is written"
+
+# --allow-file is valid with --target project only, and only with the settings subcommands
+newenv
+printf 'Bash(git status:*)\n' >"$work/u-$n.txt"
+t_assert_exit 2 hs settings-diff --target user --allow-file "$work/u-$n.txt"
+t_assert_exit 2 hs settings-apply --target user --allow-file "$work/u-$n.txt" --yes
+t_assert_exit 2 hs settings-diff --allow-file "$work/u-$n.txt" --project-root "$P"
+t_assert_exit 2 hs settings-diff --target project --project-root "$P" --allow-file "$work/missing-$n.txt"
+t_assert_exit 2 hs bootstrap --project-root "$P" --allow-file "$work/u-$n.txt"
+t_assert_eq "no" "$([ -e "$H/.claude/settings.json" ] && echo yes || echo no)" "refused user target writes nothing"
+
+# no --allow-file leaves the project output unchanged
+newenv
+out="$(hs settings-diff --target project --project-root "$P")"
+want='--- /dev/null
++++ b'"$(cd "$P" && pwd -P)"'/.claude/settings.json
+@@ -0,0 +1,5 @@
++{
++  "enabledPlugins": {
++    "harness@samirakhmedov-harness": true
++  }
++}'
+t_assert_eq "$want" "$out" "no allow file leaves the project diff unchanged"
+
 t_summary

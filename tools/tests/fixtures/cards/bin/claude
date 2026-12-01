@@ -7,7 +7,9 @@ set -euo pipefail
 # commit adds bad.txt, which the smoke command of the test rejects), fail (result event of an unclassified
 # failure, exit 1), nodone (ok result, no merge), parked (append to PARKED.md, ok result), limit, auth,
 # cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds).
-# A card without a scenario file behaves as `merge`.
+# A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
+# (an empty placeholder) still gets its worktree and state. Every launch logs a second line
+# `HARNESS_BOARD_DIR=<value or unset>` after the launch line.
 log="${STUB_LOG:?}"
 
 if [ "${1:-}" = auth ]; then
@@ -24,6 +26,7 @@ done
 id="${prompt#/harness:run-card }"
 id="${id%% *}"
 printf 'launch %s night=%s pid=%s\n' "$id" "${NIGHT_RUN:-}" "${HARNESS_NIGHT_PID:-}" >>"$log"
+printf 'HARNESS_BOARD_DIR=%s\n' "${HARNESS_BOARD_DIR-unset}" >>"$log"
 
 words="merge"
 if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
@@ -75,7 +78,7 @@ if [ "$parked" = yes ]; then
 fi
 if [ "$merge" = yes ]; then
   wt="$root/.worktrees/$id"
-  if [ ! -d "$td" ]; then
+  if [ ! -f "$td/state.json" ]; then
     mkdir -p "$td"
     git -C "$root" worktree add -q -b "$id" "$wt" >/dev/null 2>&1
     "${STUB_PBIN:?}/harness-state" init "$td" --task-id "$id" --isolation worktree --branch "$id" --worktree "$wt" >/dev/null

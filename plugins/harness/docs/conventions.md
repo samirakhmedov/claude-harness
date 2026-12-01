@@ -122,7 +122,7 @@ Orchestrators pass inputs as named values in the prompt. Agents read only what i
 - `review-lens`: `DIFF_PATH` (unified diff file), `REPO_PATH` (working tree or worktree at the reviewed ref), `CHANGED_FILES`, `BRIEF` (optional), `CRITERION` (one of section 11). Output: a JSON array of findings (section 11), at most 5.
 - `review-synth`: `FINDINGS` (array of lens outputs), `DIFF_PATH`, `OUT_PATH`, `BRIEF` (optional). Output: the file at `OUT_PATH` in the `review.md` format (section 11), at most 10 findings.
 
-The `fl-*` agents of the flow stages (`fl-scoper`, `fl-topic`, `fl-spec`, `fl-linter`, `fl-release`, `fl-critic`) have their input contracts in section 14.
+The `fl-*` agents of the flow stages (`fl-scoper`, `fl-topic`, `fl-spec`, `fl-linter`, `fl-release`, `fl-critic`) have their input contracts in section 14; fl-decomposer has its inputs in its agent file.
 
 ## 10. Fragment contracts
 
@@ -180,7 +180,7 @@ The review command waits for the user to reply "done" (no output of kept finding
 | Model | Roles |
 |---|---|
 | sonnet | wf-researcher, wf-planner, wf-verifier, review-lens, review-diff orchestrator, fl-scoper, fl-topic, fl-spec, fl-release |
-| opus | wf-critique, review-synth, fl-critic |
+| opus | wf-critique, review-synth, fl-critic, fl-decomposer |
 | haiku | fl-linter, wf-executor (sonnet for judgement-heavy rewrites) |
 
 Step-level tiers: `ladder.json`.
@@ -219,7 +219,7 @@ Names follow section 9 conventions. Questions are asked only by the orchestrator
 - `fl-spec`: `task_dir`, `topic_path`, `project_root`, `iteration`, `mode` (`spec` or `agile-map`).
 - `fl-linter`: `task_dir`, `rules_path`, `paths`, `project_root`. Output: a JSON array of the section 11 finding schema plus a `rule_id` field.
 - `fl-release`: `task_dir`, `project_root`, `iteration`, `mode` (`e2e`, `uat` or `retro`).
-- `fl-critic`: `task_dir`, `stage` (`research`, `spec`, `build` or `release`), `rubric_path`, `artefact_paths`, `iteration`. Verdict PASS or FAIL, written to `critique/<stage>.md`.
+- `fl-critic`: `task_dir`, `stage` (`research`, `spec`, `decompose`, `build` or `release`), `rubric_path`, `artefact_paths`, `iteration`. Verdict PASS or FAIL, written to `critique/<stage>.md`.
 
 Question rules:
 

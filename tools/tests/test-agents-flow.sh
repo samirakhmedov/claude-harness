@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for the six flow agents (fl-*) shipped in the core plugin: lint-clean, model tiers,
+# Tests for the seven flow agents (fl-*) shipped in the core plugin: lint-clean, model tiers,
 # output contracts kept, and the retired inputs and concepts absent. Banned literals are spelled
 # in bracket form or assembled from fragments so this file never contains them.
 set -euo pipefail
@@ -14,7 +14,7 @@ root="$(cd "$here/../.." && pwd -P)"
 cd "$root"
 agents_lint="tools/check-agents.sh"
 dir="plugins/harness/agents"
-names="fl-scoper fl-topic fl-spec fl-linter fl-release fl-critic"
+names="fl-scoper fl-topic fl-spec fl-linter fl-release fl-critic fl-decomposer"
 
 list=""
 for a in $names; do
@@ -25,7 +25,7 @@ done
 # ---- lint-clean
 rc=0
 bash "$agents_lint" $list >/dev/null 2>&1 || rc=$?
-t_assert_eq 0 "$rc" "six flow agents are lint-clean"
+t_assert_eq 0 "$rc" "seven flow agents are lint-clean"
 
 # ---- models (conventions section 13)
 model_of() { sed -n 's/^model: *//p' "$dir/$1.md" | head -n 1; }
@@ -35,6 +35,7 @@ t_assert_eq sonnet "$(model_of fl-spec)" "fl-spec model"
 t_assert_eq sonnet "$(model_of fl-release)" "fl-release model"
 t_assert_eq haiku "$(model_of fl-linter)" "fl-linter model"
 t_assert_eq opus "$(model_of fl-critic)" "fl-critic model"
+t_assert_eq opus "$(model_of fl-decomposer)" "fl-decomposer model"
 
 # ---- output contracts kept
 t_assert_contains "$(cat "$dir/fl-topic.md")" '`blocking`' "fl-topic returns blocking flag"
@@ -42,6 +43,7 @@ for f in label links pros cons facts; do
   t_assert_contains "$(cat "$dir/fl-topic.md")" "\`$f\`" "fl-topic option field $f"
   t_assert_contains "$(cat "$dir/fl-spec.md")" "\`$f\`" "fl-spec option field $f"
   t_assert_contains "$(cat "$dir/fl-scoper.md")" "\`$f\`" "fl-scoper option field $f"
+  t_assert_contains "$(cat "$dir/fl-decomposer.md")" "\`$f\`" "fl-decomposer option field $f"
 done
 t_assert_contains "$(cat "$dir/fl-critic.md")" 'critique/<stage>.md' "fl-critic output path"
 t_assert_contains "$(cat "$dir/fl-critic.md")" 'Verdict: PASS' "fl-critic verdict format"
@@ -50,6 +52,14 @@ t_assert_contains "$(cat "$dir/fl-linter.md")" 'linter skipped: no rules file' "
 t_assert_contains "$(cat "$dir/fl-release.md")" 'PASS-WITH-DEFERRED' "fl-release verdict vocabulary"
 t_assert_contains "$(cat "$dir/fl-release.md")" 'harness-lease' "fl-release evidence through the testing plugin"
 t_assert_contains "$(cat "$dir/fl-scoper.md")" 'makes no network request' "fl-scoper stays offline"
+t_assert_contains "$(cat "$dir/fl-decomposer.md")" 'plan/decomposition.json' "fl-decomposer output json path"
+t_assert_contains "$(cat "$dir/fl-decomposer.md")" 'plan/decomposition.md' "fl-decomposer output view path"
+for r in schema id-format dup-id bad-type bad-lane unknown-module module-cycle unknown-dep self-dep cycle overlap-unordered empty-acceptance bad-size too-large bad-area bad-need bad-spec-ref max-cards decision-ref; do
+  t_assert_contains "$(cat "$dir/fl-decomposer.md")" "\`$r\`" "fl-decomposer lint rule id $r"
+done
+rc=0
+bash "$agents_lint" "$dir/fl-decomposer.md" >/dev/null 2>&1 || rc=$?
+t_assert_eq 0 "$rc" "fl-decomposer is lint-clean"
 
 # ---- dropped inputs and retired concepts are absent
 absent() { # label file extended-regex
