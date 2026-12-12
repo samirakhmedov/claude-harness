@@ -8,6 +8,7 @@ here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
 here="$(cd "$here" && pwd -P)"
 repo_root="$(cd "$here/../.." && pwd -P)"
+# shellcheck disable=SC1091
 # shellcheck source=tools/tests/lib.sh
 . "$here/lib.sh"
 
@@ -190,6 +191,57 @@ if [ -e "$bb/execution/calls.txt" ] || [ -e "$bb/execution" ]; then t_assert_eq 
 v budget-take "$bt" --key p99 --file "$bt/x"
 t_assert_eq 2 "$RC" "bad key is a usage error"
 
+# budget-take: narrative and replay keys
+for nk in p45 p46; do
+  if [ "$nk" = p45 ]; then other=p46; else other=p45; fi
+  # headroom: the key is taken once, then its cap refuses a repeat
+  d="$work/nk-ok-$nk"
+  mkdir -p "$d"
+  cp -R "$FX/good/." "$d/"
+  rm "$d/execution/calls.txt"
+  printf 'LIVE-CLAUDE-CALLS: p45=1 p46=1\n' >"$d/research/answers.md"
+  printf '{"hosts":{"api.example.test":2},"attempts_allowed":3,"attempts_used":1,"source":"x"}\n' >"$d/execution/live-budget.json"
+  expect 0 "PASS budget-take" budget-take "$d" --key "$nk" --file "$d/execution/$nk-calls.txt"
+  t_assert_eq 2 "$(jq -r '.attempts_used' "$d/execution/live-budget.json")" "$nk attempts_used incremented"
+  t_assert_eq 1 "$(jq -r '.hosts["api.example.test"]' "$d/execution/live-budget.json")" "$nk host counter decremented"
+  t_assert_eq 1 "$(wc -l <"$d/execution/$nk-calls.txt" | tr -d ' ')" "$nk counter file has one line"
+  t_assert_contains "$(cat "$d/execution/$nk-calls.txt")" "$nk" "$nk counter line names the key"
+  nkbefore="$(cat "$d/execution/live-budget.json")"
+  expect 1 "BUD-REFUSED" budget-take "$d" --key "$nk" --file "$d/execution/$nk-calls.txt"
+  t_assert_contains "$OUT" "over its cap" "$nk repeat refused by its cap"
+  t_assert_eq "$nkbefore" "$(cat "$d/execution/live-budget.json")" "$nk no budget write on repeat"
+  t_assert_eq 1 "$(wc -l <"$d/execution/$nk-calls.txt" | tr -d ' ')" "$nk no counter write on repeat"
+  # no cap for the key: the cap of the other new key does not cover it
+  d="$work/nk-nocap-$nk"
+  mkdir -p "$d"
+  cp -R "$FX/good/." "$d/"
+  rm "$d/execution/calls.txt"
+  printf 'LIVE-CLAUDE-CALLS: p01=1 %s=1\n' "$other" >"$d/research/answers.md"
+  printf '{"hosts":{"api.example.test":2},"attempts_allowed":3,"attempts_used":1,"source":"x"}\n' >"$d/execution/live-budget.json"
+  nkbefore="$(cat "$d/execution/live-budget.json")"
+  expect 1 "BUD-REFUSED" budget-take "$d" --key "$nk" --file "$d/execution/$nk-calls.txt"
+  t_assert_contains "$OUT" "no cap for $nk" "$nk refused without its own cap"
+  t_assert_eq "$nkbefore" "$(cat "$d/execution/live-budget.json")" "$nk no budget write without a cap"
+  if [ -e "$d/execution/$nk-calls.txt" ]; then t_assert_eq absent present "$nk counter created without a cap"; else t_assert_eq ok ok "$nk no counter without a cap"; fi
+  # no budget file: fail closed and write nothing
+  d="$work/nk-nobudget-$nk"
+  mkdir -p "$d"
+  cp "$FX/bare-task/state.json" "$d/"
+  expect 1 "BUD-MISSING" budget-take "$d" --key "$nk" --file "$d/execution/c.txt"
+  if [ -e "$d/execution" ]; then t_assert_eq "nothing" "something" "$nk wrote without a budget file"; else t_assert_eq ok ok "$nk no write without a budget file"; fi
+  # attempts exhausted: refused even with a cap for the key
+  d="$work/nk-spent-$nk"
+  mkdir -p "$d"
+  cp -R "$FX/good/." "$d/"
+  rm "$d/execution/calls.txt"
+  printf 'LIVE-CLAUDE-CALLS: p45=1 p46=1\n' >"$d/research/answers.md"
+  printf '{"hosts":{"h":0},"attempts_allowed":1,"attempts_used":1,"source":"x"}\n' >"$d/execution/live-budget.json"
+  nkbefore="$(cat "$d/execution/live-budget.json")"
+  expect 1 "attempts_allowed" budget-take "$d" --key "$nk" --file "$d/execution/$nk-calls.txt"
+  t_assert_eq "$nkbefore" "$(cat "$d/execution/live-budget.json")" "$nk no write at attempts_allowed"
+  if [ -e "$d/execution/$nk-calls.txt" ]; then t_assert_eq absent present "$nk counter created at attempts_allowed"; else t_assert_eq ok ok "$nk no counter at attempts_allowed"; fi
+done
+
 # ---- deferred-lint
 expect 1 "DEF-FORMAT" deferred-lint "$FX/bad-deferred.md"
 t_assert_contains "$OUT" "DEF-PRESENT" "present tool detected"
@@ -199,10 +251,12 @@ expect 0 "PASS deferred-lint" deferred-lint "$FX/good/verification/verification.
 dl="$work/dl.md"
 printf -- '- DEFERRED (tool-absent:harness-fixture-only-tool): harness-fixture-only-tool --x\n' >"$dl"
 expect 0 "" deferred-lint "$dl"
+# shellcheck disable=SC2016
 printf '| row | tool | available | source |\n|---|---|---|---|\n| x | `harness-fixture-only-tool` | yes | probe |\n' >"$work/caps.md"
 expect 1 "DEF-PRESENT" deferred-lint "$dl" --caps "$work/caps.md"
 printf '{"tools":{"harness-fixture-only-tool":{"present":true}}}\n' >"$work/caps.json"
 expect 1 "DEF-PRESENT" deferred-lint "$dl" --caps "$work/caps.json"
+# shellcheck disable=SC2016
 printf '| row | tool | available | source |\n|---|---|---|---|\n| x | `harness-fixture-only-tool` | no | probe |\n' >"$work/caps-no.md"
 expect 0 "" deferred-lint "$dl" --caps "$work/caps-no.md"
 printf -- '- DEFERRED (owner-consent): bash boot.sh\n- DEFERRED (hardware): bash cable.sh\n- DEFERRED (sbx-vm): bash vm.sh\n- DEFERRED (owner-install): brew install x\n- DEFERRED (login:harness-fixture-only-tool): harness-fixture-only-tool login\n' >"$dl"
@@ -272,15 +326,20 @@ legal() {
   mkplan "$work/p-legal" "$1"
   expect 0 "PASS gate-lint" gate-lint "$work/p-legal"
 }
+# shellcheck disable=SC2016
 legal 'out=$(cmd_a || true)'
 legal 'cmd_a || { echo "failed"; exit 1; }'
 legal 'if ! a_cmd && ! b_cmd; then echo x; exit 1; fi'
 legal 'echo "a && b || echo c | grep -q d"'
+# shellcheck disable=SC2016
 legal 'if [[ -n "$x" && -n "$y" ]]; then echo ok; fi'
+# shellcheck disable=SC2016
 legal 'x=$(cmd_a && cmd_b)'
 legal 'if command -v tool_x >/dev/null; then tool_x --check; else echo "DEFERRED (tool-absent:tool_x): tool_x --check"; fi'
 legal 'echo "DEFERRED (owner-consent): bash boot.sh"'
+# shellcheck disable=SC2016
 legal 'echo "DEFERRED line outside the canonical form: $bad"'
+# shellcheck disable=SC2016
 legal 'n=$(printf "x\n" | grep -c x || true)'
 # each illegal form is reported with its code
 illegal() { # illegal <code> <line>
@@ -296,6 +355,7 @@ illegal GAT-OR 'a_cmd || true'
 illegal GAT-OR 'a_cmd || :'
 illegal GAT-OR 'a_cmd || printf "x\n"'
 illegal GAT-OPTIN 'RUN_GRADLE=1 gradle test'
+# shellcheck disable=SC2016
 illegal GAT-OPTIN 'if [ -n "${RUN_E2E:-}" ]; then e2e; fi'
 illegal GAT-DEFERRED 'echo "DEFERRED (daemon-down:docker): docker info"'
 illegal GAT-DEFERRED 'echo "DEFERRED (login:claude): claude -p x"'
@@ -304,6 +364,7 @@ illegal GAT-DEFERRED 'if true; then echo "DEFERRED: no class"; fi'
 illegal GAT-AND 'if true; then
   a_cmd && b_cmd
 fi'
+# shellcheck disable=SC2016
 illegal GAT-BANG 'for f in a b; do
   ! grep -q x "$f"
 done'
