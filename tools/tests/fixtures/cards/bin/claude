@@ -9,6 +9,17 @@ set -euo pipefail
 # cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds), holdwait (before
 # anything else, wait up to 10 seconds for a `WAIT lane` line in the night report, so another lane is
 # provably idle while this card is in flight).
+# Words that keep a card alive until it is stopped: hang (after the init line and the optional holdwait,
+# create the files below and wait), child (start an in-group `/bin/sleep 60`), detach (start a grandchild
+# that calls os.setsid() and then runs `/bin/sleep 60`, so it leaves the card group), trapterm (run
+# `trap '' TERM` before anything is started, so the group needs KILL), lateadvance=N (after the ready file
+# exists, move the fake clock file forward by N seconds; advance=N acts before the init line, lateadvance=N
+# acts after the ready file). The pid files live in `$STUB_ROOT/pids/`, one set per card id `<ID>`:
+# `<ID>.leader` holds the line `pid=<stub pid> pgid=<stub process group id>` and is written first,
+# `<ID>.child` holds the pid of the in-group sleep, `<ID>.detached` holds the pid of the detached process
+# and is written by the Python block after os.setsid(), `<ID>.ready` holds the line `ready` and is written
+# last. Every wait is bounded: the hang loop runs at most 120 times over `/bin/sleep 0.5` (60 seconds) and
+# the grandchildren last 60 seconds, so nothing outlives a failed test for long. The stub kills nothing.
 # A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
 # (an empty placeholder) still gets its worktree and state. Every launch logs a second line
 # `HARNESS_BOARD_DIR=<value or unset>` after the launch line and a third line
@@ -40,6 +51,7 @@ words="merge"
 if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
 cost=0.25
 merge=no bad=no fail=no parked=no limit=no auth=no advance=0 holdwait=no
+hang=no child=no detach=no trapterm=no lateadvance=0
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -52,6 +64,11 @@ for w in $words; do
     cost=*) cost="${w#cost=}" ;;
     advance=*) advance="${w#advance=}" ;;
     holdwait) holdwait=yes ;;
+    hang) hang=yes ;;
+    child) child=yes ;;
+    detach) detach=yes ;;
+    trapterm) trapterm=yes ;;
+    lateadvance=*) lateadvance="${w#lateadvance=}" ;;
   esac
 done
 
@@ -73,6 +90,36 @@ if [ "$holdwait" = yes ]; then
     /bin/sleep 0.05
     n=$((n + 1))
   done
+fi
+
+if [ "$hang" = yes ]; then
+  pids="$root/pids"
+  mkdir -p "$pids"
+  if [ "$trapterm" = yes ]; then trap '' TERM; fi
+  printf 'pid=%s pgid=%s\n' "$$" "$(ps -o pgid= -p "$$" | tr -d ' ')" >"$pids/$id.leader"
+  if [ "$child" = yes ]; then
+    /bin/sleep 60 &
+    printf '%s\n' "$!" >"$pids/$id.child"
+  fi
+  if [ "$detach" = yes ]; then
+    python3 -I -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); os.execv("/bin/sleep", ["/bin/sleep", "60"])' "$pids/$id.detached" &
+    n=0
+    while [ ! -s "$pids/$id.detached" ] && [ "$n" -lt 100 ]; do
+      /bin/sleep 0.05
+      n=$((n + 1))
+    done
+  fi
+  printf 'ready\n' >"$pids/$id.ready"
+  if [ "$lateadvance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
+    now="$(cat "$HARNESS_RUN_CLOCK_FILE")"
+    printf '%s\n' $((now + lateadvance)) >"$HARNESS_RUN_CLOCK_FILE"
+  fi
+  n=0
+  while [ "$n" -lt 120 ]; do
+    /bin/sleep 0.5
+    n=$((n + 1))
+  done
+  exit 0
 fi
 
 if [ "$limit" = yes ]; then
