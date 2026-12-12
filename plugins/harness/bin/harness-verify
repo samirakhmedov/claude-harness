@@ -7,7 +7,7 @@ set -euo pipefail
 #   harness-verify records <task_dir>
 #   harness-verify owner-checks <task_dir>
 #   harness-verify budget <task_dir>
-#   harness-verify budget-take <task_dir> --key p01|p40|p44 --file COUNTER_FILE [--host NAME]
+#   harness-verify budget-take <task_dir> --key p01|p40|p44|p45|p46 --file COUNTER_FILE [--host NAME]
 #   harness-verify deferred-lint <verification.md> [--caps FILE]
 #   harness-verify vocab <verification.md>
 #   harness-verify features check --old F --new F --actor executor|verifier
@@ -55,7 +55,7 @@ USAGE = """usage: harness-verify <command> ...
   records <task_dir>
   owner-checks <task_dir>
   budget <task_dir>
-  budget-take <task_dir> --key p01|p40|p44 --file COUNTER_FILE [--host NAME]
+  budget-take <task_dir> --key p01|p40|p44|p45|p46 --file COUNTER_FILE [--host NAME]
   deferred-lint <verification.md> [--caps FILE]
   vocab <verification.md>
   features check --old F --new F --actor executor|verifier
@@ -600,8 +600,8 @@ def cmd_budget_take(argv):
     task = pos[0]
     key = opts.get("--key")
     cfile = opts.get("--file")
-    if key not in ("p01", "p40", "p44"):
-        usage("--key must be p01, p40 or p44")
+    if key not in ("p01", "p40", "p44", "p45", "p46"):
+        usage("--key must be p01, p40, p44, p45 or p46")
     if not cfile:
         usage("--file COUNTER_FILE is required")
     if not os.path.isdir(task):
