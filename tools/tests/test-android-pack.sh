@@ -8,7 +8,7 @@ here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
-# shellcheck source=tools/tests/lib.sh
+# shellcheck source=/dev/null
 . "$here/lib.sh"
 
 PLUGIN="$root/plugins/harness"
@@ -30,6 +30,7 @@ mkstub() { # dir name body
   chmod +x "$1/$2"
 }
 mkstub "$fakebin" java 'echo "openjdk version \"21.0.3\" 2024-04-16" >&2'
+# shellcheck disable=SC2016 # the stub body is script text written to a file; it must not expand here
 mkstub "$fakebin" adb 'case "$*" in *get-state*) echo "${FAKE_ADB_STATE:-device}" ;; *) exit 0 ;; esac'
 mkstub "$fakebin" docker 'exit 1'
 mkstub "$fakebin" claude 'echo "2.1.322 (Claude Code)"'
@@ -111,5 +112,39 @@ out="$("$BASH_BIN" "$PRE" --list-only example.org 'bad host' example.org)"
 t_assert_eq "example.org" "$out" "net-preflight de-duplicates and validates hosts"
 t_assert_exit 2 "$BASH_BIN" "$PRE"
 t_assert_exit 2 "$BASH_BIN" "$PRE" --bogus
+
+# ---- unattended settings fragment and the pack host list (data files, jq only)
+frag="$PACK/unattended-settings.json"
+hostlist="$PACK/network-hosts.json"
+t_assert_exit 0 jq -e . "$frag"
+t_assert_eq '["permissions","sandbox"]' "$(jq -c 'keys' "$frag")" "fragment top-level keys"
+t_assert_eq '["allow"]' "$(jq -c '.permissions|keys' "$frag")" "permissions keys"
+t_assert_eq '["excludedCommands"]' "$(jq -c '.sandbox|keys' "$frag")" "sandbox keys"
+
+t_assert_eq '["./gradlew *","adb *"]' "$(jq -c '.sandbox.excludedCommands' "$frag")" "excluded commands"
+t_assert_exit 0 jq -e '.sandbox.excludedCommands | length == 2' "$frag"
+
+t_assert_eq '["Bash(./gradlew:*)","Bash(adb:*)"]' "$(jq -c '.permissions.allow' "$frag")" "allow rules"
+allow_only='(.permissions.allow|length) > 0 and all(.permissions.allow[]; test("^Bash\\((\\./gradlew|adb):\\*\\)$"))'
+t_assert_exit 0 jq -e "$allow_only" "$frag"
+jq '.permissions.allow += ["Bash(bash:*)"]' "$frag" >"$work/planted-allow.json"
+t_assert_exit 1 jq -e "$allow_only" "$work/planted-allow.json"
+
+# shellcheck disable=SC2016 # jq variables, not shell expansions
+allow_in_excluded='(.sandbox.excludedCommands | map(split(" ")[0])) as $ex | all(.permissions.allow[]; . as $r | any($ex[]; . as $c | $r == "Bash(" + $c + ":*)"))'
+t_assert_exit 0 jq -e "$allow_in_excluded" "$frag"
+t_assert_exit 1 jq -e "$allow_in_excluded" "$work/planted-allow.json"
+
+hosts_empty='.schema==1 and (.hosts|type=="array") and (.hosts|length==0)'
+t_assert_exit 0 jq -e "$hosts_empty" "$hostlist"
+jq '.hosts += ["example.org"]' "$hostlist" >"$work/planted-hosts.json"
+t_assert_exit 1 jq -e "$hosts_empty" "$work/planted-hosts.json"
+
+readme="$(cat "$PACK/README.md")"
+t_assert_contains "$readme" "unattended-settings.json" "readme names the fragment"
+t_assert_contains "$readme" "network-hosts.json" "readme names the host list"
+t_assert_contains "$readme" "./gradlew *" "readme names the gradlew excluded command"
+t_assert_contains "$readme" "adb *" "readme names the adb excluded command"
+t_assert_contains "$readme" "An empty list means no host is approved." "readme states the empty list meaning"
 
 t_summary
