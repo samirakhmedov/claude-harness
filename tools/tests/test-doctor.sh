@@ -9,6 +9,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 DOCTOR="$root/plugins/harness/bin/harness-doctor"
@@ -34,10 +35,11 @@ mkfake curl 'exit "${FAKE_CURL_RC:-0}"'
 mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does not provide shell access." >&2; exit 1'
 
 # docx <env assignments...> <command...>: runs with a clean harness environment, the fake HOME and the fake PATH.
+# The free-space hook is pinned to a healthy value so no case depends on the host disk; a case overrides it per call.
 docx() {
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_HOSTNAME -u HARNESS_FAKE_UNAME_S \
-    -u HARNESS_MIN_CLAUDE -u XDG_STATE_HOME HOME="$fakehome" PATH="$fakebin:$PATH" "$@"
+    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME HOME="$fakehome" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 "$@"
 }
 doc() { docx "$BASH_BIN" "$DOCTOR" "$@"; }
 
@@ -330,6 +332,82 @@ rc=0
 docx PATH="$minbin" "$BASH_BIN" "$DOCTOR" write --data-dir "$work/min1" >/dev/null 2>&1 || rc=$?
 t_assert_eq 0 "$rc" "write without timeout or shasum"
 t_assert_exit 0 doc validate "$work/min1/host-capabilities.json"
+
+# ---- disk-free row: boundaries through the hook, decimal GB (50 GB = 50000000000 bytes)
+for v in 50000000001 50000000000; do
+  rc=0
+  out="$(docx HARNESS_FAKE_FREE_BYTES="$v" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+  t_assert_eq 0 "$rc" "disk-free $v exits 0"
+  t_assert_not_contains "$out" "disk-free" "disk-free $v prints no row"
+done
+for v in 49999999999 20000000000; do
+  rc=0
+  out="$(docx HARNESS_FAKE_FREE_BYTES="$v" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+  t_assert_eq 0 "$rc" "disk-free $v exits 0"
+  t_assert_contains "$out" "WARN disk-free:" "disk-free $v is a warning"
+done
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES=49999999999 "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+t_assert_contains "$out" "49.9 GB" "disk-free just below 50 GB is shown truncated"
+t_assert_not_contains "$out" "50.0" "disk-free never rounds up to 50.0"
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES=20000000000 "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+t_assert_contains "$out" "20.0 GB" "disk-free at the critical edge is shown as 20.0"
+for v in 19999999999 0; do
+  rc=0
+  out="$(docx HARNESS_FAKE_FREE_BYTES="$v" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+  t_assert_eq 1 "$rc" "disk-free $v exits 1"
+  t_assert_contains "$out" "FAIL disk-free:" "disk-free $v is a FAIL row"
+  t_assert_contains "$out" "critical" "disk-free $v says critical"
+  dferr="$(docx HARNESS_FAKE_FREE_BYTES="$v" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>&1 >/dev/null)" || true
+  t_assert_contains "$dferr" "harness-doctor: 1 FAIL row(s)" "disk-free $v is counted as one FAIL row"
+done
+
+# an invalid hook value is a usage error
+t_assert_exit 2 docx HARNESS_FAKE_FREE_BYTES=abc "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1"
+# a leading-zero value is read as decimal 50, not octal: the byte count in the row proves the reading
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES=000000000050 "$BASH_BIN" "$DOCTOR" check --data-dir "$work/disk1" 2>/dev/null)" || rc=$?
+t_assert_eq 1 "$rc" "leading-zero hook value exits 1"
+t_assert_contains "$out" "FAIL disk-free:" "leading-zero hook value is critical"
+t_assert_contains "$out" "(50 bytes)" "leading-zero hook value is read as decimal"
+
+# python3 absent: the row is DEFERRED with the command, never OK, and the run does not exit clean
+nopy="$work/nopy"
+mkdir -p "$nopy"
+for t in bash git jq uname mktemp rm mkdir cp mv cat date sw_vers env; do
+  src="$(command -v "$t" 2>/dev/null || true)"
+  [ -n "$src" ] || continue
+  ln -s "$src" "$nopy/$t"
+done
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES= PATH="$nopy" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/nopy-data" 2>/dev/null)" || rc=$?
+t_assert_contains "$out" "DEFERRED (tool-absent:python3): python3 -I -c" "python3 absent gives a DEFERRED row with the command"
+t_assert_not_contains "$out" "OK disk-free" "python3 absent is never an OK disk-free row"
+if [ "$rc" -ne 0 ]; then t__pass; else t__fail "python3 absent must not exit clean"; fi
+
+# unhooked, data directory missing: the measuring block runs on the nearest existing parent
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES= "$BASH_BIN" "$DOCTOR" check --data-dir "$work/missing/a/b" 2>/dev/null)" || rc=$?
+t_assert_not_contains "$out" "DEFERRED (tool-absent:python3)" "unhooked run measures with python3"
+t_assert_not_contains "$out" "cannot be measured" "missing data directory falls back to an existing parent"
+# parity with a direct read: the two reads happen within one second, so a threshold crossing between them
+# is the only (negligible) source of a flake
+mkdir -p "$work/par"
+exp="$(python3 -I -c 'import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free)' "$work/par")"
+out="$(docx HARNESS_FAKE_FREE_BYTES= "$BASH_BIN" "$DOCTOR" check --data-dir "$work/par/x/y" 2>/dev/null)" || true
+if [ "$exp" -lt 20000000000 ]; then
+  t_assert_contains "$out" "FAIL disk-free:" "unhooked row matches the direct read (critical)"
+elif [ "$exp" -lt 50000000000 ]; then
+  t_assert_contains "$out" "WARN disk-free:" "unhooked row matches the direct read (warning)"
+else
+  t_assert_not_contains "$out" "disk-free" "unhooked row matches the direct read (healthy)"
+fi
+
+# minimal PATH, unhooked: python3 is on the minimal PATH, so the row is measured, not deferred
+out="$(docx HARNESS_FAKE_FREE_BYTES= PATH="$minbin" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/min2" 2>/dev/null)" || true
+t_assert_not_contains "$out" "DEFERRED (tool-absent:python3)" "minimal PATH measures disk-free"
+t_assert_not_contains "$out" "cannot be measured" "minimal PATH measures disk-free without error"
 
 # ---- snapshot
 task="$work/task-x"
