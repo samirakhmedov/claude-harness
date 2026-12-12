@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Driver discovery and invocation for the device pool. Sourced, never executed; safe under `set -euo pipefail`.
 # Requires lib/portable.sh to be sourced first (h_timeout, h_mtime, h_have).
 #
@@ -23,14 +24,18 @@ DRV_QUIET=0
 DRV_USABLE=0
 DRV_REASON=""
 
-# drv_home: prints the data directory ($HARNESS_HOME, else $HOME/.claude/harness).
+# drv_home: prints the data directory ($HARNESS_HOME, else ${XDG_STATE_HOME:-$HOME/.local/state}/harness).
 drv_home() {
   if [ -n "${HARNESS_HOME:-}" ]; then
     printf '%s\n' "$HARNESS_HOME"
     return 0
   fi
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    printf '%s\n' "$XDG_STATE_HOME/harness"
+    return 0
+  fi
   [ -n "${HOME:-}" ] || return 1
-  printf '%s\n' "$HOME/.claude/harness"
+  printf '%s\n' "$HOME/.local/state/harness"
 }
 
 # drv_pool_dir <name>: state directory of one driver's pool.

@@ -27,7 +27,7 @@ deny() {
 }
 
 if [ "${HARNESS_GUARD:-}" = "off" ]; then
-  guard_home="${HARNESS_HOME:-${HOME:-}/.claude/harness}"
+  guard_home="${HARNESS_HOME:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/harness}"
   line="harness-guard: bypassed by HARNESS_GUARD=off at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '%s\n' "$line" >&2
   if mkdir -p "$guard_home" 2>/dev/null; then

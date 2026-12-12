@@ -25,8 +25,11 @@ mkfake() { # name body
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$fakebin/$1"
   chmod +x "$fakebin/$1"
 }
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake docker 'case "${1:-}" in --version) echo "Docker version 27.0.1, build fake" ;; info) exit 1 ;; *) exit 0 ;; esac'
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake claude 'echo "${FAKE_CLAUDE_VERSION:-2.1.322} (Claude Code)"'
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake curl 'exit "${FAKE_CURL_RC:-0}"'
 mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does not provide shell access." >&2; exit 1'
 
@@ -34,7 +37,7 @@ mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does 
 docx() {
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_HOSTNAME -u HARNESS_FAKE_UNAME_S \
-    -u HARNESS_MIN_CLAUDE HOME="$fakehome" PATH="$fakebin:$PATH" "$@"
+    -u HARNESS_MIN_CLAUDE -u XDG_STATE_HOME HOME="$fakehome" PATH="$fakebin:$PATH" "$@"
 }
 doc() { docx "$BASH_BIN" "$DOCTOR" "$@"; }
 
@@ -55,8 +58,11 @@ d1="$work/d1"
 p3="$(docx HARNESS_HOME="$h1" "$BASH_BIN" "$DOCTOR" write --data-dir "$d1" 2>/dev/null)"
 t_assert_eq "$d1/host-capabilities.json" "$p3" "--data-dir beats HARNESS_HOME"
 p4="$(doc write 2>/dev/null)"
-t_assert_eq "$fakehome/.claude/harness/host-capabilities.json" "$p4" "default under HOME"
-rm -rf "$fakehome/.claude"
+# Decision basis (owner answers Q-R2 and Q-R2a, hard rule 9): the default data directory moved
+# from the old default under HOME to the XDG state directory, so the default is now
+# $HOME/.local/state/harness (docx unsets XDG_STATE_HOME, so the HOME fallback applies).
+t_assert_eq "$fakehome/.local/state/harness/host-capabilities.json" "$p4" "default under HOME"
+rm -rf "$fakehome/.local"
 
 # ---- profile truth table
 for is in unset 0 1; do
@@ -331,6 +337,7 @@ mkdir -p "$task"
 snap="$(docx HARNESS_DRIVER_DIRS="$drv_fx" "$BASH_BIN" "$DOCTOR" --snapshot "$task" 2>/dev/null)"
 t_assert_eq "$task/execution/host-capabilities.md" "$snap" "snapshot path"
 md="$(cat "$task/execution/host-capabilities.md")"
+# shellcheck disable=SC2016 # fixture text is meant literal
 t_assert_contains "$md" '`host` profile' "snapshot profile"
 t_assert_contains "$md" "| \`git\` | yes |" "snapshot tool table"
 t_assert_contains "$md" "| \`fake-unusable\` | no (DEFERRED) |" "snapshot driver table"
@@ -361,6 +368,7 @@ t_assert_eq builtin "$(jqf "$pz_path" .gates_source)" "none gates source"
 t_assert_eq 0 "$(jqf "$pz_path" '.rows | length')" "none has no rows"
 t_assert_eq "test -f|bash -n|jq empty|python3 -m py_compile|grep -q" "$(jqf "$pz_path" '[.builtin_gates[].command] | join("|")')" "builtin gate list"
 t_assert_exit 2 doc --discover
+# shellcheck disable=SC2015 # t__pass only increments a counter and cannot fail, so t__fail runs only when the test is false
 [ ! -e "$FX/projects/none/.tasks" ] && t__pass || t__fail "discover must not write into the fixtures"
 
 t_summary

@@ -11,7 +11,7 @@ set -euo pipefail
 #   --discover             write <project>/.tasks/_harness/project-profile.json (needs --project-root)
 #   validate <file>        check a capability file against the schema (unknown keys are errors)
 # Options: --data-dir D   --project-root D   --plugin-root D   --net (probe network capabilities)
-# Data directory: --data-dir > HARNESS_HOME > $HOME/.claude/harness. The file is host-capabilities.json.
+# Data directory: --data-dir > HARNESS_HOME > ${XDG_STATE_HOME:-$HOME/.local/state}/harness. The file is host-capabilities.json.
 # Profile: sbx iff the sandbox marker is set, SANDBOX_NAME is non-empty and uname -s is Linux, else host;
 # HARNESS_PROFILE overrides (logged). This script is the only place in the plugin that reads the marker.
 # Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE.
@@ -192,7 +192,7 @@ row() { # status name detail
 }
 
 cmd_check() {
-  local fails=0 line name rest present path ver req key val counts usable unusable total file why
+  local fails=0 line name rest present path ver req key val counts usable unusable total file why old_home data_now
   measure "$net"
   while IFS= read -r line; do
     name="${line%%$'\t'*}"
@@ -255,6 +255,14 @@ cmd_check() {
     row OK capability-file "valid and fresh"
   else
     row WARN capability-file "$why; run /harness:setup"
+  fi
+  # old-home: the previous default location; reported only, never moved or written.
+  if [ -n "${HOME:-}" ]; then
+    old_home="$HOME/.claude/harness"
+    data_now="$(cap_data_dir "$data_dir_arg" 2>/dev/null || true)"
+    if [ -d "$old_home" ] && [ "$data_now" != "$old_home" ] && ! [ "$data_now" -ef "$old_home" ]; then
+      row WARN old-home "$old_home exists and is not the data directory $data_now; nothing is moved automatically, see $plugin_root/docs/migration.md"
+    fi
   fi
   if [ "$fails" -gt 0 ]; then
     echo "harness-doctor: $fails FAIL row(s)" >&2

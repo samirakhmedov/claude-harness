@@ -25,10 +25,13 @@ mkfake() { # name body
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$fakebin/$1"
   chmod +x "$fakebin/$1"
 }
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake docker 'case "${1:-}" in --version) echo "Docker version 27.0.1, build fake" ;; info) exit 1 ;; *) exit 0 ;; esac'
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake claude 'echo "${FAKE_CLAUDE_VERSION:-2.1.322} (Claude Code)"'
 mkfake curl 'exit 0'
 mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does not provide shell access." >&2; exit 1'
+# shellcheck disable=SC2016 # fixture text is meant literal
 mkfake git 'if [ "${1:-}" = ls-remote ]; then echo "ls-remote $*" >>"${FAKE_GIT_LOG:-/dev/null}"; echo "SECRET-LOOKING-OUTPUT abc123"; echo "SECRET-ERR" >&2; exit "${FAKE_GIT_RC:-0}"; fi; PATH="${PATH#*:}" exec git "$@"'
 
 cnt() { wc -l <"$1" | tr -d ' '; }
@@ -73,35 +76,40 @@ t_assert_exit 0 hs --help
 # ---- bootstrap: idempotent, records created paths
 newenv
 hs bootstrap --project-root "$P" >/dev/null
-t_assert_eq "yes" "$([ -d "$H/.claude/harness" ] && echo yes || echo no)" "data dir created"
+# Decision basis (owner answers Q-R2 and Q-R2a, hard rule 9): the default data directory moved from
+# the old default to the XDG state directory, so the data dir is now $H/.local/state/harness.
+# The recorded-path count rose from 4 to 5 because bootstrap now creates .local, .local/state and
+# .local/state/harness (plus .tasks and .tasks/_harness). The pre-existing-directory scenario below
+# now pre-creates .local/state instead.
+t_assert_eq "yes" "$([ -d "$H/.local/state/harness" ] && echo yes || echo no)" "data dir created"
 t_assert_eq "yes" "$([ -d "$P/.tasks/_harness" ] && echo yes || echo no)" "project dir created"
-s1="$(cat "$H/.claude/harness/setup-state.json")"
+s1="$(cat "$H/.local/state/harness/setup-state.json")"
 l1="$(find "$H" "$P" | sort)"
 hs bootstrap --project-root "$P" >/dev/null
-s2="$(cat "$H/.claude/harness/setup-state.json")"
+s2="$(cat "$H/.local/state/harness/setup-state.json")"
 l2="$(find "$H" "$P" | sort)"
 t_assert_eq "$s1" "$s2" "second bootstrap leaves the state unchanged"
 t_assert_eq "$l1" "$l2" "second bootstrap creates nothing"
-t_assert_eq "4" "$(jq '.created | length' "$H/.claude/harness/setup-state.json")" "four recorded paths"
+t_assert_eq "5" "$(jq '.created | length' "$H/.local/state/harness/setup-state.json")" "five recorded paths"
 
 # ---- teardown removes only recorded paths
 printf 'keep\n' >"$P/.tasks/keep.txt"
-printf 'keep\n' >"$H/.claude/harness/other.txt"
+printf 'keep\n' >"$H/.local/state/harness/other.txt"
 hs teardown --project-root "$P" >/dev/null
 t_assert_eq "no" "$([ -d "$P/.tasks/_harness" ] && echo yes || echo no)" "recorded project dir removed"
 t_assert_eq "yes" "$([ -f "$P/.tasks/keep.txt" ] && echo yes || echo no)" "unrecorded file kept"
 t_assert_eq "yes" "$([ -d "$P/.tasks" ] && echo yes || echo no)" "non-empty .tasks kept"
-t_assert_eq "yes" "$([ -f "$H/.claude/harness/other.txt" ] && echo yes || echo no)" "unrecorded data file kept"
-t_assert_eq "no" "$([ -f "$H/.claude/harness/setup-state.json" ] && echo yes || echo no)" "state removed"
+t_assert_eq "yes" "$([ -f "$H/.local/state/harness/other.txt" ] && echo yes || echo no)" "unrecorded data file kept"
+t_assert_eq "no" "$([ -f "$H/.local/state/harness/setup-state.json" ] && echo yes || echo no)" "state removed"
 
 # pre-existing directories are never recorded, so they survive teardown
 newenv
-mkdir -p "$P/.tasks" "$H/.claude"
+mkdir -p "$P/.tasks" "$H/.local/state"
 hs bootstrap --project-root "$P" >/dev/null
 hs teardown --project-root "$P" >/dev/null
 t_assert_eq "yes" "$([ -d "$P/.tasks" ] && echo yes || echo no)" "pre-existing .tasks survives"
-t_assert_eq "yes" "$([ -d "$H/.claude" ] && echo yes || echo no)" "pre-existing .claude survives"
-t_assert_eq "no" "$([ -d "$H/.claude/harness" ] && echo yes || echo no)" "created data dir removed"
+t_assert_eq "yes" "$([ -d "$H/.local/state" ] && echo yes || echo no)" "pre-existing .local/state survives"
+t_assert_eq "no" "$([ -d "$H/.local/state/harness" ] && echo yes || echo no)" "created data dir removed"
 t_assert_exit 0 hs teardown --project-root "$P"
 
 # ---- settings-diff writes nothing; settings-apply honours "n" and consent
@@ -141,7 +149,7 @@ t_assert_eq "true" "$(jq '.permissions.deny | index("Bash(my custom rule:*)") !=
 t_assert_eq "true" "$(jq '.permissions.deny | index("Bash(git commit --no-verify:*)") != null' "$f")" "template rule merged"
 t_assert_eq "0" "$(jq '.permissions.deny | length - (unique | length)' "$f")" "no duplicate rules"
 t_assert_eq 'Bash(ls:*)' "$(jq -r '.permissions.allow[0]' "$f")" "allow list kept"
-t_assert_eq "1" "$(jq '.backups | length' "$H/.claude/harness/setup-state.json")" "backup recorded in the state"
+t_assert_eq "1" "$(jq '.backups | length' "$H/.local/state/harness/setup-state.json")" "backup recorded in the state"
 
 out="$(hs settings-apply --target user </dev/null 2>&1)"
 t_assert_contains "$out" "no changes" "second apply is a no-op"
@@ -185,6 +193,8 @@ if [ "$(uname -s)" = Linux ]; then other="darwin"; fi
 w1="su"
 w2="do"
 items="$work/items.txt"
+# shellcheck disable=SC2016 # fixture text is meant literal
+# shellcheck disable=SC2028 # fixture text is meant literal
 {
   echo '# id|os|safe|tool|description|command'
   echo 'stub-a|any|yes|harness-no-such-tool-a|stub a|printf "a\n" >>"$STUB_LOG"'
@@ -202,7 +212,7 @@ t_assert_eq "0" "$(cnt "$log")" "plan runs nothing"
 
 hsx STUB_LOG="$log" -- install --item stub-a --yes --items-file "$items" >/dev/null
 t_assert_eq "a" "$(cat "$log")" "safe item with --yes ran"
-t_assert_eq "stub-a" "$(jq -r '.installs[0].id' "$H/.claude/harness/setup-state.json")" "install recorded"
+t_assert_eq "stub-a" "$(jq -r '.installs[0].id' "$H/.local/state/harness/setup-state.json")" "install recorded"
 
 : >"$log"
 printf 'n\n' | hsx STUB_LOG="$log" -- install --item stub-b --yes --items-file "$items" >/dev/null 2>&1
@@ -236,7 +246,7 @@ t_assert_contains "$(cat "$work/check.out")" "setup-state" "check shows the setu
 
 out="$(hsx FAKE_CLAUDE_VERSION=2.1.300 -- verify --plugin-root "$PLUGIN" --project-root "$P" 2>&1)"
 t_assert_contains "$out" "no previous capability file" "verify without a stored file"
-t_assert_eq "no" "$([ -f "$H/.claude/harness/host-capabilities.json" ] && echo yes || echo no)" "verify never writes the stored file"
+t_assert_eq "no" "$([ -f "$H/.local/state/harness/host-capabilities.json" ] && echo yes || echo no)" "verify never writes the stored file"
 env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME HOME="$H" PATH="$fakebin:$PATH" FAKE_CLAUDE_VERSION=2.1.300 \
   "$BASH_BIN" "$DOCTOR" write --plugin-root "$PLUGIN" --project-root "$P" >/dev/null 2>&1
 out="$(hsx FAKE_CLAUDE_VERSION=2.1.322 -- verify --plugin-root "$PLUGIN" --project-root "$P" 2>&1)"
@@ -296,7 +306,7 @@ t_assert_eq '["Bash(ls:*)","Bash(git status:*)","Read(./docs/**)"]' "$(jq -c '.p
 t_assert_eq '["Read(**/.env)"]' "$(jq -c '.permissions.deny' "$f")" "deny list untouched"
 t_assert_eq "dark" "$(jq -r '.theme' "$f")" "unrelated key kept"
 t_assert_eq "null" "$(jq -c '.enabledPlugins' "$f")" "no plugin key added by the allow path"
-t_assert_eq "1" "$(jq '.backups | length' "$H/.claude/harness/setup-state.json")" "allow backup recorded in the state"
+t_assert_eq "1" "$(jq '.backups | length' "$H/.local/state/harness/setup-state.json")" "allow backup recorded in the state"
 cp "$f" "$work/after-allow.json"
 out="$(hs settings-apply --target project --project-root "$P" --allow-file "$rules" --yes 2>&1)"
 t_assert_contains "$out" "no changes" "second allow apply is a no-op"
