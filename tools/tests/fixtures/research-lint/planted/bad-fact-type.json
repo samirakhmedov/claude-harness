@@ -1,0 +1,17 @@
+[
+  {
+    "question": "Which tool?",
+    "blocking": false,
+    "options": [
+      {
+        "label": "Tool X",
+        "links": [],
+        "pros": ["stable"],
+        "cons": ["new"],
+        "facts": [
+          42
+        ]
+      }
+    ]
+  }
+]

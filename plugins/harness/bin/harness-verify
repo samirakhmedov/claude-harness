@@ -12,10 +12,11 @@ set -euo pipefail
 #   harness-verify vocab <verification.md>
 #   harness-verify features check --old F --new F --actor executor|verifier
 #   harness-verify gate-lint <plan_dir>
+#   harness-verify research-lint <path>...
 #
 # Exit 0 clean, 1 findings (one per line on stdout, each starting with a stable code), 2 usage or a
 # missing input path. Codes: REC- records, OWN- owner checks, BUD- budget, DEF- DEFERRED lines,
-# VOC- coverage vocabulary, FEA- features.json, GAT- gate lint.
+# VOC- coverage vocabulary, FEA- features.json, GAT- gate lint, RSL- research lint.
 #
 # Absent optional artefacts never fail a subcommand (an ordinary task has no owner-checks.md, no
 # live-budget.json, no decisions.md, no verification.md and no scratch directory): a finding needs a
@@ -34,6 +35,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 exec python3 -I - "$@" <<'PY'
+import datetime
 import glob
 import json
 import os
@@ -60,6 +62,7 @@ USAGE = """usage: harness-verify <command> ...
   vocab <verification.md>
   features check --old F --new F --actor executor|verifier
   gate-lint <plan_dir>
+  research-lint <path>...
 exit 0 clean, 1 findings, 2 usage"""
 
 
@@ -1228,6 +1231,302 @@ def cmd_gate_lint(argv):
     return finish("gate-lint", findings, "%d gate(s), 0 findings" % nparts)
 
 
+# ---- research-lint ------------------------------------------------------------------------------------------
+
+RSL_URL = re.compile(r'https?://[^\s|;<>"]+')
+RSL_REPO = re.compile(r"(?<![\w./-])[\w./-]*[A-Za-z_][\w./-]*:\d+(?:-\d+)?")
+RSL_ID = re.compile(r"\bF-(\d+)\b")
+RSL_CLAIM = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?F-(\d+)\b")
+RSL_UNVER = re.compile(r"\bunverified\b", re.I)
+RSL_FENCE_OPEN = re.compile(r"^\s{0,3}```\s*([A-Za-z0-9_-]*)")
+RSL_FENCE_CLOSE = re.compile(r"^\s{0,3}```\s*$")
+RSL_SEP = re.compile(r"^:?-+:?$")
+RSL_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+RSL_TABLE_COLS = ("url", "retrieved", "version", "release date")
+
+
+def rsl_date_ok(s):
+    if not s or not RSL_DATE.match(s):
+        return False
+    try:
+        datetime.date(int(s[0:4]), int(s[5:7]), int(s[8:10]))
+    except ValueError:
+        return False
+    return True
+
+
+def rsl_last(pattern, text):
+    found = re.findall(pattern, text, re.I)
+    if not found:
+        return None
+    return found[-1].rstrip(".,")
+
+
+def rsl_fields(text):
+    m = RSL_URL.search(text)
+    return {
+        "url": m.group(0) if m else None,
+        "retrieved": rsl_last(r"\bretrieved\s+([^\s;]+)", text),
+        "version": rsl_last(r"\bversion\s+([^\s;]+)", text),
+        "release": rsl_last(r"\brelease date\s+([^\s;]+)", text),
+    }
+
+
+def rsl_check(fields, repo_text):
+    out = []
+    if not fields.get("url"):
+        if RSL_REPO.search(repo_text or ""):
+            return out
+        out.append(("RSL-NOURL", "no URL and no file:line citation"))
+    if not rsl_date_ok(fields.get("retrieved")):
+        out.append(("RSL-NODATE", "retrieved date missing or not a valid YYYY-MM-DD"))
+    version = fields.get("version")
+    if not version:
+        out.append(("RSL-NOVERSION", "version missing"))
+    release = fields.get("release")
+    if not release:
+        out.append(("RSL-NORELEASE", "release date missing"))
+    elif not rsl_date_ok(release) and release.lower() != "n/a":
+        out.append(("RSL-NORELEASE", "release date is neither a valid YYYY-MM-DD nor n/a"))
+    elif release.lower() == "n/a" and (version or "").lower() != "n/a":
+        out.append(("RSL-NORELEASE", "release date n/a while version is not n/a"))
+    return out
+
+
+def rsl_f(display, line, code, msg):
+    return (line, code, "%s: %s:%d: %s" % (code, display, line, msg))
+
+
+def rsl_found(display, line, results):
+    return [rsl_f(display, line, code, msg) for code, msg in results]
+
+
+def rsl_cells(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def rsl_locate(body_lines, cursor, needle):
+    for i in range(cursor, len(body_lines)):
+        if needle in body_lines[i]:
+            return i
+    return None
+
+
+def rsl_json_facts(display, body_lines, first_body_line, anchor_line):
+    """Option facts of a JSON question array. Returns (findings, facts) with facts as (line, text)."""
+    findings = []
+    facts = []
+    try:
+        data = json.loads("\n".join(body_lines))
+    except ValueError as exc:
+        why = getattr(exc, "msg", "invalid json")
+        findings.append(rsl_f(display, anchor_line, "RSL-JSON", "malformed json block (%s)" % why))
+        return findings, facts
+    if not isinstance(data, list):
+        return findings, facts
+    cursor = 0
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("options"), list):
+            continue
+        for opt in item["options"]:
+            if not isinstance(opt, dict) or not isinstance(opt.get("facts"), list):
+                continue
+            key = rsl_locate(body_lines, cursor, '"facts"')
+            if key is not None:
+                cursor = key
+                if not opt["facts"]:
+                    cursor = key + 1
+            for entry in opt["facts"]:
+                idx = rsl_locate(body_lines, cursor, json.dumps(entry))
+                if idx is None:
+                    idx = key
+                if idx is None:
+                    line = anchor_line
+                else:
+                    cursor = idx
+                    line = first_body_line + idx
+                if not isinstance(entry, str):
+                    findings.append(rsl_f(display, line, "RSL-JSON", "facts entry is not a string"))
+                    continue
+                facts.append((line, entry))
+                if not RSL_UNVER.search(entry):
+                    findings.extend(rsl_found(display, line, rsl_check(rsl_fields(entry), entry)))
+    return findings, facts
+
+
+def rsl_cite(display, facts, unverified):
+    out = []
+    for line, text in facts:
+        if RSL_UNVER.search(text):
+            out.append(rsl_f(display, line, "RSL-UNVERIFIED", "option fact is marked unverified"))
+        for tok in RSL_ID.findall(text):
+            fid = "F-" + tok
+            if fid in unverified:
+                out.append(rsl_f(display, line, "RSL-UNVERIFIED", "option fact cites unverified %s" % fid))
+                break
+    return out
+
+
+def rsl_table_row(display, n, line, idx):
+    cells = rsl_cells(line)
+
+    def cell(name):
+        i = idx[name]
+        if i < len(cells) and cells[i]:
+            return cells[i]
+        return None
+
+    def bare(name):
+        v = cell(name)
+        return v.rstrip(".,") if v else None
+
+    url_cell = cell("url") or ""
+    m = RSL_URL.search(url_cell)
+    fields = {
+        "url": m.group(0) if m else None,
+        "retrieved": bare("retrieved"),
+        "version": bare("version"),
+        "release": bare("release date"),
+    }
+    if RSL_UNVER.search(line):
+        return []
+    return rsl_found(display, n, rsl_check(fields, url_cell))
+
+
+def rsl_scan_md(display, text, spec=False):
+    """Returns (findings, claim count, option fact count) for one markdown file."""
+    findings = []
+    unverified = {}
+    optfacts = []
+    infos = []
+    nclaims = 0
+    fence = None
+    table = None
+    sep_pending = False
+    for n, line in enumerate(text.splitlines(), 1):
+        if fence is not None:
+            if RSL_FENCE_CLOSE.match(line):
+                if fence[0] == "json":
+                    got, facts = rsl_json_facts(display, fence[2], fence[1] + 1, fence[1])
+                    findings.extend(got)
+                    optfacts.extend(facts)
+                fence = None
+            elif fence[0] == "json":
+                fence[2].append(line)
+            continue
+        om = RSL_FENCE_OPEN.match(line)
+        if om:
+            table = None
+            kind = "json" if om.group(1).lower() == "json" else "other"
+            fence = [kind, n, []]
+            continue
+        cm = RSL_CLAIM.match(line)
+        defid = "F-" + cm.group(1) if cm else None
+        infos.append((n, line, defid))
+        stripped = line.strip()
+        if table is not None:
+            if not stripped.startswith("|"):
+                table = None
+            else:
+                cells = rsl_cells(line)
+                if sep_pending and all(RSL_SEP.match(c) for c in cells):
+                    sep_pending = False
+                    continue
+                sep_pending = False
+                nclaims += 1
+                findings.extend(rsl_table_row(display, n, line, table))
+                continue
+        if stripped.startswith("|"):
+            names = [c.lower() for c in rsl_cells(line)]
+            if all(c in names for c in RSL_TABLE_COLS):
+                table = dict((c, names.index(c)) for c in RSL_TABLE_COLS)
+                sep_pending = True
+            continue
+        if cm:
+            nclaims += 1
+            if RSL_UNVER.search(line):
+                unverified[defid] = n
+            else:
+                findings.extend(rsl_found(display, n, rsl_check(rsl_fields(line), line)))
+    if fence is not None and fence[0] == "json":
+        findings.append(rsl_f(display, fence[1], "RSL-JSON", "unterminated json block"))
+    findings.extend(rsl_cite(display, optfacts, unverified))
+    if spec:
+        for n, line, defid in infos:
+            for tok in RSL_ID.findall(line):
+                fid = "F-" + tok
+                if fid != defid and fid in unverified:
+                    findings.append(rsl_f(display, n, "RSL-UNVERIFIED", "spec line cites unverified %s" % fid))
+                    break
+    return findings, nclaims, len(optfacts)
+
+
+def rsl_is_spec(parts):
+    return parts[-1] == "spec.md" or "specs" in parts[:-1]
+
+
+def rsl_collect(paths):
+    """Files to scan as (display path, name parts), de-duplicated, in argument and sorted walk order."""
+    out = []
+    seen = set()
+
+    def add(display, parts):
+        key = os.path.abspath(display)
+        if key not in seen:
+            seen.add(key)
+            out.append((display, parts))
+
+    for p in paths:
+        if os.path.isdir(p):
+            top = os.path.basename(os.path.abspath(p))
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if d != "raw")
+                rel = os.path.relpath(root, p)
+                comps = [] if rel == os.curdir else rel.split(os.sep)
+                for name in sorted(files):
+                    if name.endswith(".md") or name.endswith(".json"):
+                        add(os.path.join(root, name), [top] + comps + [name])
+        elif os.path.exists(p):
+            parent = os.path.basename(os.path.dirname(os.path.abspath(p)))
+            add(p, [parent, os.path.basename(p)])
+        else:
+            die(2, "path not found: %s" % p)
+    if not out:
+        die(2, "no research files under: %s" % ", ".join(paths))
+    return out
+
+
+def cmd_research_lint(argv):
+    # valued options (for example a later web-log option) are added to the first tuple
+    opts, pos = parse_args(argv, ())
+    if not pos:
+        usage("research-lint needs at least one path")
+    findings = []
+    nfiles = 0
+    nclaims = 0
+    nfacts = 0
+    for display, parts in rsl_collect(pos):
+        text = read_text(display)
+        nfiles += 1
+        if parts[-1].endswith(".json"):
+            got, facts = rsl_json_facts(display, text.splitlines(), 1, 1)
+            got = got + rsl_cite(display, facts, {})
+            claims = 0
+            nfacts += len(facts)
+        else:
+            got, claims, count = rsl_scan_md(display, text, rsl_is_spec(parts))
+            nfacts += count
+        nclaims += claims
+        findings.extend(f[2] for f in sorted(got, key=lambda f: (f[0], f[1])))
+    return finish("research-lint", findings,
+                  "%d file(s), %d claim(s), %d option fact(s), 0 findings" % (nfiles, nclaims, nfacts))
+
+
 COMMANDS = {
     "records": cmd_records,
     "owner-checks": cmd_owner_checks,
@@ -1237,6 +1536,7 @@ COMMANDS = {
     "vocab": cmd_vocab,
     "features": cmd_features,
     "gate-lint": cmd_gate_lint,
+    "research-lint": cmd_research_lint,
 }
 
 

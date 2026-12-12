@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for plugins/harness/bin/harness-verify: records, owner-checks, budget, budget-take, deferred-lint,
-# vocab, features check and gate-lint. Each check is driven by a fixture of its real failure shape and
+# vocab, features check, gate-lint and research-lint. Each check is driven by a fixture of its real failure shape and
 # is also shown to pass on the clean shape. Absent optional artefacts never fail a close-path call.
 set -euo pipefail
 
@@ -379,5 +379,131 @@ printf '# 00 - overview\n' >"$work/p-nogate/00-overview.md"
 expect 1 "GAT-NOGATE" gate-lint "$work/p-nogate"
 v gate-lint "$work/missing-plan"
 t_assert_eq 2 "$RC" "missing plan dir"
+
+# ---- research-lint
+FXR="$here/fixtures/research-lint"
+rsl_home="$work/rsl-home"
+mkdir -p "$rsl_home"
+
+ERR=""
+# rl <args...>: runs research-lint in a scratch HOME, stores stdout in OUT, stderr in ERR, the exit code in RC.
+rl() {
+  RC=0
+  OUT="$(HOME="$rsl_home" HARNESS_HOME="$rsl_home/harness" bash "$BIN" research-lint "$@" 2>"$work/rsl-err")" || RC=$?
+  ERR="$(cat "$work/rsl-err")"
+}
+
+# rl_at <rc> <code> <path> <line> [more paths...]: one finding at <path>:<line> with the wanted exit code.
+rl_at() {
+  local want="$1" code="$2" path="$3" line="$4"
+  shift 4
+  rl "$path" "$@"
+  t_assert_eq "$want" "$RC" "research-lint exit for $path"
+  t_assert_contains "$OUT" "$code: $path:$line:" "research-lint $code at $path:$line"
+}
+
+# rl_pass <path> <counts>: exit 0 and the exact PASS line.
+rl_pass() {
+  rl "$1"
+  t_assert_eq 0 "$RC" "research-lint exit for $1"
+  t_assert_contains "$OUT" "PASS research-lint: $2, 0 findings" "research-lint pass line for $1"
+}
+
+# clean corpus: the raw directory is skipped by a walk
+rl_pass "$FXR/clean" "4 file(s), 8 claim(s), 3 option fact(s)"
+rl_pass "$FXR/clean/01-sources.md" "1 file(s), 7 claim(s), 2 option fact(s)"
+rl_pass "$FXR/clean/spec.md" "1 file(s), 1 claim(s), 0 option fact(s)"
+rl_pass "$FXR/clean/questions.json" "1 file(s), 0 claim(s), 1 option fact(s)"
+rl_pass "$FXR/clean/other-json.md" "1 file(s), 0 claim(s), 0 option fact(s)"
+
+# a raw file given explicitly is linted; only a walk skips raw
+rl_at 1 RSL-NOURL "$FXR/clean/raw/page.md" 3
+
+# source rows and fact lines
+rl_at 1 RSL-NOURL "$FXR/planted/p1-no-url.md" 3
+rl_at 1 RSL-NODATE "$FXR/planted/p2-no-date.md" 3
+t_assert_not_contains "$OUT" "RSL-NOURL" "p2 has a url"
+t_assert_not_contains "$OUT" "RSL-NOVERSION" "p2 has a version"
+t_assert_not_contains "$OUT" "RSL-NORELEASE" "p2 has a release date"
+rl_at 1 RSL-NOURL "$FXR/planted/p3-option-no-url.md" 15
+
+# unverified claims
+rl_at 1 RSL-UNVERIFIED "$FXR/planted/p9-option-cites-unverified.md" 17
+t_assert_not_contains "$OUT" "$FXR/planted/p9-option-cites-unverified.md:3:" "p9 option cites: the exempt line itself passes"
+rl_at 1 RSL-UNVERIFIED "$FXR/planted/p9-option-self-unverified.md" 15
+rl_at 1 RSL-UNVERIFIED "$FXR/planted/p9-spec/spec.md" 5
+t_assert_not_contains "$OUT" "$FXR/planted/p9-spec/spec.md:3:" "p9 spec: the exempt line itself passes"
+rl_at 1 RSL-UNVERIFIED "$FXR/planted/p9-both/spec.md" 5
+t_assert_contains "$OUT" "RSL-UNVERIFIED: $FXR/planted/p9-both/spec.md:19:" "p9 both: the option citation fails too"
+t_assert_not_contains "$OUT" "$FXR/planted/p9-both/spec.md:3:" "p9 both: the exempt line itself passes"
+rl_at 1 RSL-UNVERIFIED "$FXR/planted/specs/cite.md" 5
+
+# table rows, bullet lines, calendar dates, release fields
+rl_at 1 RSL-NODATE "$FXR/planted/table-no-date.md" 5
+rl_at 1 RSL-NODATE "$FXR/planted/bullet-no-date.md" 3
+rl_at 1 RSL-NODATE "$FXR/planted/bad-date.md" 3
+rl_at 1 RSL-NORELEASE "$FXR/planted/version-na-release.md" 3
+rl_at 1 RSL-NOVERSION "$FXR/planted/no-version-release.md" 3
+t_assert_contains "$OUT" "RSL-NORELEASE: $FXR/planted/no-version-release.md:4:" "missing release date on the next line"
+
+# json blocks and json files
+rl_at 1 RSL-JSON "$FXR/planted/bad-json.md" 3
+rl_at 1 RSL-JSON "$FXR/planted/unclosed-json.md" 3
+rl_at 1 RSL-NOURL "$FXR/planted/questions.json" 12
+rl_at 1 RSL-JSON "$FXR/planted/broken.json" 1
+rl_at 1 RSL-JSON "$FXR/planted/bad-fact-type.json" 12
+
+# usage errors
+rl
+t_assert_eq 2 "$RC" "no path"
+t_assert_contains "$ERR" "research-lint" "no path usage text"
+rl --bogus "$FXR/clean"
+t_assert_eq 2 "$RC" "unknown flag"
+rl "$work/rsl-absent.md"
+t_assert_eq 2 "$RC" "absent path"
+mkdir -p "$work/rsl-empty-dir"
+rl "$work/rsl-empty-dir"
+t_assert_eq 2 "$RC" "empty directory"
+t_assert_contains "$ERR" "no research files" "empty directory message"
+
+# top-level usage names the subcommand
+RC=0
+ERR="$(HOME="$rsl_home" HARNESS_HOME="$rsl_home/harness" bash "$BIN" 2>&1 1>/dev/null)" || RC=$?
+t_assert_eq 2 "$RC" "no subcommand"
+t_assert_contains "$ERR" "research-lint <path>..." "top-level usage lists research-lint"
+v nonsense
+t_assert_eq 2 "$RC" "unknown subcommand still exits 2"
+
+# directory and multi-argument forms
+rl "$FXR/planted"
+t_assert_eq 1 "$RC" "planted directory"
+t_assert_contains "$OUT" "RSL-NOURL: $FXR/planted/p1-no-url.md:3:" "planted directory: p1"
+t_assert_contains "$OUT" "RSL-UNVERIFIED: $FXR/planted/specs/cite.md:5:" "planted directory: specs"
+t_assert_contains "$OUT" "RSL-JSON: $FXR/planted/broken.json:1:" "planted directory: broken json"
+rl "$FXR/planted/p1-no-url.md" "$FXR/clean/spec.md"
+t_assert_eq 1 "$RC" "mixed arguments"
+t_assert_contains "$OUT" "RSL-NOURL: $FXR/planted/p1-no-url.md:3:" "mixed arguments: p1"
+t_assert_not_contains "$OUT" "clean/spec.md:" "mixed arguments: the clean file adds no finding"
+rl "$FXR/clean/spec.md" "$FXR/clean/spec.md"
+t_assert_eq 0 "$RC" "duplicate arguments"
+t_assert_contains "$OUT" "1 file(s)" "duplicate arguments are linted once"
+
+# flips: the same shapes pass when whole and fail when one field is removed
+mkdir -p "$work/rsl-flip"
+rsl_hdr='| URL | retrieved | version | release date |'
+rsl_sep='|---|---|---|---|'
+printf '%s\n' '# Flip' '' "$rsl_hdr" "$rsl_sep" '| https://example.org/docs/tool | 2026-01-15 | 2.3.0 | 2025-11-02 |' >"$work/rsl-flip/row.md"
+rl "$work/rsl-flip/row.md"
+t_assert_eq 0 "$RC" "flip row whole"
+printf '%s\n' '# Flip' '' "$rsl_hdr" "$rsl_sep" '| https://example.org/docs/tool | | 2.3.0 | 2025-11-02 |' >"$work/rsl-flip/row-nodate.md"
+rl_at 1 RSL-NODATE "$work/rsl-flip/row-nodate.md" 5
+printf '%s\n' '# Flip' '' 'F-1 Tool X ships a stable CLI. URL https://example.org/docs/tool; retrieved 2026-01-15; version 2.3.0; release date 2025-11-02.' >"$work/rsl-flip/line.md"
+rl "$work/rsl-flip/line.md"
+t_assert_eq 0 "$RC" "flip line whole"
+printf '%s\n' '# Flip' '' 'F-1 Tool X ships a stable CLI. URL https://example.org/docs/tool; version 2.3.0; release date 2025-11-02.' >"$work/rsl-flip/line-nodate.md"
+rl_at 1 RSL-NODATE "$work/rsl-flip/line-nodate.md" 3
+printf '%s\n' '# Flip' '' 'F-1 The policy page lists three tiers. URL https://example.org/docs/policy; retrieved 2026-01-15; version n/a; release date n/a.' >"$work/rsl-flip/na.md"
+rl "$work/rsl-flip/na.md"
+t_assert_eq 0 "$RC" "flip n/a pair"
 
 t_summary
