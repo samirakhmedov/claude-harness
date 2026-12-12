@@ -9,12 +9,15 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 S="$root/plugins/harness/bin/harness-state"
 FX="$here/fixtures/state"
 LAD="$FX/ladder-mini.json"
 work="$(t_tmpdir)"
+mkdir -p "$work/home"
+export HOME="$work/home" HARNESS_HOME="$work/harness-home"
 
 RC=0
 OUT=""
@@ -87,10 +90,11 @@ run "$S" set "$d" 'bad key=1'
 t_assert_eq 2 "$RC" "bad expression is a usage error"
 
 # ---- shell metacharacters stay literal
+# shellcheck disable=SC2016
 meta='$(touch '"$work"'/pwned); `touch '"$work"'/pwned2` ; "q" '"'"'s'"'"' | & >x'
 "$S" set "$d" "meta=$meta"
 t_assert_eq "$meta" "$("$S" get "$d" meta)" "metacharacters literal"
-[ ! -e "$work/pwned" ] && [ ! -e "$work/pwned2" ] && [ ! -e "$work/x" ] && t__pass || t__fail "a metacharacter value was executed"
+if [ ! -e "$work/pwned" ] && [ ! -e "$work/pwned2" ] && [ ! -e "$work/x" ]; then t__pass; else t__fail "a metacharacter value was executed"; fi
 
 # ---- transitions with the fixture ladder
 d="$(new_task trans)"
@@ -118,7 +122,7 @@ t_assert_eq 0 "$RC" "execution done accepted"
 t_assert_eq executing "$("$S" get "$d" status)" "execution done leaves top-level executing"
 run "$S" set "$d" status=done --stage release --ladder "$LAD"
 t_assert_eq 0 "$RC" "legal release transition"
-t_assert_eq done "$("$S" get "$d" status)" "status done after release"
+t_assert_eq "done" "$("$S" get "$d" status)" "status done after release"
 run "$S" set "$d" status=failed --stage whatever --ladder "$LAD"
 t_assert_eq 0 "$RC" "any -> failed at any stage"
 run "$S" set "$d" phases.flow_init.status=done --stage prepare --ladder "$LAD"
@@ -150,9 +154,9 @@ t_assert_eq 0 "$RC" "shipped ladder: release transition"
 # ---- step ledger
 d="$(new_task steps)"
 st() { "$S" step "$d" "$@" --ladder "$LAD"; }
-run st prepare.preflight done --stage prepare
+run st prepare.preflight "done" --stage prepare
 t_assert_eq 0 "$RC" "step done"
-t_assert_eq done "$("$S" get "$d" steps.prepare.preflight.status)" "step record readable by dotted get"
+t_assert_eq "done" "$("$S" get "$d" steps.prepare.preflight.status)" "step record readable by dotted get"
 t_assert_eq prepare "$("$S" get "$d" steps.prepare.preflight.stage)" "step stage recorded"
 case "$("$S" get "$d" steps.prepare.preflight.at)" in
   *T*Z) t__pass ;;
@@ -161,8 +165,8 @@ esac
 run st research.qa skipped --reason "not needed" --stage research
 t_assert_eq 0 "$RC" "skippable yes step skipped"
 t_assert_eq "not needed" "$("$S" get "$d" steps.research.qa.reason)" "reason recorded"
-run st research.qa done --stage research
-t_assert_eq done "$("$S" get "$d" steps.research.qa.status)" "second record keeps the last"
+run st research.qa "done" --stage research
+t_assert_eq "done" "$("$S" get "$d" steps.research.qa.status)" "second record keeps the last"
 run st research.qa skipped --stage research
 t_assert_eq 2 "$RC" "skipped without --reason is a usage error"
 run st prepare.preflight skipped --reason r --stage prepare
@@ -183,17 +187,17 @@ run st release.uat deferred --stage release
 t_assert_eq 2 "$RC" "deferred without --reason is a usage error"
 run st build.device-test skipped --reason "no device" --stage build
 t_assert_eq 0 "$RC" "conditional step may be skipped"
-run st init.harness done --stage init
+run st init.harness "done" --stage init
 t_assert_eq 4 "$RC" "retired step refused"
-run st no.such.step done --stage build
+run st no.such.step "done" --stage build
 t_assert_eq 4 "$RC" "unknown step id refused"
-run st research.qa done --stage build
+run st research.qa "done" --stage build
 t_assert_eq 4 "$RC" "stage mismatch refused"
-run st init.scope done --stage prepare
+run st init.scope "done" --stage prepare
 t_assert_eq 0 "$RC" "runs_in stage accepted"
-run st init.scope done --stage init
+run st init.scope "done" --stage init
 t_assert_eq 0 "$RC" "own stage accepted"
-run "$S" step "$d" prepare.preflight done --stage prepare
+run "$S" step "$d" prepare.preflight "done" --stage prepare
 t_assert_eq 0 "$RC" "step with the shipped ladder default location"
 
 # ---- concurrency: two writers on one file
@@ -213,9 +217,9 @@ t_assert_eq 0 "$(find "$d" -maxdepth 1 -name '.state.lock' | wc -l | tr -d ' ')"
 mkdir -p "$work/leg"
 cp "$FX/legacy-executing-all-done.json" "$work/leg/state.json"
 "$S" set "$work/leg" branch=null
-cmp -s "$FX/legacy-executing-all-done.json" "$work/leg/state.json" && t__pass || t__fail "no-op set changed the bytes"
+if cmp -s "$FX/legacy-executing-all-done.json" "$work/leg/state.json"; then t__pass; else t__fail "no-op set changed the bytes"; fi
 "$S" set "$work/leg" added=1
-t_assert_eq done "$("$S" get "$work/leg" phases.flow_init.status)" "old flow_init key preserved"
+t_assert_eq "done" "$("$S" get "$work/leg" phases.flow_init.status)" "old flow_init key preserved"
 t_assert_eq '{"b": 1, "a": 2}' "$("$S" get "$work/leg" zz_unknown)" "unknown key keeps its order"
 t_assert_eq "café kept" "$("$S" get "$work/leg" custom_note)" "non-ASCII value preserved"
 first_keys="$(python3 -I -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))))' "$work/leg/state.json")"
@@ -243,7 +247,7 @@ d="$(new_task interim)"
 run "$S" check "$d"
 t_assert_eq 0 "$RC" "execution done, top-level executing before release is legal"
 # a step ledger with release.close done but top-level not done
-"$S" step "$d" prepare.preflight done --stage prepare --ladder "$LAD"
+"$S" step "$d" prepare.preflight "done" --stage prepare --ladder "$LAD"
 python3 -I -c '
 import json, sys
 p = sys.argv[1]
@@ -303,10 +307,182 @@ t_assert_not_contains "$OUT" "big.bin" "nothing above 50 MB"
 run "$S" prune --scratch "$d" --min-bytes 1000
 t_assert_contains "$OUT" "big 3000 sub/big.bin" "big file listed"
 t_assert_contains "$OUT" "total 3010" "total size reported"
-[ -f "$d/execution/scratch/sub/big.bin" ] && t__pass || t__fail "dry run removed a file"
+if [ -f "$d/execution/scratch/sub/big.bin" ]; then t__pass; else t__fail "dry run removed a file"; fi
 run "$S" prune --scratch "$d" --min-bytes 1000 --apply
 t_assert_eq 0 "$RC" "prune --apply"
-[ ! -e "$d/execution/scratch/sub/big.bin" ] && [ -f "$d/execution/scratch/small.bin" ] && t__pass || t__fail "apply removed the wrong files"
+if [ ! -e "$d/execution/scratch/sub/big.bin" ] && [ -f "$d/execution/scratch/small.bin" ]; then t__pass; else t__fail "apply removed the wrong files"; fi
+
+# helpers for the prune contract: a task holding every protected artefact must come out unchanged
+assert_present() { # path message
+  if [ -e "$1" ]; then t__pass; else t__fail "$2: $1"; fi
+}
+assert_absent() { # path message
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then t__pass; else t__fail "$2: $1"; fi
+}
+tree_sum() { # dir -> listing and checksums of everything except execution/scratch
+  (
+    cd "$1"
+    find . -path ./execution/scratch -prune -o -print | LC_ALL=C sort
+    find . -path ./execution/scratch -prune -o -type f -print | LC_ALL=C sort | while IFS= read -r f; do cksum "$f"; done
+  )
+}
+PROTECTED=(critique/critique.md execution/decisions.md execution/unattended/STATUS.md verification/wave-1.md handoff/build.md release/retro.md research/needs-delta.md .night/day/report.md .harness/usage.tsv)
+make_protected() { # dir -> writes every protected artefact (state.json comes from new_task)
+  local f
+  for f in "${PROTECTED[@]}"; do
+    mkdir -p "$1/${f%/*}"
+    printf 'keep %s\n' "$f" >"$1/$f"
+  done
+}
+
+# fixture task: dry run removes nothing, apply removes only scratch files
+d="$(new_task prune-fixture)"
+make_protected "$d"
+mkdir -p "$d/execution/scratch/sub/deep"
+printf 'one\n' >"$d/execution/scratch/a.bin"
+printf 'two2\n' >"$d/execution/scratch/sub/b.bin"
+printf 'three\n' >"$d/execution/scratch/sub/deep/c.log"
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --min-bytes 0
+t_assert_eq 0 "$RC" "fixture dry run exits 0"
+t_assert_contains "$OUT" "big 4 a.bin" "dry run lists a.bin"
+t_assert_contains "$OUT" "big 5 sub/b.bin" "dry run lists sub/b.bin"
+t_assert_contains "$OUT" "big 6 sub/deep/c.log" "dry run lists sub/deep/c.log"
+t_assert_contains "$OUT" "total 15" "dry run total"
+t_assert_not_contains "$OUT" "removed" "dry run prints no removed line"
+t_assert_eq "$before" "$(tree_sum "$d")" "dry run leaves the task tree unchanged"
+assert_present "$d/execution/scratch/a.bin" "dry run kept a.bin"
+assert_present "$d/execution/scratch/sub/b.bin" "dry run kept sub/b.bin"
+assert_present "$d/execution/scratch/sub/deep/c.log" "dry run kept sub/deep/c.log"
+run "$S" prune --scratch "$d" --min-bytes 0 --apply
+t_assert_eq 0 "$RC" "fixture apply exits 0"
+t_assert_contains "$OUT" "removed a.bin" "apply reports a.bin"
+t_assert_contains "$OUT" "removed sub/b.bin" "apply reports sub/b.bin"
+t_assert_contains "$OUT" "removed sub/deep/c.log" "apply reports sub/deep/c.log"
+assert_absent "$d/execution/scratch/a.bin" "apply removed a.bin"
+assert_absent "$d/execution/scratch/sub/b.bin" "apply removed sub/b.bin"
+assert_absent "$d/execution/scratch/sub/deep/c.log" "apply removed sub/deep/c.log"
+t_assert_eq "$before" "$(tree_sum "$d")" "apply leaves everything outside scratch unchanged"
+order="$(printf '%s\n' "$OUT" | awk '/^removed /{r=1} /^big /{if (r) bad=1} END{print bad+0}')"
+t_assert_eq 0 "$order" "every big line precedes the first removed line"
+for f in state.json "${PROTECTED[@]}"; do
+  assert_present "$d/$f" "protected file survived apply"
+done
+for f in critique execution/unattended verification handoff .night .harness; do
+  if [ -d "$d/$f" ]; then t__pass; else t__fail "protected directory survived apply: $f"; fi
+done
+
+# literal default command: no --min-bytes, threshold stays at 50 MiB
+d="$(new_task prune-default)"
+make_protected "$d"
+mkdir -p "$d/execution/scratch"
+printf 'tiny\n' >"$d/execution/scratch/small.bin"
+dd if=/dev/null of="$d/execution/scratch/huge.bin" bs=1 count=0 seek=52428801 2>/dev/null
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --apply
+t_assert_eq 0 "$RC" "default apply exits 0"
+t_assert_contains "$OUT" "big 52428801 huge.bin" "default threshold lists the file above 50 MiB"
+assert_absent "$d/execution/scratch/huge.bin" "default apply removed huge.bin"
+assert_present "$d/execution/scratch/small.bin" "default apply kept the small file"
+t_assert_eq "$before" "$(tree_sum "$d")" "default apply leaves everything outside scratch unchanged"
+
+# escape (a): scratch is a link to the task directory itself
+d="$(new_task prune-escape-self)"
+make_protected "$d"
+ln -s "$d" "$d/execution/scratch"
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --min-bytes 0 --apply
+t_assert_eq 4 "$RC" "scratch linked to the task dir is refused"
+t_assert_contains "$OUT" "refusing: " "self link refusal text"
+t_assert_not_contains "$OUT" "removed" "self link removed nothing"
+t_assert_eq "$before" "$(tree_sum "$d")" "self link leaves the task tree unchanged"
+assert_present "$d/state.json" "state.json survived the self link case"
+
+# escape (b): execution is a link to a directory outside the task
+d="$(new_task prune-escape-exec)"
+make_protected "$d"
+mv "$d/execution" "$work/out-exec"
+mkdir -p "$work/out-exec/scratch"
+printf 'victim\n' >"$work/out-exec/scratch/victim.bin"
+ln -s "$work/out-exec" "$d/execution"
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --min-bytes 0 --apply
+t_assert_eq 4 "$RC" "execution linked outside the task is refused"
+t_assert_contains "$OUT" "refusing: " "execution link refusal text"
+t_assert_not_contains "$OUT" "removed" "execution link removed nothing"
+t_assert_eq "$before" "$(tree_sum "$d")" "execution link leaves the task tree unchanged"
+assert_present "$d/state.json" "state.json survived the execution link case"
+assert_present "$work/out-exec/scratch/victim.bin" "file behind the execution link survived"
+
+# escape (c): scratch is a link to a directory outside the task
+d="$(new_task prune-escape-outside)"
+make_protected "$d"
+mkdir -p "$work/out-scratch"
+printf 'victim\n' >"$work/out-scratch/victim.bin"
+ln -s "$work/out-scratch" "$d/execution/scratch"
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --min-bytes 0 --apply
+t_assert_eq 4 "$RC" "scratch linked outside the task is refused"
+t_assert_contains "$OUT" "refusing: " "outside link refusal text"
+t_assert_not_contains "$OUT" "removed" "outside link removed nothing"
+t_assert_eq "$before" "$(tree_sum "$d")" "outside link leaves the task tree unchanged"
+assert_present "$d/state.json" "state.json survived the outside link case"
+assert_present "$work/out-scratch/victim.bin" "file behind the scratch link survived"
+
+# usage errors
+run "$S" prune "$d"
+t_assert_eq 2 "$RC" "prune without --scratch is a usage error"
+run "$S" prune --scratch "$work/missing-dir"
+t_assert_eq 3 "$RC" "prune of a missing directory exits 3"
+
+# the task directory itself reached through a link
+d="$(new_task prune-via-link)"
+mkdir -p "$d/execution/scratch"
+printf 'x\n' >"$d/execution/scratch/x.bin"
+ln -s "$d" "$work/task-link"
+run "$S" prune --scratch "$work/task-link" --min-bytes 0 --apply
+t_assert_eq 0 "$RC" "prune through a linked task dir exits 0"
+t_assert_contains "$OUT" "removed x.bin" "prune through a linked task dir removes the file"
+assert_absent "$d/execution/scratch/x.bin" "x.bin removed through the linked task dir"
+
+# links and FIFOs inside scratch are left alone
+d="$(new_task prune-links)"
+make_protected "$d"
+mkdir -p "$d/execution/scratch"
+printf 'four\n' >"$d/execution/scratch/real.bin"
+ln -s ../../state.json "$d/execution/scratch/link-state"
+ln -s ../../critique "$d/execution/scratch/link-dir"
+mkfifo "$d/execution/scratch/pipe"
+before="$(tree_sum "$d")"
+run "$S" prune --scratch "$d" --min-bytes 0 --apply
+t_assert_eq 0 "$RC" "links and fifo case exits 0"
+t_assert_contains "$OUT" "big 5 real.bin" "regular file listed next to links"
+t_assert_not_contains "$OUT" "link-state" "file link not listed"
+t_assert_not_contains "$OUT" "link-dir" "directory link not listed"
+t_assert_not_contains "$OUT" "pipe" "fifo not listed"
+assert_absent "$d/execution/scratch/real.bin" "regular file removed next to links"
+if [ -L "$d/execution/scratch/link-state" ]; then t__pass; else t__fail "file link was touched"; fi
+if [ -L "$d/execution/scratch/link-dir" ]; then t__pass; else t__fail "directory link was touched"; fi
+if [ -p "$d/execution/scratch/pipe" ]; then t__pass; else t__fail "fifo was touched"; fi
+assert_present "$d/critique/critique.md" "file behind the directory link survived"
+t_assert_eq "$before" "$(tree_sum "$d")" "links and fifo case leaves the task tree unchanged"
+
+# failed removal: reported on stderr, exit 1, the other files are still removed
+if [ "$(id -u)" = 0 ]; then
+  echo "removal-failure case skipped: running as root" >&2
+else
+  d="$(new_task prune-locked)"
+  mkdir -p "$d/execution/scratch/ro"
+  printf 'free\n' >"$d/execution/scratch/free.bin"
+  printf 'stuck\n' >"$d/execution/scratch/ro/stuck.bin"
+  chmod 555 "$d/execution/scratch/ro"
+  run "$S" prune --scratch "$d" --min-bytes 0 --apply
+  chmod 755 "$d/execution/scratch/ro"
+  t_assert_eq 1 "$RC" "failed removal exits 1"
+  t_assert_contains "$OUT" "could not remove ro/stuck.bin" "failed removal named"
+  t_assert_contains "$OUT" "removed free.bin" "other files still removed after a failure"
+  assert_present "$d/execution/scratch/ro/stuck.bin" "locked file still present"
+fi
 
 # ---- alloc
 tasks="$work/alloc"
@@ -352,13 +528,13 @@ d="$(new_task proj)"
 for pair in decompose.decomposer:decompose decompose.lint:decompose decompose.coverage:decompose \
   decompose.critic:decompose sweep.questions:sweep sweep.access:sweep sweep.readiness:sweep \
   launch.approve:launch launch.materialize:launch launch.line:launch; do
-  run "$S" step "$d" "${pair%%:*}" done --stage "${pair##*:}"
+  run "$S" step "$d" "${pair%%:*}" "done" --stage "${pair##*:}"
   t_assert_eq 0 "$RC" "project step ${pair%%:*} accepted at its stage"
-  t_assert_eq done "$("$S" get "$d" "steps.${pair%%:*}.status")" "project step ${pair%%:*} recorded"
+  t_assert_eq "done" "$("$S" get "$d" "steps.${pair%%:*}.status")" "project step ${pair%%:*} recorded"
 done
-run "$S" step "$d" decompose.lint done --stage sweep
+run "$S" step "$d" decompose.lint "done" --stage sweep
 t_assert_eq 4 "$RC" "project step refused with a wrong stage"
-run "$S" step "$d" sweep.access done --stage launch
+run "$S" step "$d" sweep.access "done" --stage launch
 t_assert_eq 4 "$RC" "sweep step refused at launch"
 run "$S" step "$d" launch.line skipped --reason r --stage launch
 t_assert_eq 4 "$RC" "project step with skippable no refused"

@@ -15,12 +15,13 @@ set -euo pipefail
 # Writes are atomic (temp file plus rename) and serialised by a mkdir lock next to the file.
 # Moves of `status` and `phases.<name>.status` need --stage and are checked against the
 # `transitions` table of ladder.json (--ladder, else --plugin-root, else this script's plugin).
-# Exit codes: 0 ok, 1 check found problems or a lock was not obtained, 2 usage, 3 missing, 4 illegal.
+# Exit codes: 0 ok, 1 check found problems, a lock was not obtained or a prune removal failed, 2 usage, 3 missing, 4 illegal (also a prune scratch root that is not the task's own execution/scratch).
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
 self_root="$(cd "$here/.." && pwd -P)"
 # shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
 . "$self_root/lib/portable.sh"
 if ! h_have python3; then
   echo "harness-state: python3 is required" >&2
@@ -604,6 +605,10 @@ def cmd_prune(argv):
     except ValueError:
         usage("--min-bytes must be an integer")
     scratch = os.path.join(task_dir, "execution", "scratch")
+    real_task = os.path.realpath(task_dir)
+    if os.path.lexists(scratch) and os.path.realpath(scratch) != os.path.join(real_task, "execution", "scratch"):
+        die(4, "refusing: %s is not the task's own execution/scratch (resolved to %s)" % (
+            scratch, os.path.realpath(scratch)))
     total = 0
     big = []
     if os.path.isdir(scratch):
@@ -620,14 +625,22 @@ def cmd_prune(argv):
                 total += st.st_size
                 if st.st_size > min_bytes:
                     big.append((st.st_size, p))
+    # The full list is printed before the first removal, in dry run and apply alike.
     for size, p in big:
         sys.stdout.write("big %d %s\n" % (size, os.path.relpath(p, scratch)))
     sys.stdout.write("total %d\n" % total)
+    failed = 0
     if opts.get("--apply"):
         for size, p in big:
-            os.remove(p)
-            sys.stdout.write("removed %s\n" % os.path.relpath(p, scratch))
-    return 0
+            rel = os.path.relpath(p, scratch)
+            try:
+                os.remove(p)
+            except OSError as e:
+                sys.stderr.write("harness-state: could not remove %s: %s\n" % (rel, e.strerror))
+                failed += 1
+                continue
+            sys.stdout.write("removed %s\n" % rel)
+    return 1 if failed else 0
 
 
 def cmd_alloc(argv):
