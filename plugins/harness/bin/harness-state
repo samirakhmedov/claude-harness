@@ -9,13 +9,14 @@ set -euo pipefail
 #   harness-state check [<task_dir>] [--tasks-dir D] [--stale-hours N]
 #   harness-state decisions <task_dir> [--threshold N]
 #   harness-state prune --scratch <task_dir> [--apply] [--min-bytes N]
-#   harness-state alloc <tasks_dir> --slug S [--prefix P] [--number N]
+#   harness-state alloc <tasks_dir> --slug S [--prefix P] [--number N] [--exact] [--brief-file PATH]
 #
+# `alloc --exact` creates exactly <PREFIX>-<NNN>-<slug> and needs --prefix and --number.
 # Keys are dotted paths. Values are parsed as JSON when valid, else kept as strings.
 # Writes are atomic (temp file plus rename) and serialised by a mkdir lock next to the file.
 # Moves of `status` and `phases.<name>.status` need --stage and are checked against the
 # `transitions` table of ladder.json (--ladder, else --plugin-root, else this script's plugin).
-# Exit codes: 0 ok, 1 check found problems, a lock was not obtained or a prune removal failed, 2 usage, 3 missing, 4 illegal (also a prune scratch root that is not the task's own execution/scratch).
+# Exit codes: 0 ok, 1 check found problems, a lock was not obtained, a prune removal failed or a brief write failed after allocation, 2 usage, 3 missing (also a --brief-file path that does not exist), 4 illegal (also a prune scratch root that is not the task's own execution/scratch, a refused brief file: directory, not a regular file, unreadable, empty, whitespace-only or secret path, and an exact id whose number is taken).
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
@@ -33,6 +34,8 @@ import datetime
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
 import time
 
@@ -47,6 +50,7 @@ LOCK_WAIT_S = 30
 DEFAULT_SCRATCH_MIN = 50 * 1024 * 1024
 DEFAULT_STALE_HOURS = 12.0
 DEFAULT_DECISION_THRESHOLD = 10
+BRIEF_WS = b" \t\n\x0b\x0c\r"
 
 USAGE = """usage: harness-state <command> ...
   init <task_dir> --task-id ID --isolation worktree|in-place [--branch B] [--worktree W]
@@ -56,7 +60,7 @@ USAGE = """usage: harness-state <command> ...
   check [<task_dir>] [--tasks-dir D] [--stale-hours N]
   decisions <task_dir> [--threshold N]
   prune --scratch <task_dir> [--apply] [--min-bytes N]
-  alloc <tasks_dir> --slug S [--prefix P] [--number N]"""
+  alloc <tasks_dir> --slug S [--prefix P] [--number N] [--exact] [--brief-file PATH]"""
 
 
 def die(code, msg):
@@ -643,8 +647,103 @@ def cmd_prune(argv):
     return 1 if failed else 0
 
 
+def path_is_secret(p):
+    # The single secret-path definition is `secret_path` in harness-guard: it is asked
+    # here and never copied. The owner bypass HARNESS_GUARD=off is deliberately ignored.
+    payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": p}}).encode("utf-8")
+    env = dict(os.environ)
+    env.pop("HARNESS_GUARD", None)
+    guard = os.path.join(os.environ["HS_SELF_ROOT"], "bin", "harness-guard")
+    try:
+        res = subprocess.run([guard], input=payload, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, check=False)
+    except OSError:
+        return True
+    return res.returncode != 0
+
+
+def write_bytes_atomic(path, data):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_brief(path):
+    if path == "":
+        usage("--brief-file needs a non-empty path")
+    for p in (path, os.path.realpath(path)):
+        if path_is_secret(p):
+            die(4, "brief file refused by the secret-path guard; it was not opened")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        die(3, "brief file not found: %s" % path)
+    except OSError:
+        die(4, "brief file is unreadable: %s" % path)
+    if not stat.S_ISREG(st.st_mode):
+        die(4, "brief file is not a regular file: %s" % path)
+    try:
+        # O_NONBLOCK: never blocks, even if the path was swapped for a FIFO after the stat.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                die(4, "brief file is not a regular file: %s" % path)
+            with os.fdopen(fd, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        die(4, "brief file is unreadable: %s" % path)
+    if not data:
+        die(4, "brief file is empty")
+    if not data.strip(BRIEF_WS):
+        die(4, "brief file holds only whitespace")
+    return data
+
+
+def finish_alloc(task_path, tid, data):
+    if data is not None:
+        head = ("# %s\n\n" % tid).encode("ascii")
+        try:
+            write_bytes_atomic(os.path.join(task_path, "project.md"), head + data)
+            write_bytes_atomic(os.path.join(task_path, "task.md"), head + data)
+        except OSError:
+            suffix = ".tmp.%d" % os.getpid()
+            try:
+                names = os.listdir(task_path)
+            except OSError:
+                names = []
+            for name in ["project.md", "task.md"] + [n for n in names if n.endswith(suffix)]:
+                try:
+                    os.remove(os.path.join(task_path, name))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(task_path)
+            except OSError:
+                pass
+            die(1, "could not write the brief files; allocation undone")
+    sys.stdout.write(tid + "\n")
+    return 0
+
+
 def cmd_alloc(argv):
-    opts, pos = parse_args(argv, ("--prefix", "--slug", "--number"), ())
+    opts, pos = parse_args(argv, ("--prefix", "--slug", "--number", "--brief-file"), ("--exact",))
     if len(pos) != 1:
         usage("alloc needs <tasks_dir>")
     prefix = opts.get("--prefix", "PERS")
@@ -656,7 +755,11 @@ def cmd_alloc(argv):
     number = opts.get("--number")
     if number is not None and not number.isdigit():
         usage("--number must be a non-negative integer")
+    exact = "--exact" in opts
+    if exact and ("--prefix" not in opts or "--number" not in opts):
+        usage("--exact needs --prefix and --number")
     tasks_dir = pos[0]
+    data = read_brief(opts["--brief-file"]) if "--brief-file" in opts else None
     os.makedirs(tasks_dir, exist_ok=True)
     num_re = re.compile("^" + re.escape(prefix) + "-([0-9]+)-")
     with Lock(os.path.join(tasks_dir, ".alloc.lock")):
@@ -665,6 +768,21 @@ def cmd_alloc(argv):
             m = num_re.match(name)
             if m:
                 used.add(int(m.group(1)))
+        if exact:
+            want = int(number)
+            if want in used:
+                for name in sorted(os.listdir(tasks_dir)):
+                    m = num_re.match(name)
+                    if m and int(m.group(1)) == want:
+                        die(4, "task number %03d of prefix %s is taken by %s; nothing allocated" % (want, prefix, name))
+            tid = "%s-%03d-%s" % (prefix, want, slug)
+            if not TASK_ID_RE.match(tid):
+                die(2, "assembled task id is invalid: %s" % tid)
+            try:
+                os.mkdir(os.path.join(tasks_dir, tid))
+            except FileExistsError:
+                die(4, "task directory already exists: %s; nothing allocated" % tid)
+            return finish_alloc(os.path.join(tasks_dir, tid), tid, data)
         n = int(number) if number is not None else (max(used) + 1 if used else 1)
         for _ in range(100000):
             if n in used:
@@ -680,8 +798,7 @@ def cmd_alloc(argv):
                 continue
             if not TASK_ID_RE.match(tid):
                 die(2, "assembled task id is invalid: %s" % tid)
-            sys.stdout.write(tid + "\n")
-            return 0
+            return finish_alloc(os.path.join(tasks_dir, tid), tid, data)
     die(1, "no free task number found")
 
 

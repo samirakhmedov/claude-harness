@@ -517,6 +517,304 @@ nums="$(cat "$work/ids-a" "$work/ids-b" | cut -d- -f2 | sort | tr '\n' ' ')"
 t_assert_eq "001 002 003 004 005 006 007 008 009 010 011 012 " "$nums" "concurrent allocs get distinct numbers"
 t_assert_eq 12 "$(find "$ctasks" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" "twelve directories exist"
 
+# ---- alloc --brief-file: byte copy
+bt="$work/brief-copy"
+bdir="$work/brief-src"
+mkdir -p "$bdir"
+# one unit of hostile text: CRLF lines, multibyte text, shell syntax and id-like tokens
+{
+  # shellcheck disable=SC2016
+  printf '$(touch %s)\r\n' "$bdir/exec-marker"
+  # shellcheck disable=SC2016
+  printf '`touch %s` and ${HOME} and $HOME\r\n' "$bdir/exec-marker-bt"
+  printf '\320\237\321\200\320\270\320\262\320\265\321\202 \344\270\255 mixed text\r\n'
+  printf '# ZZZ-999-other\r\n'
+  printf 'ticket ABC-123 mentioned here\r\n'
+  printf '\r\n\r\n   indented line with trailing spaces   \r\n'
+} >"$bdir/unit"
+: >"$bdir/large.txt"
+while [ "$(wc -c <"$bdir/large.txt" | tr -d ' ')" -lt 153600 ]; do
+  cat "$bdir/unit" >>"$bdir/large.txt"
+done
+printf '%s' 'last line without a newline' >>"$bdir/large.txt"
+sz="$(wc -c <"$bdir/large.txt" | tr -d ' ')"
+if [ "$sz" -ge 153600 ]; then t__pass; else t__fail "large brief is only $sz bytes"; fi
+
+check_copy() { # id tasks_dir src label
+  local hdr f
+  hdr="$(printf '# %s\n\n' "$1" | wc -c | tr -d ' ')"
+  for f in project.md task.md; do
+    t_assert_eq "# $1" "$(head -n 1 "$2/$1/$f")" "$4: $f heading"
+    if tail -c +"$((hdr + 1))" "$2/$1/$f" | cmp -s - "$3"; then t__pass; else t__fail "$4: $f bytes differ"; fi
+  done
+  if cmp -s "$2/$1/project.md" "$2/$1/task.md"; then t__pass; else t__fail "$4: project.md and task.md differ"; fi
+  t_assert_eq 2 "$(find "$2/$1" -mindepth 1 | wc -l | tr -d ' ')" "$4: only the two brief files exist"
+}
+
+# key from the allocation: the id comes from the prefix, the slug and the counter, never from the brief text
+run "$S" alloc "$bt" --prefix BRF --slug big --brief-file "$bdir/large.txt"
+t_assert_eq 0 "$RC" "alloc with a large brief"
+t_assert_eq "BRF-001-big" "$OUT" "stdout is only the id"
+check_copy BRF-001-big "$bt" "$bdir/large.txt" "large brief"
+if [ ! -e "$bdir/exec-marker" ] && [ ! -e "$bdir/exec-marker-bt" ]; then t__pass; else t__fail "brief text was executed"; fi
+t_assert_not_contains "$(head -n 1 "$bt/BRF-001-big/project.md")" "ZZZ-999" "heading ignores the brief id-like token"
+t_assert_not_contains "$(head -n 1 "$bt/BRF-001-big/project.md")" "ABC-123" "heading ignores the brief ticket token"
+
+# key from the command line
+run "$S" alloc "$bt" --prefix XYZ --number 41 --slug cli-key --brief-file "$bdir/large.txt"
+t_assert_eq 0 "$RC" "alloc with an explicit number"
+t_assert_eq "XYZ-041-cli-key" "$OUT" "explicit number gives the id"
+check_copy XYZ-041-cli-key "$bt" "$bdir/large.txt" "command line key"
+
+# key tokens in a small brief
+printf 'ABC-123 is a ticket\n# ZZZ-999-other\n' >"$bdir/small.txt"
+run "$S" alloc "$bt" --prefix BRF --slug small --brief-file "$bdir/small.txt"
+t_assert_eq 0 "$RC" "alloc with a small brief"
+t_assert_eq "BRF-002-small" "$OUT" "small brief tokens do not change the id"
+check_copy BRF-002-small "$bt" "$bdir/small.txt" "small brief"
+
+# no brief flag: behaviour is unchanged
+run "$S" alloc "$bt" --prefix BRF --slug plain
+t_assert_eq 0 "$RC" "alloc without a brief flag"
+t_assert_eq "BRF-003-plain" "$OUT" "id without a brief flag"
+assert_absent "$bt/BRF-003-plain/project.md" "no project.md without a brief flag"
+assert_absent "$bt/BRF-003-plain/task.md" "no task.md without a brief flag"
+
+# Unicode spaces are deliberately accepted: the whitespace set is the six ASCII bytes only
+printf '\302\240' >"$bdir/nbsp.txt"
+printf '\343\200\200' >"$bdir/ideo.txt"
+run "$S" alloc "$bt" --prefix BRF --slug nbsp --brief-file "$bdir/nbsp.txt"
+t_assert_eq 0 "$RC" "no-break space brief is accepted"
+check_copy "$OUT" "$bt" "$bdir/nbsp.txt" "no-break space"
+run "$S" alloc "$bt" --prefix BRF --slug ideo --brief-file "$bdir/ideo.txt"
+t_assert_eq 0 "$RC" "ideographic space brief is accepted"
+check_copy "$OUT" "$bt" "$bdir/ideo.txt" "ideographic space"
+
+# one non-whitespace byte among whitespace is enough
+printf ' \t\r\n\013\014x \n' >"$bdir/onex.txt"
+run "$S" alloc "$bt" --prefix BRF --slug onex --brief-file "$bdir/onex.txt"
+t_assert_eq 0 "$RC" "single non-whitespace byte brief is accepted"
+check_copy "$OUT" "$bt" "$bdir/onex.txt" "single byte"
+
+# a symlink to a regular file is followed
+ln -s "$bdir/small.txt" "$bdir/link.txt"
+run "$S" alloc "$bt" --prefix BRF --slug linked --brief-file "$bdir/link.txt"
+t_assert_eq 0 "$RC" "symlinked brief is accepted"
+check_copy "$OUT" "$bt" "$bdir/small.txt" "symlinked brief"
+
+# ---- alloc --brief-file: refusals allocate nothing
+rt="$work/brief-refuse"
+rsrc="$work/brief-refuse-src"
+mkdir -p "$rt" "$rsrc"
+run "$S" alloc "$rt" --prefix BRF --slug seed
+t_assert_eq BRF-001-seed "$OUT" "refusal fixture seed allocation"
+
+brief_refused() { # label expected_rc path
+  local before
+  before="$(tree_sum "$rt")"
+  run "$S" alloc "$rt" --prefix BRF --slug probe --brief-file "$3"
+  t_assert_eq "$2" "$RC" "$1: exit code"
+  t_assert_not_contains "$OUT" "canary-brief-7f3a" "$1: brief text never echoed"
+  t_assert_eq "$before" "$(tree_sum "$rt")" "$1: tasks listing unchanged"
+  t_assert_eq 0 "$(find "$rt" -maxdepth 1 -name '.alloc.lock' | wc -l | tr -d ' ')" "$1: no lock left behind"
+}
+counter_next() { # label expected_id
+  run "$S" alloc "$rt" --prefix BRF --slug next
+  t_assert_eq "$2" "$OUT" "$1: counter did not move"
+}
+
+: >"$rsrc/empty.txt"
+mkdir -p "$rsrc/adir"
+brief_refused missing 3 "$rsrc/absent.txt"
+brief_refused empty 4 "$rsrc/empty.txt"
+brief_refused directory 4 "$rsrc/adir"
+brief_refused empty-path 2 ""
+before="$(tree_sum "$rt")"
+run "$S" alloc "$rt" --prefix BRF --slug probe --brief-file
+t_assert_eq 2 "$RC" "brief flag without a value exits 2"
+t_assert_eq "$before" "$(tree_sum "$rt")" "brief flag without a value leaves the listing unchanged"
+run "$S" alloc "$work/brief-nodir" --prefix BRF --slug probe --brief-file "$rsrc/absent.txt"
+t_assert_eq 3 "$RC" "missing brief with a missing tasks directory exits 3"
+assert_absent "$work/brief-nodir" "missing tasks directory stays missing"
+counter_next "after missing, empty, directory and usage refusals" BRF-002-next
+
+# unreadable file (root ignores permission bits, so the case is skipped there)
+if [ "$(id -u)" = 0 ]; then
+  echo "unreadable-file case skipped: running as root" >&2
+else
+  printf 'canary-brief-7f3a\n' >"$rsrc/noread.txt"
+  chmod 000 "$rsrc/noread.txt"
+  brief_refused unreadable 4 "$rsrc/noread.txt"
+  chmod 644 "$rsrc/noread.txt"
+fi
+
+# secret-path names are refused without being opened
+printf 'canary-brief-7f3a\n' >"$rsrc/.env.brief"
+mkdir -p "$rsrc/secrets"
+printf 'canary-brief-7f3a\n' >"$rsrc/secrets/brief.txt"
+printf 'canary-brief-7f3a\n' >"$rsrc/cert.PEM"
+printf 'canary-brief-7f3a\n' >"$rsrc/id_rsa_brief"
+ln -s "$rsrc/.env.brief" "$rsrc/innocent.txt"
+brief_refused secret-env 4 "$rsrc/.env.brief"
+t_assert_contains "$OUT" "secret-path guard" "secret-path refusal names the guard"
+brief_refused secret-dir 4 "$rsrc/secrets/brief.txt"
+brief_refused secret-pem 4 "$rsrc/cert.PEM"
+brief_refused secret-key 4 "$rsrc/id_rsa_brief"
+brief_refused secret-link 4 "$rsrc/innocent.txt"
+before="$(tree_sum "$rt")"
+run env HARNESS_GUARD=off "$S" alloc "$rt" --prefix BRF --slug probe --brief-file "$rsrc/.env.brief"
+t_assert_eq 4 "$RC" "owner bypass does not weaken the secret-path refusal"
+t_assert_not_contains "$OUT" "canary-brief-7f3a" "owner bypass: brief text never echoed"
+t_assert_eq "$before" "$(tree_sum "$rt")" "owner bypass: tasks listing unchanged"
+
+# FIFOs are refused without being opened: a writer is attached, so an open by the
+# implementation would return and the writer would finish. The writer may linger as a
+# zombie when kill -0 runs, so the exit code asserted in brief_refused is the real guard
+# and kill -0 is a second signal.
+mkfifo "$rsrc/secrets/pipe"
+printf x >"$rsrc/secrets/pipe" &
+wp=$!
+brief_refused secret-fifo 4 "$rsrc/secrets/pipe"
+if kill -0 "$wp" 2>/dev/null; then t__pass; else t__fail "secret FIFO was opened"; fi
+kill "$wp" 2>/dev/null || true
+wait "$wp" 2>/dev/null || true
+mkfifo "$rsrc/plain-pipe"
+printf x >"$rsrc/plain-pipe" &
+wp=$!
+brief_refused plain-fifo 4 "$rsrc/plain-pipe"
+if kill -0 "$wp" 2>/dev/null; then t__pass; else t__fail "plain FIFO was opened"; fi
+kill "$wp" 2>/dev/null || true
+wait "$wp" 2>/dev/null || true
+
+# whitespace-only files: each of the six bytes alone and all six mixed
+printf '\040\040\040\040' >"$rsrc/ws-1.txt"
+printf '\011\011\011\011' >"$rsrc/ws-2.txt"
+printf '\012\012\012\012' >"$rsrc/ws-3.txt"
+printf '\013\013\013\013' >"$rsrc/ws-4.txt"
+printf '\014\014\014\014' >"$rsrc/ws-5.txt"
+printf '\015\015\015\015' >"$rsrc/ws-6.txt"
+printf '\040\011\012\013\014\015' >"$rsrc/ws-7.txt"
+for n in 1 2 3 4 5 6 7; do
+  if [ "$(wc -c <"$rsrc/ws-$n.txt" | tr -d ' ')" -gt 0 ]; then t__pass; else t__fail "ws-$n is empty"; fi
+  brief_refused "ws-$n" 4 "$rsrc/ws-$n.txt"
+done
+counter_next "after every refusal group" BRF-003-next
+
+# the same files with one trailing non-whitespace byte are accepted
+for n in 1 2 3 4 5 6 7; do
+  { cat "$rsrc/ws-$n.txt"; printf x; } >"$rsrc/ws-$n-x.txt"
+  run "$S" alloc "$rt" --prefix BRF --slug "ws-$n" --brief-file "$rsrc/ws-$n-x.txt"
+  t_assert_eq 0 "$RC" "ws-$n with a trailing byte is accepted"
+  check_copy "$OUT" "$rt" "$rsrc/ws-$n-x.txt" "ws-$n with a trailing byte"
+done
+
+# a write failure after allocation is undone and the number is reused
+wt="$work/brief-limit"
+run "$S" alloc "$wt" --prefix BRF --slug seed
+t_assert_eq BRF-001-seed "$OUT" "limit fixture seed allocation"
+before="$(tree_sum "$wt")"
+lim_alloc() {
+  (
+    ulimit -f 100
+    exec "$S" alloc "$wt" --prefix BRF --slug lim --brief-file "$bdir/large.txt"
+  )
+}
+run lim_alloc
+case "$RC" in
+  1)
+    t_assert_contains "$OUT" "could not write the brief files; allocation undone" "write failure reports the undo"
+    t_assert_not_contains "$OUT" "here document" "wrapper started before the limit hit"
+    t_assert_eq "$before" "$(tree_sum "$wt")" "write failure leaves the tasks tree unchanged"
+    t_assert_eq 0 "$(find "$wt" -name '*.tmp.*' | wc -l | tr -d ' ')" "write failure leaves no temp file"
+    run "$S" alloc "$wt" --prefix BRF --slug after
+    t_assert_eq BRF-002-after "$OUT" "number reused after the undone allocation"
+    ;;
+  0)
+    echo "write-failure case skipped: file size limit not enforced" >&2
+    ;;
+  *)
+    t__fail "write-failure case: unexpected exit $RC"
+    ;;
+esac
+
+# ---- alloc --exact
+et="$work/brief-exact"
+mkdir -p "$et"
+run "$S" alloc "$et" --prefix BRF --slug a
+t_assert_eq BRF-001-a "$OUT" "exact fixture first allocation"
+run "$S" alloc "$et" --prefix BRF --slug b
+t_assert_eq BRF-002-b "$OUT" "exact fixture second allocation"
+
+# a free exact id is created as given, not moved to the next free number
+run "$S" alloc "$et" --prefix BRF --number 9 --slug typo-free --exact
+t_assert_eq 0 "$RC" "exact free id exits 0"
+t_assert_eq BRF-009-typo-free "$OUT" "exact free id is created as given"
+assert_present "$et/BRF-009-typo-free" "exact directory exists"
+assert_absent "$et/BRF-003-typo-free" "exact id is not moved to the next free number"
+# numbering is per prefix
+run "$S" alloc "$et" --prefix QQQ --number 9 --slug other-prefix --exact
+t_assert_eq 0 "$RC" "exact id of another prefix exits 0"
+t_assert_eq QQQ-009-other-prefix "$OUT" "exact id of another prefix with the same number"
+
+# typo case: the number is taken, so nothing is allocated and the existing files stay byte-equal
+printf 'keep project\n' >"$et/BRF-009-typo-free/project.md"
+printf 'keep task\n' >"$et/BRF-009-typo-free/task.md"
+cp "$et/BRF-009-typo-free/project.md" "$work/exact-p.copy"
+cp "$et/BRF-009-typo-free/task.md" "$work/exact-t.copy"
+before="$(tree_sum "$et")"
+run "$S" alloc "$et" --prefix BRF --number 9 --slug typo-fre --exact --brief-file "$bdir/small.txt"
+t_assert_eq 4 "$RC" "exact id with a taken number exits 4"
+t_assert_contains "$OUT" "BRF-009-typo-free" "refusal names the existing entry"
+t_assert_eq "$before" "$(tree_sum "$et")" "exact refusal leaves the listing unchanged"
+if cmp -s "$et/BRF-009-typo-free/project.md" "$work/exact-p.copy"; then t__pass; else t__fail "exact refusal changed project.md"; fi
+if cmp -s "$et/BRF-009-typo-free/task.md" "$work/exact-t.copy"; then t__pass; else t__fail "exact refusal changed task.md"; fi
+t_assert_eq 0 "$(find "$et" -maxdepth 1 -name '.alloc.lock' | wc -l | tr -d ' ')" "exact refusal leaves no lock behind"
+
+exact_refused() { # label number slug expected_name
+  local snap
+  snap="$(tree_sum "$et")"
+  run "$S" alloc "$et" --prefix BRF --number "$2" --slug "$3" --exact
+  t_assert_eq 4 "$RC" "$1: exit code"
+  t_assert_contains "$OUT" "$4" "$1: refusal names the existing entry"
+  t_assert_eq "$snap" "$(tree_sum "$et")" "$1: listing unchanged"
+  t_assert_eq 0 "$(find "$et" -maxdepth 1 -name '.alloc.lock' | wc -l | tr -d ' ')" "$1: no lock left behind"
+}
+exact_refused "same number and same slug" 9 typo-free BRF-009-typo-free
+exact_refused "same number and unrelated slug" 9 unrelated BRF-009-typo-free
+printf 'note\n' >"$et/BRF-005-note"
+exact_refused "plain file entry" 5 fresh BRF-005-note
+mkdir -p "$et/BRF-0007-wide"
+exact_refused "wider number spelling" 7 narrow BRF-0007-wide
+
+# the counter did not move, and the non-exact behaviour is unchanged
+run "$S" alloc "$et" --prefix BRF --slug after
+t_assert_eq BRF-010-after "$OUT" "counter is the highest existing number plus one after the refusals"
+run "$S" alloc "$et" --prefix BRF --number 9 --slug moves-on
+t_assert_eq BRF-011-moves-on "$OUT" "without the exact flag a used number moves to the next free one"
+
+# exact together with a brief
+run "$S" alloc "$et" --prefix BRF --number 30 --slug exact-brief --exact --brief-file "$bdir/large.txt"
+t_assert_eq 0 "$RC" "exact with a brief exits 0"
+t_assert_eq BRF-030-exact-brief "$OUT" "exact with a brief creates the given id"
+check_copy BRF-030-exact-brief "$et" "$bdir/large.txt" "exact with brief"
+
+# usage errors: the exact flag needs both the prefix and the number
+before="$(tree_sum "$et")"
+run "$S" alloc "$et" --prefix BRF --slug x --exact
+t_assert_eq 2 "$RC" "exact without a number exits 2"
+t_assert_eq "$before" "$(tree_sum "$et")" "exact without a number leaves the listing unchanged"
+run "$S" alloc "$et" --slug x --number 40 --exact
+t_assert_eq 2 "$RC" "exact without a prefix exits 2"
+t_assert_eq "$before" "$(tree_sum "$et")" "exact without a prefix leaves the listing unchanged"
+assert_absent "$et/BRF-040-x" "no entry for the refused exact calls"
+t_assert_eq 0 "$(find "$et" -maxdepth 1 -name 'BRF-040-*' | wc -l | tr -d ' ')" "no BRF-040 entry of any slug"
+
+# the usage text names both new flags
+run "$S" alloc
+t_assert_eq 2 "$RC" "alloc without arguments is a usage error"
+t_assert_contains "$OUT" "--exact" "usage names the exact flag"
+t_assert_contains "$OUT" "--brief-file" "usage names the brief flag"
+
 # ---- usage
 run "$S"
 t_assert_eq 2 "$RC" "no command is a usage error"
