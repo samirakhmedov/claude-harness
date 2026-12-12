@@ -15,6 +15,14 @@ Establish which resources the task needs, how each is accessed, and where curren
 
 Write `research/NN-sources.md` with: a table (resource, access method, credential holder, documentation URL, version, host); a list of hosts to request; unresolved points; the question JSON array.
 
+Write every external claim in the claim form: a facts table with exactly these four columns (state the claim in the sentence that cites the row), or numbered `F-<n>` lines carrying the same four fields. Every `facts` entry of a question option uses the same form; a repository fact keeps the `<file>:<line>` form and needs no URL. Write `n/a` in `version` and `release date` for a fact that is not about software. Example (placeholder values, not facts):
+
+| URL | retrieved | version | release date |
+|---|---|---|---|
+| https://example.org/docs/api | 2026-01-15 | 2.3.0 | 2025-11-02 |
+
+`F-1 <claim>. URL <url>; retrieved <YYYY-MM-DD>; version <x>; release date <YYYY-MM-DD>.`
+
 ## Depth knobs (light/standard/deep)
 
 | tier | scope |
