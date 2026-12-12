@@ -1,0 +1,14 @@
+{
+  "sandbox": {
+    "excludedCommands": [
+      "./gradlew *",
+      "adb *"
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(./gradlew:*)",
+      "Bash(adb:*)"
+    ]
+  }
+}

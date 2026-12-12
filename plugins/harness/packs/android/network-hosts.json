@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "_comment": "Network hosts the owner approved for this pack (D-32). Each entry is an exact host name or a *.domain pattern, lowercase, with no scheme, port or path. An empty list means no host is approved.",
+  "hosts": []
+}
