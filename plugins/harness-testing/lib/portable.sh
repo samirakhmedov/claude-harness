@@ -1,4 +1,5 @@
 # SHARED LIB: single source in plugins/harness/lib, copied byte-identically into other plugins by tools/sync-shared.sh; never edit a copy.
+# shellcheck shell=bash
 #
 # Portable shell helpers for bash 3.2 (macOS /bin/bash) and bash 5, on BSD and GNU userland.
 # Sourced, never executed. Safe under `set -euo pipefail`. No mapfile, no associative arrays,
@@ -201,6 +202,125 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(rc if rc >= 0 else 128 - rc)
 ' "$secs" "$@"
+}
+
+# h_exec_session cmd...: replace the calling process with cmd, run as the leader of a new session and
+# process group. The function REPLACES the calling process (it ends in exec), so call it as
+# `( h_exec_session cmd... ) &` or inside a command substitution, never in the caller's own shell.
+# After the background form, $! is the process group id, which h_stop_group takes. Exit codes:
+# 2 usage, 126 not executable, 127 not found. SIGPIPE and SIGXFSZ are restored to their default
+# disposition because Python start-up ignores them and ignored dispositions survive exec.
+# A process that already leads its group (job control) cannot start a new session; that is tolerated.
+h_exec_session() {
+  if [ $# -lt 1 ]; then
+    echo "usage: h_exec_session cmd..." >&2
+    return 2
+  fi
+  exec python3 -I -c '
+import os, signal, sys
+try:
+    os.setsid()
+except PermissionError:
+    pass
+for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+    signal.signal(sig, signal.SIG_DFL)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except FileNotFoundError:
+    os._exit(127)
+except PermissionError:
+    os._exit(126)
+except OSError:
+    os._exit(126)
+' "$@"
+}
+
+# h_stop_group <pgid> <grace>: stop a process group and report what is still alive.
+# Takes a process table snapshot first, sends TERM to the group, waits up to <grace> whole seconds,
+# sends KILL, waits at most 2 more seconds, then prints one line per surviving pid on stdout:
+#   survivor pid=<pid> ppid=<ppid> pgid=<pgid>
+# A survivor is a live (not zombie) process that was in the group or a descendant of a group member
+# at snapshot time, or that is in the group now. Survivors are reported, never killed. Diagnostics go
+# to stderr. Returns 0 even when survivors are printed, 2 for usage errors or a refused group
+# (0, 1 or the caller's own group).
+# Limitation: a descendant that already left the group AND whose parent already exited before this
+# call is not visible in a process table and is not reported.
+h_stop_group() {
+  if [ $# -ne 2 ]; then
+    echo "usage: h_stop_group <pgid> <grace>" >&2
+    return 2
+  fi
+  local pgid="$1" grace="$2"
+  case "$pgid" in
+    '' | *[!0-9]*) echo "h_stop_group: bad process group id: $pgid" >&2; return 2 ;;
+  esac
+  case "$grace" in
+    '' | *[!0-9]*) echo "h_stop_group: bad grace: $grace" >&2; return 2 ;;
+  esac
+  python3 -I -c '
+import os, signal, subprocess, sys, time
+target = int(sys.argv[1])
+grace = int(sys.argv[2])
+if target <= 1 or target == os.getpgrp():
+    sys.stderr.write("h_stop_group: refusing process group %d\n" % target)
+    sys.exit(2)
+
+def table():
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+    rows = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) != 4:
+            continue
+        try:
+            rows[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+        except ValueError:
+            continue
+    return rows
+
+def members(rows):
+    return [p for p, v in rows.items() if v[1] == target and not v[2].startswith("Z")]
+
+def send(sig):
+    try:
+        os.killpg(target, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError as e:
+        sys.stderr.write("h_stop_group: cannot signal group %d: %s\n" % (target, e))
+
+def wait(limit):
+    end = time.monotonic() + limit
+    while members(table()):
+        if time.monotonic() >= end:
+            return
+        time.sleep(0.1)
+
+rows = table()
+seen = set(p for p, v in rows.items() if v[1] == target)
+if target in rows:
+    seen.add(target)
+grew = True
+while grew:
+    grew = False
+    for p, v in rows.items():
+        if p not in seen and v[0] in seen:
+            seen.add(p)
+            grew = True
+
+send(signal.SIGTERM)
+wait(grace)
+if members(table()):
+    send(signal.SIGKILL)
+    wait(2)
+
+final = table()
+for p in sorted(final):
+    ppid, pg, stat = final[p]
+    if (p in seen or pg == target) and not stat.startswith("Z"):
+        print("survivor pid=%d ppid=%d pgid=%d" % (p, ppid, pg))
+sys.exit(0)
+' "$pgid" "$grace"
 }
 
 # h_sha256 [file]: prints the hex SHA-256 of the file, or of stdin without an argument.
