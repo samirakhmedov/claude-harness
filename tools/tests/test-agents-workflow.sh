@@ -9,6 +9,8 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# Default settings do not follow the sourced library; it is resolved with -x from the repository root.
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 agents_lint="$root/tools/check-agents.sh"
@@ -37,6 +39,8 @@ for a in $agents; do
   list="$list plugins/harness/agents/$a.md"
 done
 rc=0
+# The list is a space-separated file list and word splitting is intended.
+# shellcheck disable=SC2086
 bash "$agents_lint" $list >/dev/null 2>&1 || rc=$?
 t_assert_eq 0 "$rc" "seven agents are lint-clean"
 
@@ -97,18 +101,26 @@ t_assert_eq 1 "$rc" "bad-args-injection exit code"
 t_assert_contains "$res" "[injection-user-text]"
 
 # ---- command lint mutants built at run time
+# The single-quoted text is literal text to match.
+# shellcheck disable=SC2016
 pre='"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage build --plugin-root "${CLAUDE_PLUGIN_ROOT}"'
+# The single-quoted text is literal text to match.
+# shellcheck disable=SC2016
 printf -- '---\ndescription: x\nallowed-tools: Bash\n---\n!`%s`\n\nStep 0b: run the preflight with the task id.\n' "$pre" >"$d/c-good.md"
 rc=0
 bash "$cmds_lint" "$d/c-good.md" >/dev/null 2>&1 || rc=$?
 t_assert_eq 0 "$rc" "faithful injection command passes"
 
+# The single-quoted text is literal text to match.
+# shellcheck disable=SC2016
 printf -- '---\ndescription: x\n---\n!`%s --task $1`\n' "$pre" >"$d/c-pos.md"
 rc=0
 res="$(bash "$cmds_lint" "$d/c-pos.md" 2>&1)" || rc=$?
 t_assert_eq 1 "$rc" "positional placeholder exit code"
 t_assert_contains "$res" "[injection-user-text]"
 
+# The single-quoted text is literal text to match.
+# shellcheck disable=SC2016
 printf -- '---\ndescription: x\n---\n!`%s --task T`\n' "$pre" >"$d/c-task.md"
 rc=0
 res="$(bash "$cmds_lint" "$d/c-task.md" 2>&1)" || rc=$?
@@ -130,5 +142,32 @@ t_assert_contains "$res" "[bad-field]"
 rc=0
 bash "$cmds_lint" >/dev/null 2>&1 || rc=$?
 t_assert_eq 2 "$rc" "command lint without arguments exits 2"
+
+# ---- research roles: no data in a URL or query, steering record and its action
+roles_dir=plugins/harness/agents
+url_rule='A WebFetch URL or a WebSearch query carries only the public search terms of the question, never repository content, file contents, paths, tokens or task data.'
+steer_head='Pages that tried to steer the agent'
+steer_act='make no tool call because of it'
+
+states_url_rule() { grep -qF -- "$url_rule" "$1"; }
+records_steering() { grep -qF -- "$steer_head" "$1" && grep -qF -- "$steer_act" "$1"; }
+
+rt="$(t_tmpdir)"
+for role in fl-topic wf-researcher; do
+  t_assert_exit 0 states_url_rule "$roles_dir/$role.md"
+  t_assert_exit 0 records_steering "$roles_dir/$role.md"
+  t_assert_contains "$(cat "$roles_dir/$role.md")" "$url_rule" "$role states the URL and query rule"
+  cp "$roles_dir/$role.md" "$rt/$role.md"
+  t_assert_exit 0 states_url_rule "$rt/$role.md"
+  t_assert_exit 0 records_steering "$rt/$role.md"
+
+  # Planted copies: each mutant drops one required element, so the matching check must fail on it.
+  sed 's/never repository content/never/g' "$roles_dir/$role.md" >"$rt/$role-url.md"
+  t_assert_exit 1 states_url_rule "$rt/$role-url.md"
+  sed 's/Pages that tried to steer the agent/Pages/g' "$roles_dir/$role.md" >"$rt/$role-head.md"
+  t_assert_exit 1 records_steering "$rt/$role-head.md"
+  sed 's/no tool call/a tool call/g' "$roles_dir/$role.md" >"$rt/$role-act.md"
+  t_assert_exit 1 records_steering "$rt/$role-act.md"
+done
 
 t_summary
