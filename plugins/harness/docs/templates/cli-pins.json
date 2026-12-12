@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "_comment": "Pinned agent CLI versions, shipped with the plugin; a pin changes only through a plugin release. Read by cap_cli_pinned in lib/capabilities.sh. Each entry names the CLI exactly as it appears in parentheses after the version in its --version output (for example 2.1.346 (Claude Code)); a version is pinned only by exact string equality, with no range or comparison.",
+  "pins": [
+    { "cli": "Claude Code", "versions": ["2.1.346"] }
+  ]
+}

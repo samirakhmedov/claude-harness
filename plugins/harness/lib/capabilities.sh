@@ -4,6 +4,7 @@
 # This file knows no platform: device drivers are discovered by lib/drivers-scan.sh and probes that
 # belong to a toolchain live in packs/<name>/pack.json. It never reads the sandbox marker variables;
 # the profile is computed by bin/harness-doctor and passed in.
+# It also reads the pinned agent CLI list shipped in the plugin (docs/templates/cli-pins.json) through cap_cli_pinned.
 #
 # Test hooks: HARNESS_FAKE_NOW (see portable.sh), HARNESS_FAKE_HOSTNAME (replaces `uname -n` in the
 # host id), HARNESS_MIN_CLAUDE (replaces the minimum Claude Code version).
@@ -163,6 +164,58 @@ print(v if isinstance(v, str) else "")
 ' "$root/.claude-plugin/plugin.json" 2>/dev/null || true)"
   fi
   printf '%s\n' "${v:-unknown}"
+}
+
+IFS= read -r -d '' CAP_PY_CLI_PIN <<'PY' || true
+import json, re, sys
+
+path, line = sys.argv[1], sys.argv[2]
+
+
+def unusable(reason):
+    sys.stderr.write("cap_cli_pinned: cannot read pin list " + path + ": " + reason + "\n")
+    sys.exit(2)
+
+
+try:
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+except (OSError, ValueError, RecursionError) as exc:
+    unusable(str(exc))
+
+if not isinstance(doc, dict) or not isinstance(doc.get("pins"), list):
+    unusable("expected an object with a pins list")
+for ent in doc["pins"]:
+    if not (
+        isinstance(ent, dict)
+        and isinstance(ent.get("cli"), str)
+        and isinstance(ent.get("versions"), list)
+        and all(isinstance(v, str) for v in ent["versions"])
+    ):
+        unusable("each pins entry needs a string cli and a list of string versions")
+
+m = re.fullmatch(r"(\S+) \((.+)\)", line.strip())
+if m:
+    for ent in doc["pins"]:
+        if ent["cli"] == m.group(2) and m.group(1) in ent["versions"]:
+            sys.exit(0)
+sys.stderr.write("cap_cli_pinned: " + (line.strip() or "(empty version line)") + " is not in the pin list " + path + "\n")
+sys.exit(1)
+PY
+
+# cap_cli_pinned <plugin_root> <version line>: exit 0 when the line is pinned, 1 when it is not, 2 when the pin list is missing or unusable (message on stderr names the list path).
+cap_cli_pinned() {
+  local root="${1:-}" list
+  if [ -z "$root" ]; then
+    echo "cap_cli_pinned: plugin root argument is required (pin list docs/templates/cli-pins.json)" >&2
+    return 2
+  fi
+  list="$root/docs/templates/cli-pins.json"
+  if ! h_have python3; then
+    echo "cap_cli_pinned: cannot read pin list $list: python3 is absent" >&2
+    return 2
+  fi
+  python3 -I -c "$CAP_PY_CLI_PIN" "$list" "${2:-}"
 }
 
 IFS= read -r -d '' CAP_PY_ASSEMBLE <<'PY' || true
