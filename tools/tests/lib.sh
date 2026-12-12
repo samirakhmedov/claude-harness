@@ -6,6 +6,8 @@
 # command substitution) and the EXIT trap removes only those directories, and only when the
 # name carries the harness-t. prefix. Tests must not install their own EXIT trap.
 set -euo pipefail
+# A test never resolves the default data directory under the real state directory.
+unset XDG_STATE_HOME
 
 T_PASS=0
 T_FAIL=0

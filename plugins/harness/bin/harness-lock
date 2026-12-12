@@ -3,8 +3,8 @@
 # home, emulator, adb, package managers) never run concurrently from parallel executors.
 # Usage: harness-lock <name> [--timeout S] [--scope home|repo|dir:PATH] [--warn S] -- cmd...
 #   --timeout S  give up after S seconds without the lock (default 10800)
-#   --scope      home = $HARNESS_HOME/locks (default $HOME/.claude/harness/locks); repo =
-#                <git-common-dir>/harness/locks; dir:PATH = an explicit directory
+#   --scope      home = $HARNESS_HOME/locks (default ${XDG_STATE_HOME:-$HOME/.local/state}/harness/locks);
+#                repo = <git-common-dir>/harness/locks; dir:PATH = an explicit directory
 #   --warn S     warn on stderr once the command has run S seconds (env HARNESS_LOCK_WARN, default 600)
 # Exit status: the command's own status; 75 when the lock was not obtained in time; 2 on a usage error.
 # The wait and the run time are reported on stderr. The lock is released on every exit path.
@@ -72,9 +72,11 @@ case "$scope" in
   home)
     if [ -n "${HARNESS_HOME:-}" ]; then
       base="$HARNESS_HOME"
+    elif [ -n "${XDG_STATE_HOME:-}" ]; then
+      base="$XDG_STATE_HOME/harness"
     else
       [ -n "${HOME:-}" ] || die "HOME is not set"
-      base="$HOME/.claude/harness"
+      base="$HOME/.local/state/harness"
     fi
     locks="$base/locks"
     ;;
@@ -100,6 +102,7 @@ fi
 
 child=""
 watcher=""
+# shellcheck disable=SC2329 # invoked through trap
 cleanup() {
   if [ -n "$watcher" ]; then
     kill "$watcher" 2>/dev/null || true
@@ -108,6 +111,7 @@ cleanup() {
   fi
   h_lock_release "$dir" || true
 }
+# shellcheck disable=SC2329 # invoked through trap
 on_signal() {
   local sig="$1"
   if [ -n "$child" ]; then kill "-$sig" "$child" 2>/dev/null || true; fi

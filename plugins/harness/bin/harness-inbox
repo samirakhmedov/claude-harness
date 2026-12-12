@@ -23,7 +23,7 @@ set -euo pipefail
 # harness-board. NEEDS-OWNER stays: the driver owns that marker.
 # `apply` and `archive` refuse (exit 5) while a runner is active: STATE: RUNNING on the first line of
 # execution/unattended/STATUS.md, or a held lane-*.lock lock (--locks-dir DIR, repeatable; default
-# $HARNESS_HOME/locks, else $HOME/.claude/harness/locks, plus <git-common-dir>/harness/locks).
+# $HARNESS_HOME/locks, else ${XDG_STATE_HOME:-$HOME/.local/state}/harness/locks, plus <git-common-dir>/harness/locks).
 # Task dir default for list and pair: $HARNESS_TASK_DIR, else the current directory.
 # Exit codes: 0 ok, 1 error, 2 usage or invalid argument, 3 inbox or questions missing, 5 refused.
 
@@ -137,8 +137,10 @@ runner_active() {
   else
     if [ -n "${HARNESS_HOME:-}" ]; then
       dirs[${#dirs[@]}]="$HARNESS_HOME/locks"
+    elif [ -n "${XDG_STATE_HOME:-}" ]; then
+      dirs[${#dirs[@]}]="$XDG_STATE_HOME/harness/locks"
     elif [ -n "${HOME:-}" ]; then
-      dirs[${#dirs[@]}]="$HOME/.claude/harness/locks"
+      dirs[${#dirs[@]}]="$HOME/.local/state/harness/locks"
     fi
     if h_have git && [ -n "$task_dir" ] && [ -d "$task_dir" ]; then
       if base="$(git -C "$task_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then

@@ -1,9 +1,10 @@
+# shellcheck shell=bash
 # Platform-neutral device pool: leases, FIFO queue, TTL and heartbeat, build lock, capacity, board.
 # Sourced by bin/harness-lease, never executed; safe under `set -euo pipefail`. Requires lib/portable.sh,
 # lib/lock.sh and lib/drivers.sh to be sourced first. The pool knows nothing about any device kind: every
 # device operation goes through drv_run.
 #
-# State (all under $HARNESS_HOME, default $HOME/.claude/harness):
+# State (all under $HARNESS_HOME, default ${XDG_STATE_HOME:-$HOME/.local/state}/harness):
 #   pool/<driver>/leases/<id>.lock/{task,since,beat}   one directory per leased device (mkdir is the atomic claim)
 #   pool/<driver>/queue/<ns>-<task>                    FIFO ticket; content "<beat-epoch> <waiter-pid>"
 #   pool/<driver>/start.lock/                          one `boot` at a time (named lock from lock.sh)
@@ -266,6 +267,7 @@ pool_limit() {
   c="$(drv_run "$kind" capacity)" || rc=$?
   case "$c" in '' | *[!0-9]*) c=0 ;; esac
   if [ "$rc" -ne 0 ]; then c=0; fi
+  # shellcheck disable=SC2034 # read by the sourcing script
   POOL_DRV_CAP="$c"
   lim=$((online + c))
   if [ "$lim" -gt "$POOL_MAX" ]; then lim="$POOL_MAX"; fi

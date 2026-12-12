@@ -85,3 +85,22 @@ One row per conflict of the catalogue, plus the scratch-policy row. The last cel
 - `phases.flow_init` is optional: old files keep it, new tasks never write it, and no stage requires it.
 - The legacy short commands (`plan-task`, `execute-task` and the `flow-*` family) coexist with the plugin commands until the cutover wave; the parity checker runs without the `--no-legacy` flag while they exist, and with it afterwards.
 - Run `tools/check-parity.sh` after any change to the ladder or to this document.
+
+## Default data directory
+
+The default data directory of the harness plugin moved from `$HOME/.claude/harness` to `${XDG_STATE_HOME:-$HOME/.local/state}/harness`, which lies outside `~/.claude` so that sandboxed commands can write it. The precedence is `--data-dir` (doctor and setup), then `HARNESS_HOME`, then `XDG_STATE_HOME`, then `$HOME/.local/state`. An explicit `HARNESS_HOME` keeps working unchanged.
+
+The upgrade copies, moves or deletes nothing: nothing is moved automatically. While `$HOME/.claude/harness` exists and is not the data directory in use, `harness-doctor check` prints a WARN row named `old-home`; the row never modifies that directory.
+
+To move existing data by hand, run this block once:
+
+```bash
+new="${XDG_STATE_HOME:-$HOME/.local/state}/harness"
+if [ -e "$new" ]; then echo "target exists: merge by hand"; else mkdir -p "${new%/*}" && mv "$HOME/.claude/harness" "$new"; fi
+```
+
+A plain `mv` into an existing target nests the directory (for example after a first `/harness:setup` created the new directory), which is why the block checks first and never deletes anything.
+
+`harness-retro` reads its D-28 root `$HARNESS_HOME`, so data left in the old directory is read only after the move or with `HARNESS_HOME` pointing there.
+
+`harness-testing` stays at `0.1.0` until its own next release, so its installed copy keeps the old default; until then set `HARNESS_HOME` to the new default path in the launch environment so both plugins use one directory.

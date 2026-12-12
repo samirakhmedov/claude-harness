@@ -23,7 +23,7 @@ set -euo pipefail
 #                         refused as a whole: a message per rule, exit 1, nothing written.
 #   project-claude [--yes]  append a 10-line pointer block to <project>/CLAUDE.md after consent
 # Options: --data-dir D  --project-root D  --plugin-root D  --items-file F  --allow-file F  --net  --yes
-# Data directory: --data-dir > HARNESS_HOME > $HOME/.claude/harness (the file the preflight hook reads).
+# Data directory: --data-dir > HARNESS_HOME > ${XDG_STATE_HOME:-$HOME/.local/state}/harness (the file the preflight hook reads).
 # Setup state: <data dir>/setup-state.json. The runtime profile comes only from harness-doctor --profile.
 # Item file format (one per line, "|" separated, "#" comments): id|os|safe|tool|description|command
 #   os = any|darwin|linux, safe = yes|no, tool = the command whose presence means "installed".
@@ -560,7 +560,7 @@ cmd_check() {
 }
 
 cmd_plan() {
-  local line id os safe tool desc icmd status f rc t
+  local id os safe tool desc icmd status f rc t
   echo "== harness-setup plan (profile $(profile), os $OS) =="
   echo "-- installs (printed only, never run by plan) --"
   while IFS='|' read -r -u 3 id os safe tool desc icmd; do

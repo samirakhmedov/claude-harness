@@ -13,7 +13,8 @@ set -euo pipefail
 # list, else a heading count of inbox/questions.md minus answers.md) and the NEEDS-OWNER marker.
 # After the tasks: the optional device pool block and the newest night-run report path.
 # Pool block: the lease tool named by HARNESS_LEASE_BIN, else <root>/../bin/harness-lease for a
-# root listed in <data dir>/drivers.d/*.path (data dir: HARNESS_HOME, else $HOME/.claude/harness).
+# root listed in <data dir>/drivers.d/*.path (data dir: HARNESS_HOME, else
+# ${XDG_STATE_HOME:-$HOME/.local/state}/harness).
 # Without such a tool it prints "pool: testing plugin not registered"; the core never needs it.
 # Tasks dir default: <harness-root>/.tasks. Night reports: <project>/.night/<date>/report.md.
 # Test hook: HARNESS_FAKE_NOW replaces the wall clock (see lib/portable.sh).
@@ -101,7 +102,7 @@ pool_text=""
 lease="${HARNESS_LEASE_BIN:-}"
 if [ -z "$lease" ] || [ ! -x "$lease" ]; then
   lease=""
-  data="${HARNESS_HOME:-${HOME:-/nonexistent}/.claude/harness}"
+  data="${HARNESS_HOME:-${XDG_STATE_HOME:-${HOME:-/nonexistent}/.local/state}/harness}"
   for f in "$data"/drivers.d/*.path; do
     [ -f "$f" ] || continue
     r=""

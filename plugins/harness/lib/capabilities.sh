@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Host capability measurement, the capability file schema validator, freshness rules and pack probes.
 # Sourced by bin/harness-doctor after lib/portable.sh; never executed. Bash 3.2 compatible.
 # This file knows no platform: device drivers are discovered by lib/drivers-scan.sh and probes that
@@ -7,17 +8,21 @@
 # Test hooks: HARNESS_FAKE_NOW (see portable.sh), HARNESS_FAKE_HOSTNAME (replaces `uname -n` in the
 # host id), HARNESS_MIN_CLAUDE (replaces the minimum Claude Code version).
 
+# shellcheck disable=SC2034 # read by the sourcing script
 CAP_SCHEMA=1
 CAP_DEFAULT_TTL=86400
+# shellcheck disable=SC2034 # read by the sourcing script
 CAP_FILE_NAME=host-capabilities.json
 CAP_CORE_TOOLS="bash git python3 jq node claude gh brew docker tmux shellcheck timeout shasum sbx adb"
+# shellcheck disable=SC2034 # read by the sourcing script
 CAP_REQUIRED_TOOLS="bash git python3 jq"
 # Tools whose --version output is read. Others are only checked for presence (adb is never executed).
 CAP_VERSION_TOOLS="bash git python3 jq node claude gh brew docker tmux shellcheck"
 # Hooks onFailure needs this Claude Code release; the plugin manifest cannot declare an engine range.
+# shellcheck disable=SC2034 # read by the sourcing script
 CAP_MIN_CLAUDE="${HARNESS_MIN_CLAUDE:-2.1.295}"
 
-# cap_data_dir [override]: --data-dir value > HARNESS_HOME > $HOME/.claude/harness.
+# cap_data_dir [override]: --data-dir value > HARNESS_HOME > ${XDG_STATE_HOME:-$HOME/.local/state}/harness.
 cap_data_dir() {
   local o="${1:-}"
   if [ -n "$o" ]; then
@@ -28,11 +33,15 @@ cap_data_dir() {
     printf '%s\n' "$HARNESS_HOME"
     return 0
   fi
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    printf '%s\n' "$XDG_STATE_HOME/harness"
+    return 0
+  fi
   if [ -z "${HOME:-}" ]; then
     echo "cap_data_dir: HOME is not set" >&2
     return 1
   fi
-  printf '%s\n' "$HOME/.claude/harness"
+  printf '%s\n' "$HOME/.local/state/harness"
 }
 
 # cap_host_id: hex SHA-256 of "<hostname>|<uname -sm>".
@@ -49,6 +58,7 @@ cap_os_version() {
     darwin) v="$(sw_vers -productVersion 2>/dev/null || true)" ;;
     linux)
       if [ -r /etc/os-release ]; then
+        # shellcheck source=/dev/null
         v="$(. /etc/os-release >/dev/null 2>&1 || true; printf '%s' "${VERSION_ID:-}")"
       fi
       ;;
