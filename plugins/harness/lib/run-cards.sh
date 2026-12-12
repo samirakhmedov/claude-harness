@@ -30,6 +30,11 @@ set -euo pipefail
 # or --allow-unbudgeted.
 # Card sessions run with --permission-prompts none, so nobody can approve a prompt; the permission mode is
 # HARNESS_RUN_PERMISSION_MODE, default auto (an empty value passes no mode and the owner's settings decide).
+# Every card runs as leader of its own session and process group (h_exec_session), so $! is the group id; a
+# stop (STOP file, init failure, result linger, stuck, card timeout) sends TERM to the group, waits
+# HARNESS_RUN_KILL_GRACE_S seconds, then KILL (h_stop_group); a process still alive afterwards, including one
+# that left the group with a new session, becomes a `SURVIVOR <card>: pid=<pid> ppid=<ppid> pgid=<pgid>` line
+# in report.md and is never killed; a card that ends by itself is not swept.
 # Exit codes: 0 finished (window, no ready cards, max cards, STOP), 1 stopped on failure (failed cards,
 # smoke red, USD cap, lane busy), 2 usage, 20 usage limit, 21 authentication expired.
 #
@@ -46,10 +51,13 @@ CARDS_HERE="$(cd "$CARDS_HERE" && pwd -P)"
 CARDS_FILE="$CARDS_HERE/${CARDS_SELF##*/}"
 SELF_ROOT="$(cd "$CARDS_HERE/.." && pwd -P)"
 # shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/portable.sh"
 # shellcheck source=plugins/harness/lib/lock.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/lock.sh"
 # shellcheck source=plugins/harness/lib/run-common.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/run-common.sh"
 
 cards_die() {
@@ -124,6 +132,7 @@ cards_parse() {
   fi
   PBIN="$SELF_ROOT/bin"
   PF_BIN="$PLUGIN_ROOT/bin"
+  # shellcheck disable=SC2034 # read by the sourced run-common.sh
   RC_BIN_DIR="$PBIN"
   POLL_S="${HARNESS_RUN_POLL_S:-5}"
   STUCK_MINUTES="${HARNESS_RUN_STUCK_MIN:-90}"
@@ -183,6 +192,7 @@ list_candidates() {
     ok=yes
     for d in $(printf '%s' "$deps" | tr ',' ' '); do
       dst="$(printf '%s\n' "$listing" | awk -v d="$d" '$2 == d { print $3; exit }')"
+      # shellcheck disable=SC1010 # done is a value, not the keyword
       [ "$dst" = done ] || ok=no
     done
     if [ "$ok" = yes ]; then printf '%s\n' "$id"; fi
@@ -197,6 +207,7 @@ board_finish() {
   while [ "$n" -lt 6 ]; do
     n=$((n + 1))
     st="$(board_status "$id")"
+    # shellcheck disable=SC1010 # done is a value, not the keyword
     case "$st" in
       new) nxt=planning ;;
       planning) nxt=critique ;;
@@ -344,17 +355,20 @@ EOF
 
 # ---------------------------------------------------------------- one card
 
-terminate() {
-  local pid="$1" first="${2:-INT}" s i
-  for s in "$first" TERM KILL; do
-    kill -"$s" "$pid" 2>/dev/null || return 0
-    i=0
-    while [ "$i" -lt "$KILL_GRACE" ]; do
-      kill -0 "$pid" 2>/dev/null || return 0
-      sleep 1
-      i=$((i + 1))
-    done
-  done
+# stop_card ID PGID: stops the process group of a card (TERM, grace, KILL) and reports every survivor.
+stop_card() {
+  local id="$1" pgid="$2" out line rc=0
+  out="$(h_stop_group "$pgid" "$KILL_GRACE")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    report "NOTE $id: the group stop was refused (exit $rc); the card process may still run"
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      'survivor pid='*) report "SURVIVOR $id: ${line#survivor } (still alive after the group stop; not killed)" ;;
+    esac
+  done <<EOF
+$out
+EOF
   return 0
 }
 
@@ -382,7 +396,7 @@ launch_card() {
   (
     cd "$ROOT"
     if [ -n "$BOARD_ABS" ]; then export HARNESS_BOARD_DIR="$BOARD_ABS"; fi
-    NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" exec "${CMD[@]}"
+    NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" h_exec_session "${CMD[@]}"
   ) >"$out" 2>"$err" </dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
@@ -393,7 +407,7 @@ launch_card() {
     if [ "$stopping" = 0 ] && { [ -e "$RUN_DIR/STOP" ] || [ -e "$RUN_DIR/STOPPED" ]; }; then
       stopping=1
       END_REASON=stop
-      terminate "$pid" INT
+      stop_card "$id" "$pid"
       continue
     fi
     if [ "$INIT_OK" = 0 ] && [ "$stopping" = 0 ]; then
@@ -406,7 +420,7 @@ launch_card() {
           stopping=1
           END_REASON=init
           INIT_FAIL="$cause"
-          terminate "$pid" TERM
+          stop_card "$id" "$pid"
           continue
           ;;
       esac
@@ -417,7 +431,7 @@ launch_card() {
       if [ $((res_polls * POLL_S)) -ge "$RESULT_GRACE" ]; then
         stopping=1
         END_REASON=result-linger
-        terminate "$pid" TERM
+        stop_card "$id" "$pid"
         continue
       fi
     fi
@@ -426,14 +440,14 @@ launch_card() {
       if [ $((now - last)) -gt $((STUCK_MINUTES * 60)) ]; then
         stopping=1
         END_REASON=stuck
-        terminate "$pid" INT
+        stop_card "$id" "$pid"
         continue
       fi
     fi
     if [ "$stopping" = 0 ] && [ "$CARD_TIMEOUT" -gt 0 ] && [ $((now - start)) -gt "$CARD_TIMEOUT" ]; then
       stopping=1
       END_REASON=card-timeout
-      terminate "$pid" INT
+      stop_card "$id" "$pid"
       continue
     fi
   done
@@ -525,6 +539,7 @@ process_card() {
   grew=no
   if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
   pd=no
+  # shellcheck disable=SC1010 # done is a value, not the keyword
   if [ "$(state_get "$id" status)" = done ]; then pd=yes; fi
 
   # a merge that reached main is always smoke-tested, whatever the card process did afterwards
@@ -574,6 +589,7 @@ process_card() {
         DONE_COUNT=$((DONE_COUNT + 1))
         CONSEC=0
         report "DONE $id: merged $from..$to"
+        # shellcheck disable=SC1010 # done is a value, not the keyword
         rc_notify done
       else
         unlock_merge
@@ -793,7 +809,9 @@ lane_scope() {
 
 # cards_lane_setup: variables every process of the run needs.
 cards_lane_setup() {
+  # shellcheck disable=SC2034 # read by the sourced run-common.sh
   UD="$RUN_DIR"
+  # shellcheck disable=SC2034 # read by the sourced run-common.sh
   TASK_ID=night
   REPORT="$RUN_DIR/report.md"
   CLAIMS="${HARNESS_CARDS_CLAIMS:-${CLAIMS:-$RUN_DIR/claims}}"

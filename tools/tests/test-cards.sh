@@ -11,6 +11,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 FX="$here/fixtures/cards"
@@ -23,6 +24,7 @@ work="$(t_tmpdir)"
 
 unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNESS_FAKE_NOW HARNESS_SMOKE_CMD HARNESS_PUSH || true
 unset HARNESS_CARDS_LANE HARNESS_NIGHT_PID NIGHT_RUN HARNESS_MERGE_INNER HARNESS_PRE_VERIFY_CMD HARNESS_MAIN_BRANCH HARNESS_BOARD_DIR || true
+unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH || true
 export HOME="$work/home"
 export HARNESS_HOME="$work/hh"
 mkdir -p "$HOME" "$HARNESS_HOME"
@@ -232,6 +234,7 @@ launched() { # id
 }
 report() { cat "$P"/.night/*/report.md 2>/dev/null || true; }
 cstatus() { HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" show "$1" | awk -F': *' '/^status:/ { print $2; exit }'; }
+# shellcheck disable=SC2012 # the run directory names are plain dates, no odd characters
 rundir() { ls -d "$P"/.night/*/ | head -n 1; }
 
 # fail closed: no cap, no launch, nothing created
@@ -264,7 +267,9 @@ t_assert_eq "launch $C1 night=1 pid=$(sed -n 's/^launch .* pid=//p' "$P/stub.log
 t_assert_eq "$C1" "$(sed -n 1p "$P"/.night/*/done.txt)" "first card done first"
 t_assert_eq "$C2" "$(sed -n 2p "$P"/.night/*/done.txt)" "second card done second"
 t_assert_eq "$C1 $C2" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "launch order"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C1")" "board card 1 is done"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C2")" "board card 2 is done"
 t_assert_contains "$(report)" "no ready cards"
 t_assert_contains "$(report)" "SMOKE $C1: skipped"
@@ -306,10 +311,12 @@ t_assert_eq no "$([ -f "$P/card-$C2.txt" ] && echo yes || echo no)" "the reverte
 t_assert_eq "no" "$(launched "$C3")" "no further card after a red smoke run"
 t_assert_contains "$(git -C "$P" log -1 --format=%s)" "Revert"
 t_assert_eq "$(sget "$C2" merge.to)" "$(git -C "$P" log -1 --format=%b | sed -n 's/^This reverts commit \([0-9a-f]*\), reversing.*/\1/p;s/^This reverts commit \([0-9a-f]*\)\.$/\1/p' | head -n 1)" "the revert names exactly the recorded merge"
+# shellcheck disable=SC1083 # the braces are git revision syntax, not a shell group
 t_assert_eq "$(git -C "$P" rev-parse "$(sget "$C2" merge.from)^{tree}" | cut -c1-6)" "$(git -C "$P" rev-parse HEAD^{tree} | cut -c1-6)" "the tree after the revert equals the tree before the red merge"
 t_assert_contains "$(report)" "SMOKE $C2: RED"
 t_assert_contains "$(report)" "REVERT $C2: done"
 t_assert_eq blocked "$(cstatus "$C2")" "the red card is blocked"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C1")"
 t_assert_eq yes "$([ -s "$(rundir)smoke-$C2.log" ] || [ -f "$(rundir)smoke-$C2.log" ] && echo yes || echo no)" "smoke log kept"
 t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released after the revert"
@@ -382,6 +389,7 @@ addcard "$C2"
 loop --max-usd 5
 t_assert_eq 0 "$RC" "parked card exit: $OUT"
 t_assert_eq blocked "$(cstatus "$C1")" "a parked card is blocked"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C2")" "the run went on"
 t_assert_contains "$(report)" "BLOCKED $C1"
 
@@ -497,6 +505,226 @@ loop --max-usd 5
 t_assert_eq 0 "$RC"
 t_assert_eq 0 "$(launches)" "a STOP file prevents any launch"
 
+# ---------------------------------------------------------------- card process groups
+
+# poll_file <path>: bounded poll, 50 x 0.2 s, succeeds once the file is non-empty.
+poll_file() {
+  local n=0
+  while [ "$n" -lt 50 ]; do
+    if [ -s "$1" ]; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  return 1
+}
+# group_live <pgid>: prints the pids of live (not zombie) members of the group.
+group_live() {
+  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+}
+# poll_group_gone <pgid>: bounded poll, 25 x 0.2 s, succeeds once no live member is left.
+poll_group_gone() {
+  local n=0
+  while [ "$n" -lt 25 ]; do
+    if [ -z "$(group_live "$1")" ]; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  return 1
+}
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+pid_live() {
+  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+}
+# reap_pid <pid>: TERM, bounded wait, KILL; does nothing for an empty argument; always by pid.
+reap_pid() {
+  local n=0
+  if [ -z "${1:-}" ]; then return 0; fi
+  kill "$1" 2>/dev/null || true
+  while [ "$n" -lt 10 ]; do
+    if ! pid_live "$1"; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  return 0
+}
+# reap_group <pid> <pgid> [<child>]: the only group-wide kill of this file. It is sent only when the group
+# id is numeric, equals the card pid and differs from the group of this test runner (after a regression
+# to a bare exec the card shares the runner's group, and a group kill would end the runner); in every
+# other case the processes are killed by pid.
+reap_group() {
+  local own
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  case "${2:-}" in
+    '' | *[!0-9]*) ;;
+    *)
+      if [ "$2" = "${1:-}" ] && [ "$2" != "$own" ]; then
+        kill -KILL -- "-$2" 2>/dev/null || true
+        return 0
+      fi
+      ;;
+  esac
+  reap_pid "${1:-}"
+  reap_pid "${3:-}"
+}
+# loop_bg <args>: the card loop of loop(), started in the background; output in $P/loop.out, exit code in $P/loop.rc.
+LOOP_PID=""
+loop_bg() {
+  rm -f "$P/loop.out" "$P/loop.rc"
+  ( rc=0; cd "$P" && env HARNESS_PROJECT_ROOT="$P" PATH="$FX/bin:$PATH" STUB_ROOT="$P" STUB_LOG="$P/stub.log" STUB_SCEN="$P/scen" \
+    STUB_PBIN="$PBIN" STUB_PF_LOG="$P/pf.log" STUB_PF_DIR="$P/pf" STUB_NOTIFY_LOG="$P/notify.log" TZ=UTC \
+    HARNESS_RUN_POLL_S=1 HARNESS_RUN_KILL_GRACE_S=2 HARNESS_RUN_RESULT_GRACE_S=1 \
+    ${XENV[@]+"${XENV[@]}"} bash "$RUNCARDS" --cards --plugin-root "$PLUGROOT_FX" "$@" >"$P/loop.out" 2>&1 || rc=$?; printf '%s\n' "$rc" >"$P/loop.rc" ) &
+  LOOP_PID=$!
+}
+# loop_wait: bounded wait (40 s) for the background loop; sets RC and OUT like loop().
+loop_wait() {
+  local n=0
+  while [ "$n" -lt 200 ] && [ ! -f "$P/loop.rc" ]; do
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  if [ -f "$P/loop.rc" ]; then
+    wait "$LOOP_PID" 2>/dev/null || true
+    RC="$(cat "$P/loop.rc")"
+    OUT="$(cat "$P/loop.out" 2>/dev/null || true)"
+  else
+    t__fail "the card loop did not end"
+    kill "$LOOP_PID" 2>/dev/null || true
+    RC=99
+    OUT="$(cat "$P/loop.out" 2>/dev/null || true)"
+  fi
+}
+G_PID="" G_PGID="" G_CHILD="" G_DET=""
+# gstart <id>: waits for the stub of the card to be ready; sets G_PID, G_PGID, G_CHILD and G_DET.
+gstart() {
+  local rd
+  G_PID="" G_PGID="" G_CHILD="" G_DET=""
+  if poll_file "$P/pids/$1.ready"; then
+    G_PID="$(sed -n 's/^pid=\([0-9]*\) pgid=\([0-9]*\)$/\1/p' "$P/pids/$1.leader")"
+    G_PGID="$(sed -n 's/^pid=\([0-9]*\) pgid=\([0-9]*\)$/\2/p' "$P/pids/$1.leader")"
+    if [ -f "$P/pids/$1.child" ]; then G_CHILD="$(cat "$P/pids/$1.child")"; fi
+    if [ -f "$P/pids/$1.detached" ]; then G_DET="$(cat "$P/pids/$1.detached")"; fi
+  else
+    t__fail "the card did not start"
+    rd="$(rundir 2>/dev/null || true)"
+    if [ -n "$rd" ]; then : >"${rd}STOP"; fi
+  fi
+}
+
+# g1: a STOP file while a card runs; the card leads its own group and nothing of the group stays alive
+newproj g1
+addcard "$C1" "hang child"
+loop_bg --max-usd 5
+gstart "$C1"
+: >"$(rundir)STOP"
+loop_wait
+t_assert_eq "$G_PID" "$G_PGID" "the card leads its own process group"
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+t_assert_eq yes "$gone" "no process of the card group is alive after the STOP file"
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+alive=no
+if pid_live "$G_CHILD"; then alive=yes; fi
+t_assert_eq no "$alive" "the in-group child of the card is gone"
+if [ "$alive" = yes ]; then reap_pid "$G_CHILD"; fi
+t_assert_contains "$(report)" "STOPPED $C1: a STOP file ended the card"
+t_assert_not_contains "$(report)" "SURVIVOR" "no survivor after a STOP file"
+t_assert_eq 0 "$RC" "STOP file exit: $OUT"
+first="$(head -n 1 "$P/stub.log")"
+case "$first" in
+  *"night=1 pid="[0-9]*) t__pass ;;
+  *) t__fail "the night variables did not reach the card: [$first]" ;;
+esac
+
+# g2: a stuck card is killed with its whole group (the clock is the real epoch, moved on by the stub)
+newproj g2
+addcard "$C1" "hang child lateadvance=120"
+date +%s >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock" HARNESS_RUN_STUCK_MIN=1)
+loop_bg --max-usd 5
+gstart "$C1"
+loop_wait
+XENV=()
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+t_assert_eq yes "$gone" "no process of the card group is alive after the stuck kill"
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+alive=no
+if pid_live "$G_CHILD"; then alive=yes; fi
+t_assert_eq no "$alive" "the in-group child is gone after the stuck kill"
+if [ "$alive" = yes ]; then reap_pid "$G_CHILD"; fi
+t_assert_contains "$(report)" "FAILED $C1:"
+t_assert_contains "$(report)" "(stuck)"
+t_assert_not_contains "$(report)" "SURVIVOR" "no survivor after the stuck kill"
+
+# g3: the time-bound stop of a running card is the card timeout; the lane window (--until) is checked
+# between cards (project l11) and a card that is already running ends through the card timeout
+newproj g3
+addcard "$C1" "hang child lateadvance=120"
+date +%s >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock" HARNESS_CARD_TIMEOUT_S=60)
+loop_bg --max-usd 5
+gstart "$C1"
+loop_wait
+XENV=()
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+t_assert_eq yes "$gone" "no process of the card group is alive after the card timeout"
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+alive=no
+if pid_live "$G_CHILD"; then alive=yes; fi
+t_assert_eq no "$alive" "the in-group child is gone after the card timeout"
+if [ "$alive" = yes ]; then reap_pid "$G_CHILD"; fi
+t_assert_contains "$(report)" "FAILED $C1:"
+t_assert_contains "$(report)" "(card-timeout)"
+t_assert_not_contains "$(report)" "SURVIVOR" "no survivor after the card timeout"
+
+# g4: a grandchild that leaves the group with a new session is reported as a survivor, never killed by the loop
+newproj g4
+addcard "$C1" "hang child detach"
+loop_bg --max-usd 5
+gstart "$C1"
+: >"$(rundir)STOP"
+loop_wait
+det_alive=no
+if pid_live "$G_DET"; then det_alive=yes; fi
+rep="$(report)"
+drv="$(cat "$(rundir)driver.log" 2>/dev/null || true)"
+nsurv="$(printf '%s\n' "$rep" | grep -c '^SURVIVOR ' || true)"
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+reap_pid "$G_DET"
+det_after=no
+if pid_live "$G_DET"; then det_after=yes; fi
+t_assert_eq yes "$([ -n "$G_DET" ] && echo yes || echo no)" "the detached pid was recorded"
+t_assert_eq yes "$det_alive" "the detached process outlives the group stop"
+t_assert_contains "$rep" "SURVIVOR $C1: pid=$G_DET "
+t_assert_not_contains "$rep" "SURVIVOR $C1: pid=$G_CHILD " "the in-group child is not a survivor"
+t_assert_eq 1 "$nsurv" "exactly one survivor line"
+t_assert_contains "$drv" "SURVIVOR $C1: pid=$G_DET " "the survivor is in driver.log"
+t_assert_eq yes "$gone" "no process of the card group is alive after the STOP file"
+t_assert_eq no "$det_after" "the detached process was removed by the test"
+
+# g5: a card that ignores TERM is killed after the grace period
+newproj g5
+addcard "$C1" "hang child trapterm"
+loop_bg --max-usd 5
+gstart "$C1"
+: >"$(rundir)STOP"
+loop_wait
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+t_assert_eq yes "$gone" "a TERM-ignoring card is gone after the grace period"
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+alive=no
+if pid_live "$G_CHILD"; then alive=yes; fi
+t_assert_eq no "$alive" "the in-group child of the TERM-ignoring card is gone"
+if [ "$alive" = yes ]; then reap_pid "$G_CHILD"; fi
+t_assert_contains "$(report)" "STOPPED $C1:"
+t_assert_not_contains "$(report)" "SURVIVOR" "no survivor after a TERM-ignoring card"
+
 # ---------------------------------------------------------------- preflight before every launch
 
 # exit 0 launches; exit 12 launches nothing, blocks the card, reports the line and leaves the counter alone
@@ -532,6 +760,7 @@ t_assert_not_contains "$(cat "$P/pf.log")" "--stage prepare"
 # the preflight receives only a validated id: a hostile card file name is rejected and nothing is created
 newproj p3
 addcard "$C1"
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
 hostile='x$(touch SHOULD-NOT-EXIST)'
 printf -- '---\nid: %s\ntitle: hostile\ntype: task\nmodule: \nstatus: testing\nprev: \ndeps: \nlane: shell\n---\n\n## Goal\n' "$hostile" >"$P/board/cards/$hostile.md"
 loop --max-usd 5
@@ -579,6 +808,7 @@ mkdir -p "$P/altboard"
 loop --max-usd 5 --board-dir altboard
 t_assert_eq 0 "$RC" "relative --board-dir run: $OUT"
 t_assert_eq "HARNESS_BOARD_DIR=$(cd "$P/altboard" && pwd -P)" "$(sed -n 2p "$P/stub.log")" "the stub logs the absolute board path"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cd "$P" && "$PBIN/harness-board" --board-dir altboard show "$C1" | awk -F': *' '/^status:/ { print $2; exit }')" "the card is done on the selected board"
 # a board directory that does not exist is refused before anything runs
 newproj b1m
@@ -609,6 +839,7 @@ loop --max-usd 5
 t_assert_eq 0 "$RC" "decision and task card, real run: $OUT"
 t_assert_eq "$C1" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "only the task card launched"
 t_assert_eq new "$(cstatus "$DEC")" "the decision card was not moved"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C1")" "the task card is done"
 newproj dc2
 adddecision
@@ -647,6 +878,7 @@ for force in none "$DEC"; do
   t_assert_eq 0 "$RC" "forced next ($force), real run: $OUT"
   t_assert_eq "$C1" "$(sed -n 's/^launch \([^ ]*\) .*/\1/p' "$P/stub.log" | tr '\n' ' ' | sed 's/ $//')" "only the task card launched (forced next $force)"
   t_assert_eq new "$(cstatus "$DEC")" "the decision card was not moved (forced next $force)"
+  # shellcheck disable=SC1010 # done is a status value, not the keyword
   t_assert_eq done "$(cstatus "$C1")" "the task card is done (forced next $force)"
   t_assert_contains "$(report)" "no ready cards"
   newproj "dc4-${force%%-*}"
@@ -666,7 +898,9 @@ addcard "$C1"
 mkdir -p "$P/.tasks/$C1"
 loop --max-usd 5
 t_assert_eq 0 "$RC" "placeholder run: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C1")" "a card with a placeholder directory ends done"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(sget "$C1" status)" "its state is done"
 t_assert_eq yes "$([ -n "$(sget "$C1" merge.to)" ] && echo yes || echo no)" "its merge is recorded"
 t_assert_contains "$(report)" "DONE $C1: merged"
@@ -674,26 +908,33 @@ t_assert_contains "$(report)" "DONE $C1: merged"
 # ---------------------------------------------------------------- the command file and the sources
 
 has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }
+# shellcheck disable=SC2015 # the fallback is intended: the check prints ok or missing
 has_close_order "$RUNCARD_MD" && t_assert_eq ok ok || t_assert_eq ok missing "run-card close order"
 t_assert_eq 1 "$(grep -cE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$RUNCARD_MD")" "the close sequence is on one line"
 t_assert_eq yes "$(grep -qF -- 'a task without those files passes' "$RUNCARD_MD" && echo yes || echo no)" "N14 sentence present"
 t_assert_eq yes "$(grep -qF -- 'phases.flow_release.status=in_progress' "$RUNCARD_MD" && echo yes || echo no)" "the release phase is started before the close"
 # mutants must fail the same check: the audit first, or only a release.close: label
 mut="$work/mut-audit-first.md"
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
 printf '%s\n' 'harness-verify owner-checks "$TASK_DIR" && harness-ladder audit --task-dir "$TASK_DIR" --stage release && harness-state step "$TASK_DIR" release.close done --reason close --stage release && harness-state set "$TASK_DIR" status=done --stage release' >"$mut"
 if has_close_order "$mut"; then t_assert_eq rejected accepted "audit-first mutant"; else t_assert_eq ok ok; fi
 mut="$work/mut-label.md"
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
 printf '%s\n' 'release.close: harness-ladder audit --task-dir "$TASK_DIR" --stage release && harness-state set "$TASK_DIR" status=done --stage release' >"$mut"
 if has_close_order "$mut"; then t_assert_eq rejected accepted "label-only mutant"; else t_assert_eq ok ok; fi
 # the injection line carries no user text
 t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "exactly one injection line"
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
+# shellcheck disable=SC2126 # a count of matching lines, grep -c is not used here
 t_assert_eq 0 "$(grep -E '^!`.*(\$ARGUMENTS|\$[0-9]|--task)' "$RUNCARD_MD" | wc -l | tr -d ' ')" "no user text in the injection"
 t_assert_eq yes "$(grep -qF -- '--stage prepare --task' "$RUNCARD_MD" && grep -qF -- '--stage build --task' "$RUNCARD_MD" && grep -qF -- '--stage release --task' "$RUNCARD_MD" && echo yes || echo no)" "stage preflights present"
 
 # Step 1 injects the project context for a card with a project key
 t_assert_eq yes "$(grep -qF -- 'harness-project" card-context' "$RUNCARD_MD" && echo yes || echo no)" "run-card names harness-project card-context"
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
 t_assert_eq yes "$(grep -qF -- 'a `project` key' "$RUNCARD_MD" && echo yes || echo no)" "run-card names the project key"
 t_assert_eq yes "$(grep -F -- 'card-context' "$RUNCARD_MD" | grep -qF -- 'harness-board move <ID> blocked --note' && echo yes || echo no)" "card-context failure blocks the card"
+# shellcheck disable=SC2126 # a count of matching lines, grep -c is not used here
 t_assert_eq 0 "$(grep -E '^!`.*card-context' "$RUNCARD_MD" | wc -l | tr -d ' ')" "card-context is not in the injection line"
 t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "still exactly one injection line"
 
