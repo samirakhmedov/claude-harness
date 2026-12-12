@@ -14,17 +14,20 @@ set -euo pipefail
 # Data directory: --data-dir > HARNESS_HOME > ${XDG_STATE_HOME:-$HOME/.local/state}/harness. The file is host-capabilities.json.
 # Profile: sbx iff the sandbox marker is set, SANDBOX_NAME is non-empty and uname -s is Linux, else host;
 # HARNESS_PROFILE overrides (logged). This script is the only place in the plugin that reads the marker.
-# Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE.
+# Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE, HARNESS_FAKE_FREE_BYTES.
 # Exit codes: 0 ok, 1 FAIL rows or invalid file, 2 usage, 10 capability file not usable (run /harness:setup).
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
 SELF_ROOT="$(cd "$here/.." && pwd -P)"
 # shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/portable.sh"
 # shellcheck source=plugins/harness/lib/capabilities.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/capabilities.sh"
 # shellcheck source=plugins/harness/lib/drivers-scan.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/drivers-scan.sh"
 
 die() {
@@ -187,12 +190,75 @@ cap_file_path() {
   printf '%s/%s\n' "$(cap_data_dir "$data_dir_arg")" "$CAP_FILE_NAME"
 }
 
+# Free space of the volume that holds the data directory: WARN below 50 GB, FAIL below 20 GB (decimal GB).
+DISK_WARN_BYTES=50000000000
+DISK_CRIT_BYTES=20000000000
+IFS= read -r -d '' DISK_PY <<'PY' || true
+import os
+import shutil
+import sys
+
+path = os.path.abspath(sys.argv[1])
+while not os.path.exists(path):
+    parent = os.path.dirname(path)
+    if parent == path:
+        break
+    path = parent
+print(shutil.disk_usage(path).free)
+PY
+
 row() { # status name detail
   printf '%s %s: %s\n' "$1" "$2" "$3"
 }
 
+# disk_free_row: prints the disk-free row only when space is low; returns 1 for a FAIL row.
+disk_free_row() {
+  local free dir whole tenth label
+  dir="$(cap_data_dir "$data_dir_arg" 2>/dev/null)" || dir=""
+  if [ -n "${HARNESS_FAKE_FREE_BYTES:-}" ]; then
+    case "$HARNESS_FAKE_FREE_BYTES" in
+      *[!0-9]*) die "HARNESS_FAKE_FREE_BYTES must be an integer of at most 18 digits, got: $HARNESS_FAKE_FREE_BYTES" ;;
+    esac
+    [ "${#HARNESS_FAKE_FREE_BYTES}" -le 18 ] ||
+      die "HARNESS_FAKE_FREE_BYTES must be an integer of at most 18 digits, got: $HARNESS_FAKE_FREE_BYTES"
+    free="$((10#$HARNESS_FAKE_FREE_BYTES))"
+    label="${dir:-the data directory}"
+  else
+    if [ -z "$dir" ]; then
+      row FAIL disk-free "data directory cannot be resolved"
+      return 1
+    fi
+    if ! h_have python3; then
+      printf '%s\n' "DEFERRED (tool-absent:python3): python3 -I -c 'import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free)' $dir  # disk-free"
+      return 0
+    fi
+    if ! free="$(python3 -I -c "$DISK_PY" "$dir" 2>/dev/null)"; then
+      row FAIL disk-free "free space of $dir cannot be measured"
+      return 1
+    fi
+    case "$free" in
+      '' | *[!0-9]*)
+        row FAIL disk-free "free space of $dir cannot be measured"
+        return 1
+        ;;
+    esac
+    label="$dir"
+  fi
+  whole=$((free / 1000000000))
+  tenth=$(((free % 1000000000) / 100000000))
+  if [ "$free" -lt "$DISK_CRIT_BYTES" ]; then
+    row FAIL disk-free "$whole.$tenth GB free ($free bytes) on the volume of $label; critical below 20 GB"
+    return 1
+  fi
+  if [ "$free" -lt "$DISK_WARN_BYTES" ]; then
+    row WARN disk-free "$whole.$tenth GB free ($free bytes) on the volume of $label; warning below 50 GB"
+  fi
+  return 0
+}
+
 cmd_check() {
   local fails=0 line name rest present path ver req key val counts usable unusable total file why old_home data_now
+  disk_free_row || fails=$((fails + 1))
   measure "$net"
   while IFS= read -r line; do
     name="${line%%$'\t'*}"
