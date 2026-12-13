@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# harness-retro: read-only retrospective entry; dispatches collectors and the report to lib/retro-<name>.sh modules.
+set -euo pipefail
+#
+#   harness-retro collect <collector> --out <dir>
+#   harness-retro report --fragments <dir>
+#   harness-retro run
+#   harness-retro narrate
+#
+# Collectors: coverage usage failures quality git permissions efficiency.
+# Exit codes: 0 success, 1 refusal, missing module, failed module or absent tool, 2 usage or bad environment
+#
+# Module contract (one definition, shared with every module card):
+#   Modules are files lib/retro-<name>.sh next to this entry; <name> is a collector, "report" or "narrate".
+#   A module is sourced into this shell, so it uses `local` and the retro_ prefix. It defines one function:
+#     retro_collect_<name> <out_dir>   writes <name>.json into <out_dir>
+#     retro_report <fragments_dir>     writes retro.md and retro-metrics.json into $HARNESS_RETRO_OUT
+#     retro_narrate                    takes no argument
+#   A non-zero return of a module function means failure; this entry then exits 1.
+#   A missing module file exits 1 with a "not built" message before anything is written.
+#   Environment exported to modules:
+#     HARNESS_RETRO_SELF_ROOT     plugin root
+#     HARNESS_RETRO_HOME          data dir from cap_data_dir, real path
+#     HARNESS_RETRO_DATE          YYYY-MM-DD, UTC, from h_epoch_now
+#     HARNESS_RETRO_OUT           $HARNESS_RETRO_HOME/retro/<date>, the dated output directory
+#     HARNESS_RETRO_ROOT_PROJECTS $HOME/Projects
+#     HARNESS_RETRO_ROOT_CLAUDE   $HOME/.claude/projects
+#     HARNESS_RETRO_ROOT_GRADLE   $HOME/.gradle
+#     HARNESS_RETRO_ROOT_ANDROID  $HOME/.android
+#     HARNESS_RETRO_ROOT_XCODE    value of the input variable HARNESS_RETRO_XCODE_ROOT (empty when unset)
+#   `run` creates $HARNESS_RETRO_OUT/fragments, calls the collectors in the order listed above with that
+#   directory, then retro_report with it. `run` never calls retro_narrate. `replay` is not dispatched.
+#   Collectors read sizes and log names only under ~/.gradle, ~/.android and Xcode (enforced by the collector cards).
+
+export LC_ALL=C TZ=UTC
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+self_root="$(cd "$here/.." && pwd -P)"
+# shellcheck source=/dev/null
+. "$self_root/lib/portable.sh"
+# shellcheck source=/dev/null
+. "$self_root/lib/capabilities.sh"
+# shellcheck source=/dev/null
+. "$self_root/lib/retro-common.sh"
+
+RETRO_COLLECTORS="coverage usage failures quality git permissions efficiency"
+
+retro_usage() {
+  cat <<'USAGE_EOF'
+usage:
+  harness-retro collect <collector> --out <dir>
+  harness-retro report --fragments <dir>
+  harness-retro run
+  harness-retro narrate
+collectors: coverage usage failures quality git permissions efficiency
+Exit codes: 0 success, 1 refusal, missing module, failed module or absent tool, 2 usage or bad environment
+USAGE_EOF
+}
+
+retro_bad_usage() {
+  [ $# -eq 0 ] || echo "harness-retro: $1" >&2
+  retro_usage >&2
+  exit 2
+}
+
+retro_is_collector() {
+  local c
+  for c in $RETRO_COLLECTORS; do
+    [ "$c" != "$1" ] || return 0
+  done
+  return 1
+}
+
+# 1. arguments (no tool probe and no filesystem access yet)
+cmd=""
+collector=""
+out_arg=""
+frag_arg=""
+if [ $# -eq 0 ]; then
+  retro_bad_usage
+fi
+case "$1" in
+  -h | --help)
+    retro_usage
+    exit 0
+    ;;
+  collect)
+    [ $# -eq 4 ] || retro_bad_usage "collect needs <collector> --out <dir>"
+    [ "$3" = "--out" ] || retro_bad_usage "collect needs <collector> --out <dir>"
+    [ -n "$4" ] || retro_bad_usage "--out needs a directory"
+    retro_is_collector "$2" || retro_bad_usage "unknown collector: $2"
+    cmd=collect
+    collector="$2"
+    out_arg="$4"
+    ;;
+  report)
+    [ $# -eq 3 ] || retro_bad_usage "report needs --fragments <dir>"
+    [ "$2" = "--fragments" ] || retro_bad_usage "report needs --fragments <dir>"
+    [ -n "$3" ] || retro_bad_usage "--fragments needs a directory"
+    cmd=report
+    frag_arg="$3"
+    ;;
+  run | narrate)
+    [ $# -eq 1 ] || retro_bad_usage "$1 takes no argument"
+    cmd="$1"
+    ;;
+  *)
+    retro_bad_usage "unknown subcommand: $1"
+    ;;
+esac
+
+# 2. tool probes: an absent tool is DEFERRED and never exit 0
+for tool in python3 git; do
+  if ! h_have "$tool"; then
+    echo "DEFERRED (tool-absent:$tool): command -v $tool"
+    exit 1
+  fi
+done
+
+# 3. resolution
+if [ -z "${HOME:-}" ]; then
+  echo "harness-retro: HOME is not set" >&2
+  exit 2
+fi
+home="$(cap_data_dir)" || { echo "harness-retro: cannot resolve the data directory" >&2; exit 2; }
+HARNESS_RETRO_HOME="$(h_realpath "$home")" || { echo "harness-retro: cannot resolve the real path of the data directory" >&2; exit 2; }
+now="$(h_epoch_now)" || { echo "harness-retro: cannot read the clock" >&2; exit 2; }
+iso="$(h_iso_from_epoch "$now")" || { echo "harness-retro: cannot format the clock" >&2; exit 2; }
+HARNESS_RETRO_DATE="${iso%%T*}"
+HARNESS_RETRO_OUT="$HARNESS_RETRO_HOME/retro/$HARNESS_RETRO_DATE"
+HARNESS_RETRO_ROOT_PROJECTS="$HOME/Projects"
+HARNESS_RETRO_ROOT_CLAUDE="$HOME/.claude/projects"
+HARNESS_RETRO_ROOT_GRADLE="$HOME/.gradle"
+HARNESS_RETRO_ROOT_ANDROID="$HOME/.android"
+HARNESS_RETRO_ROOT_XCODE="${HARNESS_RETRO_XCODE_ROOT:-}"
+case "$HARNESS_RETRO_ROOT_XCODE" in
+  "" | /*) ;;
+  *)
+    echo "harness-retro: HARNESS_RETRO_XCODE_ROOT must be an absolute path" >&2
+    exit 2
+    ;;
+esac
+HARNESS_RETRO_SELF_ROOT="$self_root"
+export HARNESS_RETRO_SELF_ROOT HARNESS_RETRO_HOME HARNESS_RETRO_DATE HARNESS_RETRO_OUT
+export HARNESS_RETRO_ROOT_PROJECTS HARNESS_RETRO_ROOT_CLAUDE HARNESS_RETRO_ROOT_GRADLE
+export HARNESS_RETRO_ROOT_ANDROID HARNESS_RETRO_ROOT_XCODE
+
+# 4. module existence (nothing is created before this passes)
+retro_module_file() {
+  printf '%s\n' "$self_root/lib/retro-$1.sh"
+}
+
+retro_need_module() {
+  local f
+  f="$(retro_module_file "$1")"
+  if [ ! -f "$f" ]; then
+    echo "harness-retro: module '$1' not built (lib/retro-$1.sh is missing)" >&2
+    exit 1
+  fi
+}
+
+# retro_load_module <name> <function>: sources the module, then requires the function.
+retro_load_module() {
+  local f
+  f="$(retro_module_file "$1")"
+  # shellcheck source=/dev/null
+  . "$f"
+  if [ "$(type -t "$2" 2>/dev/null || true)" != "function" ]; then
+    echo "harness-retro: module '$1' defines no $2" >&2
+    exit 1
+  fi
+}
+
+# retro_call_module <name> <function> [args...]: a non-zero return is a failed module.
+retro_call_module() {
+  local name="$1" fn="$2"
+  shift 2
+  if ! "$fn" "$@"; then
+    echo "harness-retro: module '$name' failed" >&2
+    exit 1
+  fi
+}
+
+case "$cmd" in
+  collect)
+    retro_need_module "$collector"
+    ;;
+  report)
+    retro_need_module report
+    if [ ! -d "$frag_arg" ]; then
+      echo "harness-retro: fragments directory not found: $frag_arg" >&2
+      exit 1
+    fi
+    ;;
+  narrate)
+    retro_need_module narrate
+    ;;
+  run)
+    for c in $RETRO_COLLECTORS; do
+      retro_need_module "$c"
+    done
+    retro_need_module report
+    ;;
+esac
+
+# 5. refusal: the output tree must not sit inside a git work tree or a project root
+retro_refuse_location() {
+  local real anc d r rr
+  real="$(h_realpath "$HARNESS_RETRO_HOME/retro")" || {
+    echo "harness-retro: cannot resolve the output location" >&2
+    exit 1
+  }
+  anc="$real"
+  while [ ! -d "$anc" ]; do
+    anc="$(dirname "$anc")"
+  done
+  # (a) a .git entry in any ancestor, pure shell, fails closed where git cannot read the repository
+  d="$anc"
+  while :; do
+    if [ -e "$d/.git" ]; then
+      echo "harness-retro: refusing to write under $real: inside a git work tree ($d/.git)" >&2
+      exit 1
+    fi
+    [ "$d" != "/" ] || break
+    d="$(dirname "$d")"
+  done
+  # (b) git itself reports a work tree
+  if env -u GIT_DIR -u GIT_WORK_TREE GIT_OPTIONAL_LOCKS=0 git -C "$anc" rev-parse --show-toplevel >/dev/null 2>&1; then
+    echo "harness-retro: refusing to write under $real: inside a git work tree" >&2
+    exit 1
+  fi
+  # (c) inside one of the scanned project roots (the data dir itself is not a refusing root)
+  for r in "$HARNESS_RETRO_ROOT_PROJECTS" "$HARNESS_RETRO_ROOT_CLAUDE" "$HARNESS_RETRO_ROOT_GRADLE" \
+    "$HARNESS_RETRO_ROOT_ANDROID" "$HARNESS_RETRO_ROOT_XCODE"; do
+    [ -n "$r" ] || continue
+    rr="$(h_realpath "$r")" || continue
+    rr="${rr%/}"
+    case "$real/" in
+      "$rr"/*)
+        echo "harness-retro: refusing to write under $real: inside the root $rr" >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+case "$cmd" in
+  report | run | narrate) retro_refuse_location ;;
+esac
+
+# 6. create the output directories, then dispatch
+case "$cmd" in
+  collect)
+    mkdir -p "$out_arg"
+    retro_load_module "$collector" "retro_collect_$collector"
+    retro_call_module "$collector" "retro_collect_$collector" "$out_arg"
+    ;;
+  report)
+    mkdir -p "$HARNESS_RETRO_OUT"
+    retro_load_module report retro_report
+    retro_call_module report retro_report "$frag_arg"
+    ;;
+  narrate)
+    mkdir -p "$HARNESS_RETRO_OUT"
+    retro_load_module narrate retro_narrate
+    retro_call_module narrate retro_narrate
+    ;;
+  run)
+    mkdir -p "$HARNESS_RETRO_OUT"
+    for c in $RETRO_COLLECTORS; do
+      retro_load_module "$c" "retro_collect_$c"
+    done
+    retro_load_module report retro_report
+    frag_dir="$HARNESS_RETRO_OUT/fragments"
+    mkdir -p "$frag_dir"
+    for c in $RETRO_COLLECTORS; do
+      retro_call_module "$c" "retro_collect_$c" "$frag_dir"
+    done
+    retro_call_module report retro_report "$frag_dir"
+    ;;
+esac
