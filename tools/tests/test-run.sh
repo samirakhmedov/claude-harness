@@ -851,6 +851,191 @@ drive --max-usd 5 --stages build --budget-task-dir "$work" --budget-key p40 --bu
 t_assert_eq 1 "$RC" "a missing budget file refuses the launch (fail closed)"
 t_assert_eq 0 "$(launches)" "no launch without a budget file"
 
+# ---- per-launch sealed streams: every launch of a stage keeps its own <stage>.<NNN>.stdout.jsonl.zst
+have_zstd=no
+if command -v zstd >/dev/null 2>&1; then have_zstd=yes; fi
+
+# sealed_ok <file>: the sealed file passes the zstd integrity test and decompresses to something non-empty.
+sealed_ok() {
+  local s
+  t_assert_exit 0 zstd -tq "$1"
+  s="$(zstd -dc -- "$1" 2>/dev/null || true)"
+  if [ -n "$s" ]; then t_assert_eq ok ok "sealed stream is readable: ${1##*/}"; else t_assert_eq nonempty empty "sealed stream is readable: ${1##*/}"; fi
+}
+
+# count_zst: the number of sealed build streams of the current project
+count_zst() {
+  local n=0 z
+  for z in "$UD"/build.*.stdout.jsonl.zst; do
+    if [ -e "$z" ]; then n=$((n + 1)); fi
+  done
+  printf '%s\n' "$n"
+}
+
+# count_plain: the number of plain (unsealed) build streams of the current project, legacy name included
+count_plain() {
+  local n=0 z
+  for z in "$UD"/build.*.stdout.jsonl "$UD/build.stdout.jsonl"; do
+    if [ -e "$z" ]; then n=$((n + 1)); fi
+  done
+  printf '%s\n' "$n"
+}
+
+# first_launch_sealed <label>: the first launch of the current project is sealed and left no plain file
+first_launch_sealed() {
+  if [ -f "$UD/build.001.stdout.jsonl.zst" ]; then
+    sealed_ok "$UD/build.001.stdout.jsonl.zst"
+  else
+    t_assert_eq present absent "$1: build.001.stdout.jsonl.zst exists"
+  fi
+  t_assert_eq 0 "$(count_plain)" "$1: no plain stream file remains"
+}
+
+if [ "$have_zstd" = yes ]; then
+  # one launch: the sealed file holds exactly the bytes the stub streamed
+  mkproj seal-one
+  XENV=(STUB_SEQ="ok")
+  drive --max-usd 5 --stages build
+  t_assert_eq 0 "$RC" "one launch exits 0"
+  first_launch_sealed "one launch"
+  cat "$FX/init-ok.jsonl" "$FX/result-ok.jsonl" >"$work/seal-one.want"
+  if zstd -dc -- "$UD/build.001.stdout.jsonl.zst" >"$work/seal-one.got" 2>/dev/null && cmp -s "$work/seal-one.got" "$work/seal-one.want"; then
+    t_assert_eq ok ok "sealed stream holds the launch bytes"
+  else
+    t_assert_eq same differ "sealed stream holds the launch bytes"
+  fi
+
+  # a launch and a resume: two sealed files, the first one untouched
+  mkproj seal-resume
+  XENV=(STUB_SEQ="parked")
+  drive --max-usd 5 --stages build
+  t_assert_eq 20 "$RC" "first launch parks"
+  if [ -f "$UD/build.001.stdout.jsonl.zst" ]; then cp "$UD/build.001.stdout.jsonl.zst" "$work/first.zst"; fi
+  XENV=(STUB_SEQ="ok")
+  drive --max-usd 5 --stages build --resume
+  t_assert_eq 0 "$RC" "resume after the parked launch exits 0"
+  if [ -f "$UD/build.001.stdout.jsonl.zst" ]; then sealed_ok "$UD/build.001.stdout.jsonl.zst"; else t_assert_eq present absent "build.001.stdout.jsonl.zst exists"; fi
+  if [ -f "$UD/build.002.stdout.jsonl.zst" ]; then sealed_ok "$UD/build.002.stdout.jsonl.zst"; else t_assert_eq present absent "build.002.stdout.jsonl.zst exists"; fi
+  t_assert_eq 0 "$(count_plain)" "no plain stream file remains after the resume"
+  if cmp -s "$work/first.zst" "$UD/build.001.stdout.jsonl.zst"; then t_assert_eq ok ok "first sealed stream unchanged by the resume"; else t_assert_eq same differ "first sealed stream unchanged by the resume"; fi
+  t_assert_contains "$(stublog)" "--resume sess-fixture-1" "the stored session id is passed on resume"
+  n=0; for z in "$UD"/build.*.stdout.jsonl.zst; do if [ -e "$z" ]; then n=$((n + 1)); fi; done; t_assert_eq 2 "$n" "launch and resume leave two sealed streams"
+
+  # the sealed streams do not depend on the transcripts under HOME, and nothing is written under HOME
+  mkproj seal-home
+  mkdir -p "$HOME/.claude/projects/scratch"
+  printf '{"type":"user","message":"scratch"}\n' >"$HOME/.claude/projects/scratch/s.jsonl"
+  XENV=(STUB_SEQ="ok")
+  drive --max-usd 5 --stages build
+  t_assert_eq 0 "$RC" "run with a scratch transcript directory exits 0"
+  found="$(find "$HOME" -name '*.stdout.jsonl*' 2>/dev/null || true)"
+  t_assert_eq "" "$found" "no stream file is written under HOME"
+  case "$HOME" in
+    "$work"/*) rm -r -- "$HOME/.claude/projects" ;;
+    *) t_assert_eq scratch "$HOME" "HOME is the scratch home" ;;
+  esac
+  n=0
+  for z in "$UD"/*.stdout.jsonl.zst; do
+    if [ -e "$z" ]; then
+      n=$((n + 1))
+      sealed_ok "$z"
+    fi
+  done
+  if [ "$n" -ge 1 ]; then t_assert_eq ok ok "a sealed stream exists after the transcripts are gone"; else t_assert_eq atleast1 "$n" "a sealed stream exists after the transcripts are gone"; fi
+  if [ -d "$HOME/.claude/projects" ]; then t_assert_eq gone present "the scratch transcript directory is deleted"; else t_assert_eq ok ok "the scratch transcript directory is deleted"; fi
+
+  # every exit path leaves its launch sealed
+  mkproj seal-parked
+  XENV=(STUB_SEQ="parked")
+  drive --max-usd 5 --stages build
+  t_assert_eq 20 "$RC" "parked path exits 20"
+  first_launch_sealed "parked path"
+  mkproj seal-fail
+  XENV=(STUB_SEQ="failed" HARNESS_RUN_RETRIES=0)
+  drive --max-usd 5 --stages build
+  t_assert_eq 1 "$RC" "retry-exhaustion path exits 1"
+  first_launch_sealed "retry-exhaustion path"
+  mkproj seal-stop
+  XENV=(STUB_SEQ="stop")
+  drive --max-usd 5 --stages build
+  t_assert_eq 20 "$RC" "STOP path exits 20"
+  first_launch_sealed "STOP path"
+  mkproj seal-init
+  XENV=(STUB_SEQ="noplugin")
+  drive --max-usd 5 --stages build
+  t_assert_eq 1 "$RC" "init failure path exits 1"
+  first_launch_sealed "init failure path"
+  mkproj seal-wave
+  mkdir -p "$TD/plan"
+  printf '{"waves":[{"id":0,"parts":["01"],"time_budget_min":30}]}\n' >"$TD/plan/waves.json"
+  printf '{"status":"executing","phases":{"execution":{"status":"in_progress","waves_total":1,"waves_done":0}}}\n' >"$TD/state.json"
+  printf '%s\n' "$BASE" >"$work/seal-wave.clock"
+  XENV=(STUB_SEQ="wave" HARNESS_RUN_CLOCK_FILE="$work/seal-wave.clock" STUB_CLOCK_FILE="$work/seal-wave.clock" STUB_CLOCK_BASE="$BASE")
+  drive --max-usd 5 --stages build
+  t_assert_eq 20 "$RC" "wave deadline path exits 20"
+  first_launch_sealed "wave deadline path"
+
+  # classification reads only the launch's own file: the second launch is not judged by the first one's limit text
+  mkproj seal-limit
+  printf '%s\n' "$NOW_LOCAL" >"$work/seal-limit.clock"
+  XENV=(STUB_SEQ="limit ok" HARNESS_RUN_CLOCK_FILE="$work/seal-limit.clock")
+  drive --max-usd 5 --stages build
+  t_assert_eq 0 "$RC" "limit then ok exits 0 with per-launch streams"
+  t_assert_eq 2 "$(launches)" "two launches around the limit wait"
+  n=0
+  for z in "$UD"/build.*.stdout.jsonl.zst; do
+    if [ -e "$z" ]; then
+      n=$((n + 1))
+      sealed_ok "$z"
+    fi
+  done
+  t_assert_eq 2 "$n" "limit and relaunch leave two sealed streams"
+  t_assert_contains "$(dlog)" "class usage-limit" "first launch classified usage-limit"
+  t_assert_contains "$(dlog)" "class ok" "second launch classified ok"
+  last_end="$(dlog | grep -F 'stage build ended' | tail -n 1 || true)"
+  case "$last_end" in
+    *"class ok" | *"class ok, reason "*) t_assert_eq ok ok "the last launch ends with class ok" ;;
+    *) t_assert_eq "...class ok" "$last_end" "the last launch ends with class ok" ;;
+  esac
+
+  # numbering continues after a sealed file
+  mkproj seal-next
+  mkdir -p "$UD"
+  : >"$UD/build.001.stdout.jsonl.zst"
+  XENV=(STUB_SEQ="ok")
+  drive --max-usd 5 --stages build
+  t_assert_eq 0 "$RC" "run after a sealed file exits 0"
+  if [ -f "$UD/build.002.stdout.jsonl.zst" ]; then sealed_ok "$UD/build.002.stdout.jsonl.zst"; else t_assert_eq present absent "build.002.stdout.jsonl.zst exists"; fi
+  if [ ! -s "$UD/build.001.stdout.jsonl.zst" ]; then t_assert_eq ok ok "placeholder untouched"; else t_assert_eq empty nonempty "placeholder untouched"; fi
+  t_assert_eq 0 "$(count_plain)" "no plain stream file appeared next to the placeholder"
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # sealed stream cases"
+fi
+
+# without zstd the run still succeeds, the plain launch file stays and driver.log carries the DEFERRED line
+mkdir -p "$work/nozstd"
+IFS=: read -r -a path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}"; do
+  if [ -d "$d" ]; then ln -s "$d"/* "$work/nozstd"/ 2>/dev/null || true; fi
+done
+rm -f "$work/nozstd/zstd" "$work/nozstd/zstdcat" "$work/nozstd/zstdmt" "$work/nozstd/unzstd"
+hash -r
+z="$(PATH="$work/nozstd" command -v zstd 2>/dev/null || true)"
+hash -r
+if [ -n "$z" ]; then
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # absent-zstd case"
+else
+  mkproj seal-nozstd
+  XENV=(STUB_SEQ="ok" PATH="$STUBS:$work/nozstd")
+  drive --max-usd 5 --stages build
+  hash -r
+  t_assert_eq 0 "$RC" "a run without zstd is not failed by the storage tool"
+  if [ -s "$UD/build.001.stdout.jsonl" ]; then t_assert_eq ok ok "the plain launch file stays without zstd"; else t_assert_eq nonempty missing "the plain launch file stays without zstd"; fi
+  t_assert_eq 0 "$(count_zst)" "no sealed stream without zstd"
+  t_assert_contains "$(dlog)" "DEFERRED (tool-absent:zstd): zstd -q -o " "driver.log carries the DEFERRED line"
+  t_assert_contains "$(dlog)" "build.001.stdout.jsonl.zst" "the DEFERRED line names the sealed target"
+fi
+
 # ---- the source tree must not carry the retired constructs
 if grep -nE -- '--bare' "$root/plugins/harness/bin/harness-run" "$root/plugins/harness/lib/run-common.sh"; then t_assert_eq clean found "no --bare in the driver"; else t_assert_eq ok ok "no --bare in the driver"; fi
 
