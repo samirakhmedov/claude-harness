@@ -1,0 +1,3 @@
+time	task	stage	session_id	total_cost_usd
+2026-12-12T11:00:00Z	job-b	task	-	0.25
+2026-12-12T11:05:00Z	job-b	build	00000000-0000-4000-8000-00000000e001	n/a
