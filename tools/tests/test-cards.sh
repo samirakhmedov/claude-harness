@@ -905,6 +905,191 @@ t_assert_eq done "$(sget "$C1" status)" "its state is done"
 t_assert_eq yes "$([ -n "$(sget "$C1" merge.to)" ] && echo yes || echo no)" "its merge is recorded"
 t_assert_contains "$(report)" "DONE $C1: merged"
 
+# ---------------------------------------------------------------- per-launch stream files
+
+have_zstd() { command -v zstd >/dev/null 2>&1; }
+defer_zstd() { echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-cards.sh"; }
+# streams <id>: the base names of the launch files of a card in the run directory, one per line
+streams() {
+  local f
+  for f in "$(rundir)"card-"$1".[0-9][0-9][0-9].stdout.jsonl*; do
+    [ -e "$f" ] || continue
+    printf '%s\n' "${f##*/}"
+  done
+}
+NL=$'\n'
+
+# two launches of one card leave two sealed streams, an earlier launch is never overwritten
+mkdir -p "$HOME/.claude/projects/-scratch-night"
+printf '{"type":"user","message":"scratch transcript"}\n' >"$HOME/.claude/projects/-scratch-night/session.jsonl"
+newproj s1
+addcard "$C1" "nodone cost=0.25"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "first launch exit: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "the card that did not close its task is blocked"
+fl1="$(report | grep "^FAILED $C1:" | head -n 1 || true)"
+t_assert_eq yes "$([ -n "$fl1" ] && echo yes || echo no)" "the failed card is reported"
+sd="$(rundir)"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst" "$(streams "$C1")" "the first launch is one sealed file"
+  s1a="$(zstd -dc -- "$sd/card-$C1.001.stdout.jsonl.zst")"
+  t_assert_contains "$s1a" '"total_cost_usd":0.25' "launch 001 holds its own result"
+else
+  defer_zstd
+fi
+t_assert_exit 0 env HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" move "$C1" new
+printf '%s\n' 'nodone cost=0.5' >"$P/scen/$C1"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "second launch exit: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "the card is blocked again after its second launch"
+t_assert_eq 2 "$(launches)" "the card was launched twice"
+t_assert_eq 2 "$(grep -c "^$C1"$'\t' "$sd/spent.tsv" || true)" "two cost rows for the card"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst${NL}card-$C1.002.stdout.jsonl.zst" "$(streams "$C1")" "two sealed launch files, no plain file"
+  t_assert_eq 0 "$(streams "$C1" | grep -c '\.jsonl$' || true)" "no plain launch file is left"
+  t_assert_exit 0 zstd -t "$sd/card-$C1.001.stdout.jsonl.zst"
+  t_assert_exit 0 zstd -t "$sd/card-$C1.002.stdout.jsonl.zst"
+  s1b="$(zstd -dc -- "$sd/card-$C1.002.stdout.jsonl.zst")"
+  t_assert_contains "$s1b" '"total_cost_usd":0.5' "launch 002 holds its own result"
+  t_assert_eq "$s1a" "$(zstd -dc -- "$sd/card-$C1.001.stdout.jsonl.zst")" "an earlier launch is never overwritten"
+else
+  defer_zstd
+fi
+
+# the sealed streams stay readable after the scratch transcripts are deleted
+if have_zstd; then
+  case "$HOME" in
+    "$work"/*) rm -rf -- "$HOME/.claude/projects" ;;
+    *) t_assert_eq scratch-home "$HOME" "HOME is the scratch home" ;;
+  esac
+  t_assert_eq no "$([ -d "$HOME/.claude/projects" ] && echo yes || echo no)" "the scratch transcripts are gone"
+  got="$(
+    # shellcheck source=/dev/null
+    . "$PLUG/lib/portable.sh"
+    # shellcheck source=/dev/null
+    . "$PLUG/lib/run-common.sh"
+    rc_launch_files "$(rundir)card-$C1"
+  )"
+  t_assert_eq 2 "$(printf '%s\n' "$got" | grep -c '\.zst$' || true)" "both sealed streams are listed"
+  for f in $got; do
+    txt="$(
+      # shellcheck source=/dev/null
+      . "$PLUG/lib/portable.sh"
+      # shellcheck source=/dev/null
+      . "$PLUG/lib/run-common.sh"
+      rc_stream_cat "$f"
+    )"
+    t_assert_contains "$txt" '"type":"result"' "the stream of ${f##*/} is readable without the transcripts"
+  done
+else
+  defer_zstd
+fi
+
+# a launch file that cannot be named blocks the card without a launch
+newproj s2
+addcard "$C1" nodone
+mkdir -p "$P/.night/$(TZ=UTC date +%Y-%m-%d)"
+: >"$P/.night/$(TZ=UTC date +%Y-%m-%d)/card-$C1.999.stdout.jsonl"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "exhausted launch numbers exit: $OUT"
+t_assert_eq 0 "$(launches)" "no launch without a launch file"
+t_assert_contains "$(report)" "BLOCKED $C1: no launch file could be created"
+t_assert_eq blocked "$(cstatus "$C1")" "the card without a launch file is blocked"
+t_assert_eq yes "$([ -f "$P/.night/$(TZ=UTC date +%Y-%m-%d)/card-$C1.999.stdout.jsonl" ] && [ ! -s "$P/.night/$(TZ=UTC date +%Y-%m-%d)/card-$C1.999.stdout.jsonl" ] && echo yes || echo no)" "the existing launch 999 file is untouched"
+
+# the stream is sealed on every exit path of a card
+# (a) a red smoke run
+newproj s4
+addcard "$C1" "merge bad"
+XENV=("HARNESS_SMOKE_CMD=test ! -e bad.txt")
+loop --max-usd 5
+XENV=()
+t_assert_eq 1 "$RC" "red smoke exit: $OUT"
+t_assert_contains "$(report)" "SMOKE $C1: RED"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst" "$(streams "$C1")" "a red smoke run leaves one sealed file"
+  t_assert_exit 0 zstd -t "$(rundir)card-$C1.001.stdout.jsonl.zst"
+else
+  defer_zstd
+fi
+# (b) a STOP file while the card runs
+newproj s5
+addcard "$C1" "hang child"
+loop_bg --max-usd 5
+gstart "$C1"
+: >"$(rundir)STOP"
+loop_wait
+gone=no
+if poll_group_gone "$G_PGID"; then gone=yes; fi
+if [ "$gone" = no ]; then reap_group "$G_PID" "$G_PGID" "$G_CHILD"; fi
+if pid_live "$G_CHILD"; then reap_pid "$G_CHILD"; fi
+t_assert_eq 0 "$RC" "STOP file exit: $OUT"
+t_assert_contains "$(report)" "STOPPED $C1: a STOP file ended the card"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst" "$(streams "$C1")" "a stopped card leaves one sealed file"
+  t_assert_exit 0 zstd -t "$(rundir)card-$C1.001.stdout.jsonl.zst"
+else
+  defer_zstd
+fi
+# (c) a refused preflight: nothing is launched and nothing is sealed
+newproj s6
+addcard "$C1"
+printf '12\n' >"$P/pf/$C1.rc"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "refused preflight exit: $OUT"
+t_assert_contains "$(report)" "BLOCKED $C1: preflight refused"
+t_assert_eq "" "$(streams "$C1")" "a refused preflight creates no launch file"
+t_assert_not_contains "$(report)" "NOTE $C1:" "a refused preflight has no seal note"
+# (d) a usage limit
+newproj s7
+addcard "$C1" limit
+loop --max-usd 5
+t_assert_eq 20 "$RC" "usage limit exit: $OUT"
+lim="$(report | grep "STOPPED $C1: usage limit reached:" | head -n 1 || true)"
+t_assert_contains "$lim" "usage limit reached:" "the limit is reported"
+t_assert_not_contains "$lim" "no limit line" "the limit line was read before the seal"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst" "$(streams "$C1")" "a usage limit run leaves one sealed file"
+  t_assert_exit 0 zstd -t "$(rundir)card-$C1.001.stdout.jsonl.zst"
+else
+  defer_zstd
+fi
+
+# zstd absent: the plain file is kept, a note with the DEFERRED line is reported, the card outcome is unchanged
+nozstd="$work/nozstd"
+mkdir -p "$nozstd"
+printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r d; do
+  [ -d "$d" ] || continue
+  for e in "$d"/*; do
+    [ -f "$e" ] || continue
+    [ -x "$e" ] || continue
+    n="${e##*/}"
+    case "$n" in zstd | unzstd | zstdcat | zstdmt | zstdgrep | zstdless | pzstd) continue ;; esac
+    [ -e "$nozstd/$n" ] || ln -s "$e" "$nozstd/$n"
+  done
+done
+hash -r
+t_assert_eq "" "$(PATH="$nozstd" command -v zstd || true)" "zstd is not found on the reduced PATH"
+newproj s3
+addcard "$C1" nodone
+XENV=(PATH="$FX/bin:$nozstd")
+loop --max-usd 5
+XENV=()
+t_assert_eq 0 "$RC" "run without zstd exit: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "the card outcome does not depend on zstd"
+t_assert_eq "$fl1" "$(report | grep "^FAILED $C1:" | head -n 1 || true)" "the failure report is the same without zstd"
+t_assert_eq yes "$([ -s "$(rundir)card-$C1.001.stdout.jsonl" ] && echo yes || echo no)" "the plain launch file is kept"
+t_assert_eq "card-$C1.001.stdout.jsonl" "$(streams "$C1")" "no sealed file without zstd"
+t_assert_contains "$(report)" "NOTE $C1: the stream was not sealed, the plain file was kept: DEFERRED (tool-absent:zstd): zstd -q -o "
+txt="$(
+  # shellcheck source=/dev/null
+  . "$PLUG/lib/portable.sh"
+  # shellcheck source=/dev/null
+  . "$PLUG/lib/run-common.sh"
+  rc_stream_cat "$(rundir)card-$C1.001.stdout.jsonl"
+)"
+t_assert_contains "$txt" '"type":"result"' "the plain stream is readable without zstd"
+
 # ---------------------------------------------------------------- the command file and the sources
 
 has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }
