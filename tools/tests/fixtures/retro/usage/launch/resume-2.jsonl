@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-00000000f001"}
+{"type":"result","subtype":"success","is_error":false,"result":"resumed launch done","total_cost_usd":0.05,"session_id":"00000000-0000-4000-8000-00000000f001","modelUsage":{"claude-sonnet-4-5":{"inputTokens":1500,"outputTokens":800,"cacheReadInputTokens":3000,"cacheCreationInputTokens":400,"webSearchRequests":0,"costUSD":0.09}}}
