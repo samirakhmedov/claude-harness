@@ -1,0 +1,2 @@
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_st02","name":"Bash","input":{"command":"echo canary-token-0001"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_st02","content":"done"}]}}

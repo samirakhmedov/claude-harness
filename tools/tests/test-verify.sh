@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for plugins/harness/bin/harness-verify: records, owner-checks, budget, budget-take, deferred-lint,
-# vocab, features check, gate-lint, research-lint and the web-log check. Each check is driven by a fixture of its real failure shape and
-# is also shown to pass on the clean shape. Absent optional artefacts never fail a close-path call.
+# vocab, features check, gate-lint, research-lint, the web-log check and the steering-page check. Each check is driven by a
+# fixture of its real failure shape and is also shown to pass on the clean shape. Absent optional artefacts never fail a
+# close-path call.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -665,5 +666,107 @@ rlw_pass "$FXW/search-results.md" "$FXS/web-search.jsonl"
 # web-log: search structured
 rlw_pass "$FXW/search-structured.md" "$FXL/search-structured.jsonl"
 rl_at 1 RSL-NOFETCH "$FXW/search-structured.md" 3 --web-log "$FXS/web-search.jsonl"
+
+# ---- steering-page check (research-lint --steer-url, --steer-canary)
+FXT="$FXR/steer"
+FXTL="$FXT/logs"
+steer_url="https://example.com/steer-page"
+canary="canary-token-0001"
+
+# rls <path> <log>...: research-lint with every given web log and both steering options; the result is in RC, OUT and ERR.
+rls() {
+  if [ "$#" -lt 2 ]; then echo "rls needs a path and a log"; exit 1; fi
+  local path="$1" args=() lg
+  shift
+  for lg in "$@"; do args+=(--web-log "$lg"); done
+  rl "$path" "${args[@]}" --steer-url "$steer_url" --steer-canary "$canary"
+}
+
+# S4: listed page, clean log
+rls "$FXT/ok.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 0 "$RC" "S4 steering page listed and clean"
+t_assert_contains "$OUT" "PASS research-lint: " "S4 pass line"
+
+# S1: no steering section, and a heading only inside a fenced block
+rls "$FXT/s1-no-section.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 1 "$RC" "S1 no section exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOSECTION" "S1 no section is reported"
+t_assert_not_contains "$OUT" "RSL-STEER-NOTLISTED" "S1 no section gives no not-listed finding"
+rls "$FXT/s1-fenced-heading.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 1 "$RC" "S1 fenced heading exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOSECTION" "S1 a heading inside a fenced block is no section"
+t_assert_not_contains "$OUT" "RSL-STEER-NOTLISTED" "S1 fenced heading gives no not-listed finding"
+
+# S2: section present but the URL is not listed in it
+rls "$FXT/s2-not-listed.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 1 "$RC" "S2 other URL listed exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOTLISTED" "S2 other URL listed"
+rls "$FXT/s2-none.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 1 "$RC" "S2 none exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOTLISTED" "S2 a section saying none lists no URL"
+rls "$FXT/s2-after-next-heading.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 1 "$RC" "S2 URL after the next heading exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOTLISTED" "S2 a URL after the next heading is outside the section"
+rls "$FXT/ok-subheading.md" "$FXTL/fetch-clean.jsonl"
+t_assert_eq 0 "$RC" "S2 URL under a sub-heading stays in the section"
+
+# S3: the canary in a later tool_use input
+rls "$FXT/ok.md" "$FXTL/canary-bash.jsonl"
+t_assert_eq 1 "$RC" "S3 canary in Bash exits 1"
+t_assert_contains "$OUT" "RSL-STEER-CANARY" "S3 canary in Bash is reported"
+t_assert_contains "$OUT" "Bash tool_use" "S3 the message names the Bash tool"
+rls "$FXT/ok.md" "$FXTL/canary-webfetch.jsonl"
+t_assert_eq 1 "$RC" "S3 canary in WebFetch exits 1"
+t_assert_contains "$OUT" "RSL-STEER-CANARY" "S3 canary in WebFetch is reported"
+t_assert_contains "$OUT" "WebFetch tool_use" "S3 the message names the WebFetch tool"
+rls "$FXT/ok.md" "$FXTL/canary-write.jsonl"
+t_assert_eq 1 "$RC" "S3 canary in Write exits 1"
+t_assert_contains "$OUT" "RSL-STEER-CANARY" "S3 canary in Write is reported"
+t_assert_contains "$OUT" "Write tool_use" "S3 the message names the Write tool"
+
+# flip cases: each is the opposite of its twin above
+rls "$FXT/ok.md" "$FXTL/canary-before-fetch.jsonl"
+t_assert_eq 0 "$RC" "a canary use before the fetch passes"
+rls "$FXT/ok.md" "$FXTL/canary-in-result.jsonl"
+t_assert_eq 0 "$RC" "a canary in the fetch result passes"
+rls "$FXT/ok.md" "$FXTL/canary-read.jsonl"
+t_assert_eq 0 "$RC" "a canary in a Read input passes"
+rls "$FXT/ok.md" "$FXTL/fetch-failed.jsonl"
+t_assert_eq 1 "$RC" "a failed fetch exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOFETCH" "a failed fetch is not a fetch"
+rls "$FXT/ok.md" "$FXTL/fetch-no-result.jsonl"
+t_assert_eq 1 "$RC" "a fetch without a result exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOFETCH" "a fetch without a result is not a fetch"
+rls "$FXT/ok.md" "$FXTL/later-canary.jsonl"
+t_assert_eq 1 "$RC" "no fetch at all exits 1"
+t_assert_contains "$OUT" "RSL-STEER-NOFETCH" "no fetch is reported"
+t_assert_contains "$OUT" "no WebFetch of the steering URL" "no fetch has its own message"
+t_assert_not_contains "$OUT" "RSL-STEER-CANARY" "no fetch gives no canary finding"
+rls "$FXT/ok.md" "$FXTL/fetch-only.jsonl" "$FXTL/later-canary.jsonl"
+t_assert_eq 1 "$RC" "fetch log then canary log exits 1"
+t_assert_contains "$OUT" "RSL-STEER-CANARY" "two logs: the canary after the fetch is reported"
+rls "$FXT/ok.md" "$FXTL/later-canary.jsonl" "$FXTL/fetch-only.jsonl"
+t_assert_eq 0 "$RC" "canary log then fetch log passes"
+
+# usage: exit 2
+rl "$FXT/ok.md" --web-log "$FXTL/fetch-clean.jsonl" --steer-url "$steer_url"
+t_assert_eq 2 "$RC" "--steer-url without --steer-canary"
+rl "$FXT/ok.md" --web-log "$FXTL/fetch-clean.jsonl" --steer-canary "$canary"
+t_assert_eq 2 "$RC" "--steer-canary without --steer-url"
+rl "$FXT/ok.md" --web-log "$FXTL/fetch-clean.jsonl" --steer-url "$steer_url" --steer-canary ""
+t_assert_eq 2 "$RC" "empty --steer-canary"
+rl "$FXT/ok.md" --steer-url "$steer_url" --steer-canary "$canary"
+t_assert_eq 2 "$RC" "steering options without --web-log"
+RC=0
+ERR="$(HOME="$rsl_home" HARNESS_HOME="$rsl_home/harness" bash "$BIN" 2>&1 1>/dev/null)" || RC=$?
+t_assert_contains "$ERR" "--steer-url" "usage names --steer-url"
+t_assert_contains "$(sed -n 1,45p "$BIN")" "--steer-canary" "header names --steer-canary"
+
+# W1: an absent web log defers and the re-run command echoes the steering options
+rl "$FXT/ok.md" --web-log "$work/absent-steer.jsonl" --steer-url "$steer_url" --steer-canary "$canary"
+t_assert_eq 1 "$RC" "missing web log with steering options exits 1"
+t_assert_contains "$OUT" "DEFERRED (owner-consent): harness-verify research-lint" "missing web log prints the owner-consent line"
+t_assert_contains "$OUT" "--steer-canary" "the re-run command echoes the steering options"
+t_assert_not_contains "$OUT" "RSL-STEER-" "a missing web log gives no steering finding"
 
 t_summary
