@@ -114,14 +114,18 @@ if [ "$LIVE_FLAG" = 2 ]; then
   esac
   RLP="$RLK/${RLP##*/}"
   if [ ! -f "$RLP/.tasks/ABC-001-fixture-task/state.json" ]; then resume_refuse "the preserved project has no task ABC-001-fixture-task"; fi
-  if [ "$(jq -r '.status // ""' "$RLP/.tasks/ABC-001-fixture-task/state.json" 2>/dev/null || true)" = done ]; then
+  if [ "$(jq -r '.status // ""' "$RLP/.tasks/ABC-001-fixture-task/state.json" 2>/dev/null || true)" = "done" ]; then
     resume_refuse "the task in the preserved project is already done"
   fi
 fi
 
 mkdir -p "$SH"
 # shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
 . "$P/lib/portable.sh"
+# shellcheck source=plugins/harness/lib/run-common.sh
+# shellcheck disable=SC1091
+. "$P/lib/run-common.sh"
 
 # ---- results
 LINES=()
@@ -161,6 +165,7 @@ c_end() { # id pass-detail
 
 # ---- scratch environment (offline section)
 W=""
+# shellcheck disable=SC2329 # invoked through trap
 cleanup_offline() {
   case "$W" in
     "$SH"/off.??????*) [ ! -L "$W" ] && rm -rf "$W" ;;
@@ -221,7 +226,7 @@ fx_steps() { # task-dir stage profile [skip-id ...]
       if [ "$s" = "$sid" ]; then skip=1; fi
     done
     [ "$skip" = 0 ] || continue
-    fx px harness-state step "$d" "$sid" done --reason fixture --stage "$st"
+    fx px harness-state step "$d" "$sid" "done" --reason fixture --stage "$st"
   done
 }
 fx_planned() { # task-dir: phases, plan files and status planned (the state a finished plan stage leaves)
@@ -304,7 +309,7 @@ chk_ledger_build() {
   pf build "$id"
   c_eq "build without plan.critique" 12 "$RC"
   c_has "build without plan.critique" "$OUT" "AUDIT-MISSING plan.critique"
-  fx px harness-state step "$d" plan.critique done --reason fixture --stage plan
+  fx px harness-state step "$d" plan.critique "done" --reason fixture --stage plan
   pf build "$id"
   c_eq "build with plan.critique" 0 "$RC"
   c_end ledger-audit-build-preflight-12 "build preflight exits 12 with AUDIT-MISSING plan.critique, exits 0 once the record exists"
@@ -325,7 +330,7 @@ chk_ledger_cumulative() {
   pf build "$id"
   c_eq "build with a research record missing" 12 "$RC"
   c_has "build with a research record missing" "$OUT" "AUDIT-MISSING research.topic.stack"
-  fx px harness-state step "$d" research.topic.stack done --reason fixture --stage research
+  fx px harness-state step "$d" research.topic.stack "done" --reason fixture --stage research
   pf build "$id"
   c_eq "build with the research record present" 0 "$RC"
   c_has "build with the research record present" "$OUT" "LADDER_PROFILE=full"
@@ -350,8 +355,8 @@ chk_d9() {
   c_has "spec audit before agile and critic" "$OUT" "AUDIT-MISSING spec.agile"
   pf build "$id"
   c_eq "build before the spec window closes" 12 "$RC"
-  fx px harness-state step "$d" spec.agile done --reason fixture --stage spec
-  fx px harness-state step "$d" spec.critic done --reason fixture --stage spec
+  fx px harness-state step "$d" spec.agile "done" --reason fixture --stage spec
+  fx px harness-state step "$d" spec.critic "done" --reason fixture --stage spec
   rn px harness-ladder audit --task-dir "$d" --through spec
   c_eq "cumulative audit through spec" 0 "$RC"
   pf build "$id"
@@ -398,6 +403,7 @@ chk_light_closes() {
   c_eq "audit before the release.close record" 1 "$RC"
   c_has "audit before the release.close record" "$OUT" "AUDIT-MISSING release.close"
   fx px harness-state set "$d" phases.flow_release.status=in_progress --stage release
+  # shellcheck disable=SC1010 # the structure test matches this line as written
   fx px harness-state step "$d" release.close done --reason close --stage release
   rn px harness-ladder audit --task-dir "$d" --stage release
   c_eq "audit after the release.close record" 0 "$RC"
@@ -405,7 +411,7 @@ chk_light_closes() {
   c_eq "status=done from the build stage" 4 "$RC"
   rn px harness-state set "$d" status=done phases.flow_release.status=done --stage release
   c_eq "status=done from the release stage" 0 "$RC"
-  c_eq "final top-level status" done "$(px harness-state get "$d" status 2>/dev/null || true)"
+  c_eq "final top-level status" "done" "$(px harness-state get "$d" status 2>/dev/null || true)"
   if [ "$C_OK" = 1 ]; then
     emit PASS light-profile-closes "light task with neither owner-checks.md nor live-budget.json closes: owner-checks 0, budget 0, audit 1 before and 0 after the release.close record, status=done refused from build (4) and accepted from release, final status done"
   else
@@ -779,6 +785,7 @@ live_v11() {
   fi
 }
 
+# shellcheck disable=SC2016 # the shim body is literal text
 LIVE_SHIM_BODY='#!/usr/bin/env bash
 set -euo pipefail
 # claude wrapper of the shadow run: adds a dollar cap to every print-mode call, changes nothing else.
@@ -840,7 +847,7 @@ live_driver() {
   lines="$(grep -E 'stage (task|build|release) ended' "$ud/driver.log" 2>/dev/null | sed 's/^[^ ]* //' | tr '\n' ';' || true)"
   stages_ok=0
   if [ "$(grep -cE 'stage (task|build|release) ended: .*class ok' "$ud/driver.log" 2>/dev/null || echo 0)" = 3 ]; then stages_ok=1; fi
-  if [ "$rc" = 0 ] && [ "$status" = done ] && [ "$exec_status" = done ] && [ "$closed" = done ] && [ "$stages_ok" = 1 ]; then
+  if [ "$rc" = 0 ] && [ "$status" = "done" ] && [ "$exec_status" = "done" ] && [ "$closed" = "done" ] && [ "$stages_ok" = 1 ]; then
     live_line "PASS driver-run-light: harness-run --stages task,build,release exit 0; task reached planned, build left execution done with status executing, release closed the task (status done, release.close done); driver log: ${lines}; last session $sid; cost_usd=$cost"
   else
     live_line "FAIL driver-run-light: harness-run exit $rc, status $status, phases.execution $exec_status, release.close $closed; driver log: ${lines:-none}; STATUS: $(head -c 300 "$ud/STATUS.md" 2>/dev/null | tr '\n' ' '); last session $sid; cost_usd=$cost"
@@ -851,7 +858,7 @@ live_driver() {
 live_section() {
   local blockers
   # the offline section of THIS run must have passed; ladder-check-strict is advisory (it needs edits in other parts' docs)
-  blockers="$(printf '%s\n' ${LINES[@]+"${LINES[@]}"} | grep '^FAIL ' | grep -v '^FAIL ladder-check-strict' | wc -l | tr -d ' ')"
+  blockers="$(printf '%s\n' ${LINES[@]+"${LINES[@]}"} | grep '^FAIL ' | grep -vc '^FAIL ladder-check-strict')"
   if [ "$blockers" != 0 ]; then
     for id in V9 V11-live driver-run-light; do
       echo "DEFERRED (owner-consent): $LIVE_CMD # $id"
@@ -886,12 +893,39 @@ live_section() {
 
 # ---- resume of the driver run (--live-resume) -------------------------------------------------------------
 
+# shellcheck disable=SC2329 # kept as the one-file count; its former callers use s_denials_stage
 s_denials() { jq -nR '[inputs | fromjson? | select(type == "object" and .type == "result") | ((.permission_denials // []) | length)] | (last // 0)' "$1" 2>/dev/null || echo 0; }
+
+# s_denials_stage BASE: the number of distinct permission denials (by tool_use_id) over the result events of every
+# launch of a stage, plain or sealed (.zst), read through rc_stage_collect. Prints 0 when the stage has no launch
+# file and "unreadable" when a launch cannot be read; always returns 0. rc_stage_collect names the failing launch
+# on stderr itself.
+s_denials_stage() {
+  local base="$1" files tmp rc=0
+  files="$(rc_launch_files "$base" 2>/dev/null || true)"
+  if [ -z "$files" ]; then
+    echo 0
+    return 0
+  fi
+  if ! tmp="$(mktemp "${TMPDIR:-/tmp}/rc-stage.XXXXXX")"; then
+    echo unreadable
+    return 0
+  fi
+  rc_stage_collect "$base" "$tmp" || rc=$?
+  if [ "$rc" != 0 ]; then
+    rm -f -- "$tmp"
+    echo unreadable
+    return 0
+  fi
+  jq -nR '[inputs | fromjson? | select(type == "object" and .type == "result") | ((.permission_denials // []) | if type == "array" then .[] else empty end)] | unique_by(.tool_use_id // tojson) | length' "$tmp" 2>/dev/null || echo 0
+  rm -f -- "$tmp"
+  return 0
+}
 
 resume_section() {
   local id=ABC-001-fixture-task blockers d ud n=0 used allowed shim real out rc=0 prior prior_n log_n total remaining
   local new_log newtsv b_ok r_ok b_log r_log b_exec b_steps r_status r_close b_cost r_cost b_den r_den sid
-  blockers="$(printf '%s\n' ${LINES[@]+"${LINES[@]}"} | grep '^FAIL ' | grep -v '^FAIL ladder-check-strict' | wc -l | tr -d ' ')"
+  blockers="$(printf '%s\n' ${LINES[@]+"${LINES[@]}"} | grep '^FAIL ' | grep -vc '^FAIL ladder-check-strict')"
   if [ "$blockers" != 0 ]; then
     echo "shadow-run: the offline section has $blockers failing check(s); the resume is refused" >&2
     return 1
@@ -951,17 +985,17 @@ resume_section() {
   r_log="$(printf '%s\n' "$new_log" | grep -E 'stage release ended' | sed 's/^[^ ]* //' | tr '\n' ';' || true)"
   b_cost="$(printf '%s\n' "$newtsv" | awk -F'\t' '$3 == "build" && $5 ~ /^[0-9.]+$/ {s += $5} END {printf "%.4f", s + 0}')"
   r_cost="$(printf '%s\n' "$newtsv" | awk -F'\t' '$3 == "release" && $5 ~ /^[0-9.]+$/ {s += $5} END {printf "%.4f", s + 0}')"
-  b_den="$(s_denials "$ud/build.stdout.jsonl")"
-  r_den="$(s_denials "$ud/release.stdout.jsonl")"
+  b_den="$(s_denials_stage "$ud/build")"
+  r_den="$(s_denials_stage "$ud/release")"
   b_exec="$(jq -r '.phases.execution.status // "unknown"' "$d/state.json" 2>/dev/null || echo unknown)"
   b_steps="$(jq -r '[(.steps // {}) | to_entries[] | select(.key | startswith("build.")) | "\(.key)=\(.value.status)"] | join(",")' "$d/state.json" 2>/dev/null || echo unknown)"
   r_status="$(jq -r '.status // "unknown"' "$d/state.json" 2>/dev/null || echo unknown)"
   r_close="$(jq -r '.steps["release.close"].status // "absent"' "$d/state.json" 2>/dev/null || echo absent)"
   sid="$(jq -r '.session_id // "unknown"' "$ud/session.json" 2>/dev/null || echo unknown)"
   b_ok=0
-  if printf '%s' "$b_log" | grep -q 'class ok' && [ "$b_exec" = done ] && [ "$(jq -r '.steps["build.executors"].status // "absent"' "$d/state.json" 2>/dev/null || echo absent)" = done ]; then b_ok=1; fi
+  if printf '%s' "$b_log" | grep -q 'class ok' && [ "$b_exec" = "done" ] && [ "$(jq -r '.steps["build.executors"].status // "absent"' "$d/state.json" 2>/dev/null || echo absent)" = "done" ]; then b_ok=1; fi
   r_ok=0
-  if printf '%s' "$r_log" | grep -q 'class ok' && [ "$r_status" = done ] && [ "$r_close" = done ]; then r_ok=1; fi
+  if printf '%s' "$r_log" | grep -q 'class ok' && [ "$r_status" = "done" ] && [ "$r_close" = "done" ]; then r_ok=1; fi
   if [ "$b_ok" = 1 ]; then
     live_line "PASS driver-run-light-resume-build: the resume of the build stage ended class ok with phases.execution done and build.executors recorded; steps: ${b_steps:-none}; driver log: ${b_log}; permission denials in the stage result: $b_den; cost_usd=$b_cost"
   else
