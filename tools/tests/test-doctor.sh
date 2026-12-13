@@ -39,10 +39,12 @@ mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does 
 # docx <env assignments...> <command...>: runs with a clean harness environment, the fake HOME and the fake PATH.
 # The free-space hook is pinned to a healthy value so no case depends on the host disk; a case overrides it per call.
 # The project root is pinned to an empty scratch directory so no check call scans the real project.
+# The Codex directory variable and the Codex threshold hook are cleared so no call reads the real host.
 docx() {
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_HOSTNAME -u HARNESS_FAKE_UNAME_S \
-    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME -u HARNESS_PROJECT_ROOT HOME="$fakehome" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 HARNESS_PROJECT_ROOT="$noproj" "$@"
+    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME -u HARNESS_PROJECT_ROOT \
+    -u CODEX_HOME -u HARNESS_FAKE_CODEX_WARN_BYTES HOME="$fakehome" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 HARNESS_PROJECT_ROOT="$noproj" "$@"
 }
 doc() { docx "$BASH_BIN" "$DOCTOR" "$@"; }
 
@@ -671,5 +673,166 @@ mkbin "$work/badpy" python3 'exit 1'
 scheck "$slp" PATH="$work/badpy:$fakebin:$minbin"
 t_assert_contains "$SL_OUT" "WARN stream-logs: stream log sizes cannot be measured; skipped" "failing python3 gives one WARN row"
 t_assert_not_contains "$SL_OUT" "OK stream-logs" "failing python3 gives no OK stream-logs row"
+
+# ---- codex-logs rows
+# Scratch PATH directories: cxtools holds du and sort, dutools holds du only.
+cxtools="$work/cxtools"
+dutools="$work/dutools"
+mkdir -p "$cxtools" "$dutools"
+for t in du sort; do
+  src="$(command -v "$t" 2>/dev/null || true)"
+  [ -n "$src" ] || continue
+  ln -s "$src" "$cxtools/$t"
+  if [ "$t" = du ]; then ln -s "$src" "$dutools/$t"; fi
+done
+cxpath="$work/codexbin:$fakebin:$minbin:$cxtools"
+nocxpath="$fakebin:$minbin"
+mkbin "$work/baddu" du 'exit 1'
+
+# cxkb <path>: expected allocated bytes of a path, taken from du after the files exist
+cxkb() { printf '%s' "$(($(du -sk "$1" | cut -f1) * 1024))"; }
+# cxrun <env assignments...>: runs check with the scratch data directory; sets CX_RC and CX_OUT; CX_ALL collects every output
+CX_RC=0
+CX_OUT=
+CX_ALL=
+cxrun() {
+  CX_RC=0
+  CX_OUT="$(docx "$@" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/cx-data" 2>&1)" || CX_RC=$?
+  CX_ALL="$CX_ALL
+$CX_OUT"
+}
+
+# the scratch tree is built with real bytes, never sparse
+cx="$work/cx/home"
+mkfile "$cx/sessions/a.bin" 400000
+mkfile "$cx/state.db" 300000
+mkfile "$cx/logstore/b.bin" 200000
+mkfile "$cx/tiny/c.bin" 100000
+mkfile "$cx/.cache/d.bin" 50000
+case "$work" in
+  *sessions* | *state.db* | *logstore* | *tiny* | *alpha* | *bravo* | *charlie* | *delta*) t__fail "the scratch path must not contain a fixture entry name: $work" ;;
+  *) t__pass ;;
+esac
+cx_before_sums="$(sums "$cx")"
+cx_before_tree="$(find "$cx" | sort)"
+
+# baseline: megabytes of data under the default threshold give no row
+cxrun CODEX_HOME="$cx" PATH="$cxpath"
+cx_base_rc="$CX_RC"
+t_assert_not_contains "$CX_OUT" "codex-logs" "small CODEX_HOME under the default threshold gives no row"
+
+# exact boundary: at the threshold warns, one above stays silent
+cx_total="$(cxkb "$cx")"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES="$cx_total" PATH="$cxpath"
+t_assert_contains "$CX_OUT" "WARN codex-logs:" "size equal to the threshold warns"
+t_assert_contains "$CX_OUT" "holds $cx_total bytes allocated" "the row carries the allocated size"
+t_assert_not_contains "$CX_OUT" "FAIL codex-logs" "the codex-logs row is never a FAIL"
+t_assert_eq "$cx_base_rc" "$CX_RC" "codex-logs warning keeps the exit code"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES="$((cx_total + 1))" PATH="$cxpath"
+t_assert_not_contains "$CX_OUT" "codex-logs" "size one byte under the threshold gives no row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "codex-logs silence keeps the exit code"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES="$(printf '%012d' "$cx_total")" PATH="$cxpath"
+t_assert_contains "$CX_OUT" "holds $cx_total bytes allocated" "a leading-zero hook value is read as decimal"
+
+# itemisation: the three largest entries, largest first, in bytes
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+cx_s1="$(cxkb "$cx/sessions")"
+cx_s2="$(cxkb "$cx/state.db")"
+cx_s3="$(cxkb "$cx/logstore")"
+t_assert_contains "$CX_OUT" "largest: sessions $cx_s1 bytes, state.db $cx_s2 bytes, logstore $cx_s3 bytes" "the row names the three largest entries in order"
+t_assert_not_contains "$CX_OUT" "tiny" "the fourth entry is not named"
+t_assert_not_contains "$CX_OUT" ".cache" "a smaller hidden entry is not named"
+t_assert_not_contains "$CX_OUT" "FAIL codex-logs" "itemised row is not a FAIL"
+
+# the card configuration: exactly four sub-directories
+cx4="$work/cx/four"
+mkfile "$cx4/alpha/f.bin" 400000
+mkfile "$cx4/bravo/f.bin" 300000
+mkfile "$cx4/charlie/f.bin" 200000
+mkfile "$cx4/delta/f.bin" 100000
+cxrun CODEX_HOME="$cx4" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "largest: alpha $(cxkb "$cx4/alpha") bytes, bravo $(cxkb "$cx4/bravo") bytes, charlie $(cxkb "$cx4/charlie") bytes" "four sub-directories give the three largest"
+t_assert_not_contains "$CX_OUT" "delta" "the smallest of four is not named"
+
+# dot entries are measured and itemised
+cxh="$work/cx/hidden"
+mkfile "$cxh/.big.bin" 500000
+mkfile "$cxh/x/y.bin" 100000
+cxrun CODEX_HOME="$cxh" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "largest: .big.bin $(cxkb "$cxh/.big.bin") bytes" "a hidden entry leads the list when it is the largest"
+
+# the default threshold is 1 GB in the doctor
+if grep -q -- '1000000000' "$DOCTOR"; then t__pass; else t__fail "the doctor holds no 1000000000 default threshold"; fi
+t_assert_eq 1 "$(grep -c -- '^CODEX_WARN_BYTES=1000000000$' "$DOCTOR")" "the default threshold line appears once"
+
+# codex absent: one DEFERRED line, no codex-logs row, exit 0
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$nocxpath"
+t_assert_contains "$CX_OUT" "$codex_gone" "codex absent gives the DEFERRED line"
+t_assert_eq 1 "$(printf '%s\n' "$CX_OUT" | grep -c -F -- "$codex_gone")" "codex absent gives the DEFERRED line exactly once"
+t_assert_not_contains "$CX_OUT" "WARN codex-logs" "codex absent gives no WARN codex-logs row"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "codex absent gives no OK codex-logs row"
+t_assert_not_contains "$CX_OUT" "FAIL codex-logs" "codex absent gives no FAIL codex-logs row"
+t_assert_eq 0 "$CX_RC" "codex absent exits 0"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$nopy:$fakebin"
+t_assert_eq 1 "$(printf '%s\n' "$CX_OUT" | grep -c -F -- "$codex_gone")" "codex and python3 absent give the DEFERRED line exactly once"
+t_assert_not_contains "$CX_OUT" "WARN codex-logs" "codex and python3 absent give no WARN codex-logs row"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "codex and python3 absent give no OK codex-logs row"
+t_assert_not_contains "$CX_OUT" "FAIL codex-logs" "codex and python3 absent give no FAIL codex-logs row"
+cxrun CODEX_HOME="$cx" PATH="$nocxpath"
+cx_nohook_rc="$CX_RC"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=abc PATH="$nocxpath"
+t_assert_eq "$cx_nohook_rc" "$CX_RC" "an invalid hook value is ignored when codex is absent"
+
+# missing home and a regular file instead of a directory: one WARN row, nothing created
+cxrun CODEX_HOME="$work/cx/none" PATH="$cxpath"
+t_assert_contains "$CX_OUT" "WARN codex-logs:" "a missing CODEX_HOME gives a WARN row"
+t_assert_contains "$CX_OUT" "is not a directory; skipped" "a missing CODEX_HOME says it is skipped"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "a missing CODEX_HOME gives no OK row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "a missing CODEX_HOME keeps the exit code"
+cxrun CODEX_HOME="$work/cx/none" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "is not a directory; skipped" "a missing CODEX_HOME with the hook says it is skipped"
+t_assert_eq "$cx_base_rc" "$CX_RC" "a missing CODEX_HOME with the hook keeps the exit code"
+if [ ! -e "$work/cx/none" ]; then t__pass; else t__fail "check must not create a missing CODEX_HOME"; fi
+mkfile "$work/cx/afile" 10
+cxrun CODEX_HOME="$work/cx/afile" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "WARN codex-logs:" "a regular file as CODEX_HOME gives a WARN row"
+t_assert_contains "$CX_OUT" "is not a directory; skipped" "a regular file as CODEX_HOME says it is skipped"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "a regular file as CODEX_HOME gives no OK row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "a regular file as CODEX_HOME keeps the exit code"
+
+# default home: CODEX_HOME is cleared by docx, so the row names HOME/.codex
+mkfile "$work/cx/h2/.codex/x.bin" 200000
+cxrun HOME="$work/cx/h2" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "$work/cx/h2/.codex" "the default home is HOME/.codex"
+
+# symlinked home: the size is that of the target
+ln -s "$cx" "$work/cx/link"
+cxrun CODEX_HOME="$work/cx/link" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$cxpath"
+t_assert_contains "$CX_OUT" "holds $cx_total bytes allocated" "a symlinked CODEX_HOME is measured through the link"
+
+# absent and failing tools: tagged DEFERRED lines and a WARN row, exit code unchanged
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$work/codexbin:$fakebin:$minbin"
+t_assert_contains "$CX_OUT" "DEFERRED (tool-absent:du): " "du absent gives a tagged DEFERRED line"
+t_assert_contains "$CX_OUT" "# codex-logs" "du absent line is tagged for codex-logs"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "du absent gives no OK row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "du absent keeps the exit code"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$work/codexbin:$fakebin:$minbin:$dutools"
+t_assert_contains "$CX_OUT" "DEFERRED (tool-absent:sort): " "sort absent gives a tagged DEFERRED line"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "sort absent gives no OK row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "sort absent keeps the exit code"
+cxrun CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1 PATH="$work/baddu:$work/codexbin:$fakebin:$minbin:$cxtools"
+t_assert_contains "$CX_OUT" "WARN codex-logs: size of $cx cannot be measured; skipped" "a failing du gives one WARN row"
+t_assert_not_contains "$CX_OUT" "OK codex-logs" "a failing du gives no OK row"
+t_assert_eq "$cx_base_rc" "$CX_RC" "a failing du keeps the exit code"
+
+# invalid hook values are usage errors
+t_assert_exit 2 docx CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=abc PATH="$cxpath" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/cx-data"
+t_assert_exit 2 docx CODEX_HOME="$cx" HARNESS_FAKE_CODEX_WARN_BYTES=1234567890123456789 PATH="$cxpath" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/cx-data"
+
+# no side effects: contents and tree unchanged, no .codex under the fake HOME
+t_assert_eq "$cx_before_sums" "$(sums "$cx")" "checksums of every file under CODEX_HOME unchanged"
+t_assert_eq "$cx_before_tree" "$(find "$cx" | sort)" "no file or directory added or removed under CODEX_HOME"
+if [ ! -e "$fakehome/.codex" ]; then t__pass; else t__fail "check must not create a .codex directory under the fake HOME"; fi
+t_assert_not_contains "$CX_ALL" "FAIL codex-logs" "no codex-logs row is ever a FAIL"
 
 t_summary
