@@ -13,7 +13,8 @@ set -euo pipefail
 #
 # Run directory: <project root>/.night/<date>/ with report.md, cards.txt (every card taken), done.txt
 # (cards merged with a green smoke run), spent.tsv, STOP (the owner creates it to stop all lanes), STOPPED
-# (a lane wrote it for a stop that concerns every lane), smoke-<card>.log and one stream log per card.
+# (a lane wrote it for a stop that concerns every lane), smoke-<card>.log and one stream file per card
+# launch, card-<id>.<NNN>.stdout.jsonl, sealed to card-<id>.<NNN>.stdout.jsonl.zst after the card is processed.
 # Rollback of a whole night: the tag night-start-YYYYMMDD, created in the project repository at the start
 # of a real run (never by a dry run), points at main before the first merge.
 #
@@ -85,6 +86,7 @@ CARD_ID_RE='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
 
 OPT_UNTIL="" OPT_LANE="" OPT_LANES=1 OPT_MAX_CARDS="" OPT_MAX_USD="" OPT_UNBUDGETED=no OPT_DRY=no
 OPT_PLUGIN_ROOT="" OPT_PLUGIN_DIR="" OPT_MODEL=sonnet OPT_BOARD_DIR="" BOARD_ABS=""
+CARD_OUT=""
 
 cards_parse() {
   while [ $# -gt 0 ]; do
@@ -372,10 +374,10 @@ EOF
   return 0
 }
 
-# launch_card ID: runs claude and watches it; sets CARD_RC, END_REASON, INIT_FAIL.
+# launch_card ID: runs claude and watches it, the stream goes to CARD_OUT (named by process_card); sets CARD_RC, END_REASON, INIT_FAIL.
 launch_card() {
   local id="$1" out err pid now start last hb=0 stopping=0 res_seen=0 res_polls=0 ic cause sid
-  out="$RUN_DIR/card-$id.stdout.jsonl"
+  out="$CARD_OUT"
   err="$RUN_DIR/card-$id.stderr.txt"
   CMD=(claude -p "/harness:run-card $id --unattended")
   if [ -n "$OPT_PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$OPT_PLUGIN_DIR"; fi
@@ -397,7 +399,7 @@ launch_card() {
     cd "$ROOT"
     if [ -n "$BOARD_ABS" ]; then export HARNESS_BOARD_DIR="$BOARD_ABS"; fi
     NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" h_exec_session "${CMD[@]}"
-  ) >"$out" 2>"$err" </dev/null &
+  ) >>"$out" 2>"$err" </dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$POLL_S"
@@ -464,11 +466,27 @@ launch_card() {
 # account_card ID: adds the result cost to spent.tsv and the shared usage file.
 account_card() {
   local id="$1" cost
-  cost="$(rc_result_cost "$RUN_DIR/card-$id.stdout.jsonl")"
+  cost="$(rc_result_cost "$CARD_OUT")"
   [ -n "$cost" ] || return 0
   printf '%s\t%s\n' "$id" "$cost" >>"$RUN_DIR/spent.tsv"
   rc_usage_append "$ROOT/.harness/usage.tsv" "$id" run-card "${CARD_SID:-}" "$cost"
   rc_log "cost of card $id: $cost USD, run total $(spent_total)"
+}
+
+# seal_card_stream ID: seals the launch file of the card just processed once, after the last reader;
+# a failed or deferred seal keeps the plain file, adds a NOTE line and never changes the card outcome.
+seal_card_stream() {
+  local id="$1" out rc=0
+  [ -n "$CARD_OUT" ] || return 0
+  [ -f "$CARD_OUT" ] || return 0
+  out="$(rc_seal "$CARD_OUT" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
+    rc_log "sealed stream of card $id: $out"
+  else
+    report "NOTE $id: the stream was not sealed, the plain file was kept: $out"
+  fi
+  CARD_OUT=""
+  return 0
 }
 
 # smoke_and_revert ID FROM TO: sets SMOKE_RESULT to green or red (revert attempted); the merge lock is held
@@ -515,7 +533,8 @@ card_failed() { # ID REASON
 
 # process_card ID: sets STOP_NOW (empty or a reason) and STOP_RC.
 process_card() {
-  local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no
+  local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
+  CARD_OUT=""
   td="$ROOT/.tasks/$id"
   st="$(state_get "$id" status)"
   pf_stage=prepare
@@ -533,6 +552,13 @@ process_card() {
 
   before_merge="$(state_get "$id" merge.to)"
   size_before="$(rc_fsize "$td/execution/unattended/PARKED.md")"
+  if ! lf="$(rc_launch_next "$RUN_DIR/card-$id" 2>&1)"; then
+    report "BLOCKED $id: no launch file could be created: $lf"
+    board_block "$id" "night run: no launch file could be created"
+    BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+    return 0
+  fi
+  CARD_OUT="$lf"
   launch_card "$id"
   account_card "$id"
   size_after="$(rc_fsize "$td/execution/unattended/PARKED.md")"
@@ -569,7 +595,7 @@ process_card() {
     return 0
   fi
 
-  class="$(rc_classify "$RUN_DIR/card-$id.stdout.jsonl" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$grew")"
+  class="$(rc_classify "$CARD_OUT" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$grew")"
   rc_log "card $id ended: exit $CARD_RC, class $class${END_REASON:+, reason $END_REASON}"
   if [ -n "$INIT_FAIL" ]; then class=failed; fi
 
@@ -613,7 +639,7 @@ process_card() {
       ;;
     usage-limit)
       unlock_merge
-      line="$(rc_limit_line "$RUN_DIR/card-$id.stdout.jsonl" "$RUN_DIR/card-$id.stderr.txt")"
+      line="$(rc_limit_line "$CARD_OUT" "$RUN_DIR/card-$id.stderr.txt")"
       report "STOPPED $id: usage limit reached: ${line:-no limit line}"
       STOP_NOW="usage limit"
       STOP_RC=20
@@ -687,6 +713,7 @@ run_lane() {
     report "CARD $id taken by lane $LANE_NO"
     STOP_NOW=""
     process_card "$id"
+    seal_card_stream "$id"
     inflight_clear "$id"
     CUR_CARD=""
     if [ -n "$STOP_NOW" ]; then lane_stop "$STOP_NOW" "$STOP_RC" "$STOP_GLOBAL"; break; fi
