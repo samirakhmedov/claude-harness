@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-0000000000a2"}
+{"type":"result","subtype":"success","is_error":false,"result":"other session done","total_cost_usd":0.01,"session_id":"00000000-0000-4000-8000-0000000000a2","modelUsage":{"claude-haiku-4-5":{"inputTokens":100,"outputTokens":100,"cacheReadInputTokens":1000,"cacheCreationInputTokens":80,"webSearchRequests":0,"costUSD":0.01}}}
