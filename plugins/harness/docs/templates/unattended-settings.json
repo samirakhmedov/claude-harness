@@ -31,5 +31,64 @@
         ]
       }
     ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "allowWrite": [
+        "./"
+      ],
+      "denyRead": [
+        "**/.env",
+        "./.env",
+        "./.env.*",
+        "./secrets/**",
+        "**/*.pem",
+        "**/.keys/**",
+        "**/*id_rsa*",
+        "~/.ssh/**",
+        "~/.aws/**",
+        "~/.kube/**",
+        "~/.gnupg/**",
+        "**/*.key",
+        "**/*.jks",
+        "~/.config/gh/**"
+      ]
+    },
+    "network": {
+      "strictAllowlist": true,
+      "allowedDomains": []
+    }
+  },
+  "permissions": {
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Agent",
+      "Skill",
+      "TodoWrite"
+    ],
+    "deny": [
+      "Read(**/.env)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/.keys/**)",
+      "Read(**/*id_rsa*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.kube/**)",
+      "Read(~/.gnupg/**)",
+      "Read(**/*.key)",
+      "Read(**/*.jks)",
+      "Read(~/.config/gh/**)"
+    ],
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true
   }
 }
