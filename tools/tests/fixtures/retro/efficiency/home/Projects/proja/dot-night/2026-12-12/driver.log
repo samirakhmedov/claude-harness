@@ -1,0 +1,7 @@
+2026-12-12T01:00:00Z launch card b-small
+2026-12-12T01:10:00Z SMOKE b-rev: RED (exit 1, log smoke-b-rev.log); reverting exactly the merge aaaaaaa
+2026-12-12T01:10:10Z REVERT b-rev: done, main was aaaaaaa before the revert (the merge started from bbbbbbb)
+2026-12-12T01:20:00Z SMOKE b-mid: RED (exit 1, log smoke-b-mid.log); reverting exactly the merge ccccccc
+2026-12-12T01:20:10Z REVERT b-mid: FAILED, the owner must revert ccccccc by hand
+2026-12-12T02:00:00Z waiting for usage limit until 2026-12-12T02:30:00Z
+2026-12-12T03:00:00Z waiting for usage limit until 2026-12-12T02:59:00Z

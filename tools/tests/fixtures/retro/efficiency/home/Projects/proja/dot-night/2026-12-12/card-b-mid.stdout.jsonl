@@ -1,0 +1,3 @@
+{"type":"assistant","message":{"id":"m12","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":180}},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"m13","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":90}},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"session_id":"se1","modelUsage":{"claude-haiku-4-5":{"inputTokens":30,"outputTokens":9,"cacheReadInputTokens":270,"cacheCreationInputTokens":0}}}

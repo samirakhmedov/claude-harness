@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","session_id":"sp1"}
+{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/work/a.txt"}}],"usage":{"input_tokens":100,"cache_creation_input_tokens":400,"cache_read_input_tokens":0}},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/work/a.txt"}}],"usage":{"input_tokens":100,"cache_creation_input_tokens":400,"cache_read_input_tokens":0}},"parent_tool_use_id":null}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"/work/b.txt"}}],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":500}},"parent_tool_use_id":null}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"ok"}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"m3","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sp1","modelUsage":{"claude-sonnet-4-5":{"inputTokens":150,"outputTokens":40,"cacheReadInputTokens":500,"cacheCreationInputTokens":400}}}

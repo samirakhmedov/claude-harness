@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"id":"m17","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":90}},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sh1","modelUsage":{"claude-haiku-4-5":{"inputTokens":10,"outputTokens":3,"cacheReadInputTokens":90,"cacheCreationInputTokens":0}}}
