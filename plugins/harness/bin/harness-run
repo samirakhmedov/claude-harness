@@ -39,6 +39,10 @@ set -euo pipefail
 # gets TERM, then KILL after HARNESS_RUN_KILL_GRACE_S seconds (h_stop_group); a process still alive afterwards,
 # including one that left the group with a new session, becomes a `SURVIVOR <stage>: pid=<pid> ppid=<ppid>
 # pgid=<pgid>` line in driver.log and is never killed; a stage that ends by itself is not swept.
+# Each launch of a stage (first start, retry, relaunch after a usage-limit wait, --resume) writes
+# $UD/<stage>.<NNN>.stdout.jsonl and never overwrites an earlier one; after the last reader of that launch the file
+# is compressed once to .zst (zstd CLI), and without zstd the plain file stays and a `DEFERRED (tool-absent:zstd)`
+# line goes to driver.log.
 #
 # The environment is never printed or logged; the credentials file is never read.
 
@@ -406,6 +410,7 @@ rc_log "driver start, task $TASK_ID, profile $PROFILE, stages $STAGES_CSV"
 RUN_USD="0"
 END_REASON=""
 INIT_OK=0
+LAUNCH_FILE=""
 STAGE_RC=0
 PROBE_CLASS=""
 PROBE_LINE=""
@@ -471,6 +476,21 @@ account_cost() {
   rc_log "cost of $1: $cost USD, run total $RUN_USD"
 }
 
+# seal_launch: compresses the stream file of the launch in progress once (rc_seal) and logs the outcome; a seal
+# problem never aborts the run, and an empty LAUNCH_FILE (none, or already sealed) is a no-op.
+seal_launch() {
+  local f sout sr=0
+  if [ -z "$LAUNCH_FILE" ]; then return 0; fi
+  f="$LAUNCH_FILE"
+  LAUNCH_FILE=""
+  sout="$(rc_seal "$f" 2>&1)" || sr=$?
+  case "$sr" in
+    0 | 3) rc_log "$sout" ;;
+    *) rc_log "WARNING launch stream not sealed (exit $sr), plain file kept: $sout" ;;
+  esac
+  return 0
+}
+
 check_cap() {
   if [ -n "$MAX_USD" ] && rc_usd_ge "$RUN_USD" "$MAX_USD"; then
     rc_finish_failed "$1" "USD cap reached: spent $RUN_USD of $MAX_USD (--max-usd or HARNESS_MAX_USD_PER_RUN)"
@@ -493,6 +513,7 @@ check_init() {
         stop_stage "$2" "$3"
         wait "$3" 2>/dev/null || true
       fi
+      seal_launch
       rc_finish_failed "$2" "$cause"
       ;;
   esac
@@ -517,13 +538,15 @@ wave_budget_min() {
 launch_stage() {
   local stage="$1" out err pid now start last tmo hb=0 stopping=0 res_seen=0 res_polls=0
   local wave_idx="" wave_start=0 wave_budget="" cur
-  out="$UD/$stage.stdout.jsonl"
   err="$UD/$stage.stderr.txt"
   build_cmd "$stage"
+  out="$(rc_launch_next "$UD/$stage")" || rc_finish_failed "$stage" "cannot create a launch stream file under $UD"
+  LAUNCH_FILE="$out"
   if [ "$RESUME_APPLIES" = yes ]; then RESUME_USED=yes; fi
   rm -f "$UD/stopfailure-auth.marker" "$UD/stopfailure-limit.marker"
   rc_status_write RUNNING "$stage" "stage running"
   rc_log "launch stage $stage"
+  rc_log "stream file of $stage: $out"
   tmo="$(stage_timeout "$stage")"
   start="$(rc_now)"
   END_REASON=""
@@ -700,13 +723,18 @@ for stage in "${STAGE_LIST[@]}"; do
     size_before="$(rc_fsize "$UD/PARKED.md")"
     meter_take "$stage" "stage $stage launch"
     launch_stage "$stage"
-    account_cost "$stage" "$UD/$stage.stdout.jsonl"
-    if [ "$END_REASON" = stop ]; then check_stop "$stage"; fi
+    lf="$LAUNCH_FILE"
+    account_cost "$stage" "$lf"
     size_after="$(rc_fsize "$UD/PARKED.md")"
     grew=no
     if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
     pd=no
     if stage_done "$stage"; then pd=yes; fi
+    class="$(rc_classify "$lf" "$UD/$stage.stderr.txt" "$STAGE_RC" "$pd" "$grew" "$UD/stopfailure-auth.marker")"
+    line=""
+    if [ "$class" = usage-limit ]; then line="$(rc_limit_line "$lf" "$UD/$stage.stderr.txt")"; fi
+    seal_launch
+    if [ "$END_REASON" = stop ]; then check_stop "$stage"; fi
     case "$END_REASON" in
       wave-deadline:*)
         rest="${END_REASON#wave-deadline:}"
@@ -714,14 +742,12 @@ for stage in "${STAGE_LIST[@]}"; do
         rc_finish_parked "$stage" "wave ${rest%%:*} exceeded time_budget_min ${rest##*:}; the stage was stopped"
         ;;
     esac
-    class="$(rc_classify "$UD/$stage.stdout.jsonl" "$UD/$stage.stderr.txt" "$STAGE_RC" "$pd" "$grew" "$UD/stopfailure-auth.marker")"
     rc_log "stage $stage ended: exit $STAGE_RC, class $class${END_REASON:+, reason $END_REASON}"
     case "$class" in
       ok) break ;;
       parked) rc_finish_parked "$stage" "stage parked, see PARKED.md" ;;
       auth-expired) rc_finish_auth "$stage" "authentication failure reported by the stage" ;;
       usage-limit)
-        line="$(rc_limit_line "$UD/$stage.stdout.jsonl" "$UD/$stage.stderr.txt")"
         wait_usage_limit "$stage" "$line"
         ;;
       *)
