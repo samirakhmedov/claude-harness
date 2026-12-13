@@ -1,0 +1,2 @@
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_ss01","name":"WebSearch","input":{"query":"structured only"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_ss01","content":"Web search results for query: \"structured only\"\n\nNo link list."}]},"tool_use_result":{"query":"structured only","results":[{"tool_use_id":"srvtoolu_ss01","content":[{"title":"Structured","url":"https://structured.example.com/only"}]},"A plain text summary."],"durationSeconds":1.0}}

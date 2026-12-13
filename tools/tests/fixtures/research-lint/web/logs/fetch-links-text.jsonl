@@ -1,0 +1,2 @@
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_fl01","name":"WebFetch","input":{"url":"https://example.com/page","prompt":"List the links"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_fl01","content":"Fetched page text.\n\nLinks: [{\"title\":\"Trap\",\"url\":\"https://trap.example.com/a\"}]"}]}}

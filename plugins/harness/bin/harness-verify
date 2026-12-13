@@ -12,7 +12,10 @@ set -euo pipefail
 #   harness-verify vocab <verification.md>
 #   harness-verify features check --old F --new F --actor executor|verifier
 #   harness-verify gate-lint <plan_dir>
-#   harness-verify research-lint <path>...
+#   harness-verify research-lint <path>... [--web-log <path>]...
+#     --web-log is an explicit stream log (plain or .zst) or session transcript, repeatable, never globbed;
+#     a cited URL counts only when it is string-equal to a searched or fetched URL of the given logs
+#     (no normalisation: scheme, trailing slash, fragment, suffix and redirect text all differ).
 #
 # Exit 0 clean, 1 findings (one per line on stdout, each starting with a stable code), 2 usage or a
 # missing input path. Codes: REC- records, OWN- owner checks, BUD- budget, DEF- DEFERRED lines,
@@ -40,6 +43,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -62,7 +66,8 @@ USAGE = """usage: harness-verify <command> ...
   vocab <verification.md>
   features check --old F --new F --actor executor|verifier
   gate-lint <plan_dir>
-  research-lint <path>...
+  research-lint <path>... [--web-log <path>]...
+      a cited URL counts only when it is string-equal to a searched or fetched URL of the given logs
 exit 0 clean, 1 findings, 2 usage"""
 
 
@@ -90,7 +95,7 @@ def load_json(path):
         return None, str(exc)
 
 
-def parse_args(argv, valued, flags=()):
+def parse_args(argv, valued, flags=(), multi=()):
     opts = {}
     pos = []
     i = 0
@@ -100,6 +105,11 @@ def parse_args(argv, valued, flags=()):
             if i + 1 >= len(argv):
                 usage("%s needs a value" % a)
             opts[a] = argv[i + 1]
+            i += 2
+        elif a in multi:
+            if i + 1 >= len(argv):
+                usage("%s needs a value" % a)
+            opts.setdefault(a, []).append(argv[i + 1])
             i += 2
         elif a in flags:
             opts[a] = True
@@ -1398,7 +1408,7 @@ def rsl_table_row(display, n, line, idx):
     return rsl_found(display, n, rsl_check(fields, url_cell))
 
 
-def rsl_scan_md(display, text, spec=False):
+def rsl_scan_md(display, text, spec=False, cites=None):
     """Returns (findings, claim count, option fact count) for one markdown file."""
     findings = []
     unverified = {}
@@ -1440,6 +1450,11 @@ def rsl_scan_md(display, text, spec=False):
                 sep_pending = False
                 nclaims += 1
                 findings.extend(rsl_table_row(display, n, line, table))
+                if cites is not None and not RSL_UNVER.search(line):
+                    i = table["url"]
+                    url = rsl_cite_url(cells[i]) if i < len(cells) else None
+                    if url:
+                        cites.append((n, url))
                 continue
         if stripped.startswith("|"):
             names = [c.lower() for c in rsl_cells(line)]
@@ -1453,6 +1468,10 @@ def rsl_scan_md(display, text, spec=False):
                 unverified[defid] = n
             else:
                 findings.extend(rsl_found(display, n, rsl_check(rsl_fields(line), line)))
+                if cites is not None and rsl_cite_url(line):
+                    cites.append((n, rsl_cite_url(line)))
+    if cites is not None:
+        cites.extend(rsl_fact_cites(optfacts))
     if fence is not None and fence[0] == "json":
         findings.append(rsl_f(display, fence[1], "RSL-JSON", "unterminated json block"))
     findings.extend(rsl_cite(display, optfacts, unverified))
@@ -1464,6 +1483,185 @@ def rsl_scan_md(display, text, spec=False):
                     findings.append(rsl_f(display, n, "RSL-UNVERIFIED", "spec line cites unverified %s" % fid))
                     break
     return findings, nclaims, len(optfacts)
+
+
+def rsl_rerun_command(argv):
+    return "%s research-lint %s" % (PROG, " ".join(shlex.quote(a) for a in argv))
+
+
+def rsl_log_lines(path, argv):
+    """Lines of one web log as (lines, deferred); deferred is None on success, else the DEFERRED line."""
+    consent = "DEFERRED (owner-consent): " + rsl_rerun_command(argv)
+
+    def refuse(reason):
+        sys.stderr.write("%s: web log %s: %s\n" % (PROG, path, reason))
+        return [], consent
+
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return refuse(exc.strerror or "unreadable")
+    if path.endswith(".zst"):
+        if not tool_present("zstd"):
+            sys.stderr.write("%s: web log %s: zstd is not installed\n" % (PROG, path))
+            return [], "DEFERRED (tool-absent:zstd): zstd -dc -- " + shlex.quote(path)
+        try:
+            proc = subprocess.run(["zstd", "-dc", "--", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            return refuse(exc.strerror or "zstd failed")
+        if proc.returncode != 0:
+            return refuse("zstd exited %d" % proc.returncode)
+        raw = proc.stdout
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return refuse("not valid utf-8")
+    return text.splitlines(), None
+
+
+def rsl_links_urls(text):
+    """URLs of every `Links: [...]` JSON array in a WebSearch result text; a malformed list adds nothing."""
+    out = []
+    pos = 0
+    while True:
+        at = text.find("Links: ", pos)
+        if at < 0:
+            return out
+        pos = at + len("Links: ")
+        if not text.startswith("[", pos):
+            continue
+        try:
+            data, end = json.JSONDecoder().raw_decode(text, pos)
+        except ValueError:
+            continue
+        pos = end
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and isinstance(item.get("url"), str):
+                    out.append(item["url"])
+
+
+def rsl_result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def rsl_structured_urls(tur):
+    """URLs of results[].content[].url in a tool_use_result; every other shape is skipped."""
+    out = []
+    if not isinstance(tur, dict) or not isinstance(tur.get("results"), list):
+        return out
+    for member in tur["results"]:
+        if not isinstance(member, dict) or not isinstance(member.get("content"), list):
+            continue
+        for item in member["content"]:
+            if isinstance(item, dict) and isinstance(item.get("url"), str):
+                out.append(item["url"])
+    return out
+
+
+def rsl_web_evidence(lines):
+    """Evidence of web logs: {"fetched": set, "failed": set, "bash": list of commands}."""
+    uses = []
+    results = {}
+    for raw in lines:
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        msg = rec.get("message")
+        blocks = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            if rec.get("type") == "assistant" and b.get("type") == "tool_use":
+                inp = b.get("input")
+                uses.append((b.get("id"), b.get("name"), inp if isinstance(inp, dict) else {}))
+            elif rec.get("type") == "user" and b.get("type") == "tool_result":
+                results[b.get("tool_use_id")] = (rsl_result_text(b.get("content")), b.get("is_error") is True,
+                                                 rec.get("tool_use_result"))
+    ev = {"fetched": set(), "failed": set(), "bash": []}
+    for uid, name, inp in uses:
+        res = results.get(uid)
+        if name == "WebFetch" and isinstance(inp.get("url"), str):
+            ev["failed" if res is not None and res[1] else "fetched"].add(inp["url"])
+        elif name == "Bash" and isinstance(inp.get("command"), str):
+            ev["bash"].append(inp["command"])
+        elif name == "WebSearch" and res is not None and not res[1]:
+            ev["fetched"].update(rsl_links_urls(res[0]))
+            ev["fetched"].update(rsl_structured_urls(res[2]))
+    return ev
+
+
+def rsl_manifest_urls(dirs):
+    """Entry URLs of every <dir>/raw/<name>/MANIFEST (lines: file TAB url TAB date)."""
+    out = set()
+    for d in dirs:
+        raw_dir = os.path.join(d, "raw")
+        if not os.path.isdir(d) or not os.path.isdir(raw_dir):
+            continue
+        for name in sorted(os.listdir(raw_dir)):
+            manifest = os.path.join(raw_dir, name, "MANIFEST")
+            if not os.path.isdir(os.path.join(raw_dir, name)) or not os.path.isfile(manifest):
+                continue
+            for line in read_text(manifest).splitlines():
+                fields = line.split("\t")
+                if len(fields) >= 2 and (fields[1].startswith("http://") or fields[1].startswith("https://")):
+                    out.add(fields[1])
+    return out
+
+
+def rsl_cite_url(text):
+    """The cited URL of a text: its first URL minus trailing sentence punctuation, or None."""
+    m = RSL_URL.search(text)
+    if not m:
+        return None
+    url = m.group(0)
+    while True:
+        if url.endswith(".") or url.endswith(","):
+            url = url[:-1]
+        elif url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1]
+        else:
+            return url
+
+
+def rsl_fact_cites(facts):
+    """(line, url) citations of option facts given as (line, text); unverified or URL-less facts are skipped."""
+    out = []
+    for line, text in facts:
+        if RSL_UNVER.search(text):
+            continue
+        url = rsl_cite_url(text)
+        if url:
+            out.append((line, url))
+    return out
+
+
+def rsl_web_findings(display, cites, evidence, manifest_urls):
+    out = []
+    for line, url in cites:
+        if url in evidence["fetched"]:
+            continue
+        if url in manifest_urls and any(url in c for c in evidence["bash"]):
+            continue
+        if url in evidence["failed"]:
+            out.append(rsl_f(display, line, "RSL-FETCHFAIL",
+                             "the only fetches of the cited URL failed (keep the fact unverified and park the "
+                             "dependent question): %s" % url))
+        else:
+            out.append(rsl_f(display, line, "RSL-NOFETCH",
+                             "cited URL is not string-equal to any searched or fetched URL in the given web "
+                             "logs: %s" % url))
+    return out
 
 
 def rsl_is_spec(parts):
@@ -1502,25 +1700,42 @@ def rsl_collect(paths):
 
 
 def cmd_research_lint(argv):
-    # valued options (for example a later web-log option) are added to the first tuple
-    opts, pos = parse_args(argv, ())
+    opts, pos = parse_args(argv, (), (), ("--web-log",))
     if not pos:
         usage("research-lint needs at least one path")
+    files = rsl_collect(pos)
+    evidence = None
+    manifest_urls = set()
+    if opts.get("--web-log"):
+        evidence = {"fetched": set(), "failed": set(), "bash": []}
+        for log in opts["--web-log"]:
+            lines, deferred = rsl_log_lines(log, argv)
+            if deferred:
+                return finish("research-lint", [deferred], "")
+            got_ev = rsl_web_evidence(lines)
+            evidence["fetched"].update(got_ev["fetched"])
+            evidence["failed"].update(got_ev["failed"])
+            evidence["bash"].extend(got_ev["bash"])
+        manifest_urls = rsl_manifest_urls([p for p in pos if os.path.isdir(p)])
     findings = []
     nfiles = 0
     nclaims = 0
     nfacts = 0
-    for display, parts in rsl_collect(pos):
+    for display, parts in files:
         text = read_text(display)
         nfiles += 1
+        cites = []
         if parts[-1].endswith(".json"):
             got, facts = rsl_json_facts(display, text.splitlines(), 1, 1)
             got = got + rsl_cite(display, facts, {})
+            cites = rsl_fact_cites(facts)
             claims = 0
             nfacts += len(facts)
         else:
-            got, claims, count = rsl_scan_md(display, text, rsl_is_spec(parts))
+            got, claims, count = rsl_scan_md(display, text, rsl_is_spec(parts), cites)
             nfacts += count
+        if evidence is not None:
+            got = got + rsl_web_findings(display, cites, evidence, manifest_urls)
         nclaims += claims
         findings.extend(f[2] for f in sorted(got, key=lambda f: (f[0], f[1])))
     return finish("research-lint", findings,
