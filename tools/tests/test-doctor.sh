@@ -449,4 +449,118 @@ t_assert_exit 2 doc --discover
 # shellcheck disable=SC2015 # t__pass only increments a counter and cannot fail, so t__fail runs only when the test is false
 [ ! -e "$FX/projects/none/.tasks" ] && t__pass || t__fail "discover must not write into the fixtures"
 
+# ---- cli-pins rows, srt line and no settings written
+# mkpins <name> <json or ->: a scratch plugin root holding only the pin list ('-' writes no list file)
+mkpins() {
+  mkdir -p "$work/pr-$1/docs/templates"
+  if [ "$2" != "-" ]; then printf '%s' "$2" >"$work/pr-$1/docs/templates/cli-pins.json"; fi
+}
+# mkbin <dir> <name> <body>: an executable stand-in written into its own directory
+mkbin() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\n%s\n' "$3" >"$1/$2"
+  chmod +x "$1/$2"
+}
+# pcheck <env assignments only>: runs check; PINS_ROOT (empty means the shipped list) is the only way to pass a plugin root
+PINS_ROOT=
+PINS_RC=0
+PINS_OUT=
+pcheck() {
+  PINS_RC=0
+  PINS_OUT="$(docx "$@" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/pins-data" ${PINS_ROOT:+--plugin-root "$PINS_ROOT"} 2>&1)" || PINS_RC=$?
+}
+mkbin "$work/codexbin" codex 'echo "0.9.9 (Codex)"'
+mkbin "$work/srtbin" srt 'exit 0'
+pins_list="docs/templates/cli-pins.json"
+codex_gone='DEFERRED (tool-absent:codex): harness-doctor check'
+
+# listed claude on the shipped list
+PINS_ROOT=
+pcheck FAKE_CLAUDE_VERSION=2.1.346
+t_assert_contains "$PINS_OUT" "OK cli-pins: claude 2.1.346 (Claude Code) is in the pinned list" "listed claude gives an OK row"
+t_assert_not_contains "$PINS_OUT" "WARN cli-pins: claude" "listed claude gives no WARN row"
+t_assert_eq 0 "$PINS_RC" "listed claude exits 0"
+
+# unlisted claude on the shipped list
+for v in 2.1.322 2.1.200; do
+  PINS_ROOT=
+  pcheck FAKE_CLAUDE_VERSION="$v"
+  t_assert_contains "$PINS_OUT" "WARN cli-pins: claude $v (Claude Code) is not in the pinned list" "unlisted claude $v gives a WARN row"
+  t_assert_contains "$PINS_OUT" "$pins_list" "unlisted claude $v names the list"
+  t_assert_not_contains "$PINS_OUT" "OK cli-pins: claude" "unlisted claude $v gives no OK row"
+  t_assert_eq 0 "$PINS_RC" "unlisted claude $v exits 0"
+done
+
+# codex absent, present and unlisted, present and listed
+PINS_ROOT=
+pcheck PATH="$fakebin:$minbin"
+t_assert_contains "$PINS_OUT" "$codex_gone" "codex absent gives the DEFERRED line"
+t_assert_not_contains "$PINS_OUT" "cli-pins: codex" "codex absent gives no codex row"
+t_assert_eq 0 "$PINS_RC" "codex absent exits 0"
+pcheck PATH="$work/codexbin:$fakebin:$minbin"
+t_assert_contains "$PINS_OUT" "WARN cli-pins: codex 0.9.9 (Codex) is not in the pinned list" "unlisted codex gives a WARN row"
+t_assert_not_contains "$PINS_OUT" "$codex_gone" "codex present gives no DEFERRED line"
+t_assert_eq 0 "$PINS_RC" "unlisted codex exits 0"
+mkpins both '{"schema":1,"pins":[{"cli":"Claude Code","versions":["2.1.346"]},{"cli":"Codex","versions":["0.9.9"]}]}'
+PINS_ROOT="$work/pr-both"
+pcheck FAKE_CLAUDE_VERSION=2.1.346 PATH="$work/codexbin:$fakebin:$minbin"
+t_assert_contains "$PINS_OUT" "OK cli-pins: codex 0.9.9 (Codex) is in the pinned list" "listed codex gives an OK row"
+t_assert_contains "$PINS_OUT" "OK cli-pins: claude 2.1.346 (Claude Code) is in the pinned list" "listed claude beside codex gives an OK row"
+t_assert_eq 0 "$PINS_RC" "listed codex exits 0"
+
+# claude absent
+PINS_ROOT=
+pcheck PATH="$minbin"
+t_assert_contains "$PINS_OUT" "DEFERRED (tool-absent:claude): harness-doctor check" "claude absent gives the DEFERRED line"
+t_assert_not_contains "$PINS_OUT" "OK cli-pins" "claude absent gives no OK row"
+t_assert_eq 0 "$PINS_RC" "claude absent exits 0"
+
+# unusable pin list: empty file, malformed file, missing file
+mkpins empty ''
+mkpins broken '{'
+mkpins missing -
+for n in empty broken missing; do
+  PINS_ROOT="$work/pr-$n"
+  pcheck
+  t_assert_contains "$PINS_OUT" "WARN cli-pins: claude pin list unusable" "unusable list ($n) gives a WARN row"
+  t_assert_contains "$PINS_OUT" "$pins_list" "unusable list ($n) names the list"
+  t_assert_contains "$PINS_OUT" "cannot read pin list" "unusable list ($n) says why"
+  t_assert_not_contains "$PINS_OUT" "OK cli-pins" "unusable list ($n) gives no OK row"
+  t_assert_eq 0 "$PINS_RC" "unusable list ($n) exits 0"
+done
+
+# python3 absent: one DEFERRED line with the command, no OK row, and the run does not exit clean
+PINS_ROOT=
+pcheck PATH="$nopy:$fakebin"
+t_assert_contains "$PINS_OUT" "DEFERRED (tool-absent:python3): python3 -I -c" "python3 absent gives the cli-pins DEFERRED line"
+t_assert_contains "$PINS_OUT" "# cli-pins" "python3 absent line is tagged for cli-pins"
+t_assert_not_contains "$PINS_OUT" "OK cli-pins" "python3 absent gives no OK cli-pins row"
+if [ "$PINS_RC" -ne 0 ]; then t__pass; else t__fail "python3 absent must not exit clean with the cli-pins DEFERRED line"; fi
+
+# srt present and absent
+PINS_ROOT=
+pcheck PATH="$work/srtbin:$fakebin:$minbin"
+t_assert_contains "$PINS_OUT" "OK srt: $work/srtbin/srt" "srt present gives an OK line with the path"
+t_assert_eq 0 "$PINS_RC" "srt present exits 0"
+pcheck PATH="$fakebin:$minbin"
+t_assert_contains "$PINS_OUT" "DEFERRED (tool-absent:srt): command -v srt" "srt absent gives the DEFERRED line"
+t_assert_not_contains "$PINS_OUT" "OK srt" "srt absent gives no OK line"
+t_assert_eq 0 "$PINS_RC" "srt absent exits 0"
+
+# check writes no settings file: a seeded scratch file stays as it was, an empty HOME stays empty
+PINS_ROOT=
+setpath="$work/codexbin:$work/srtbin:$fakebin:$minbin"
+mkdir -p "$work/sethome/.claude" "$work/emptyhome"
+printf '%s' '{"env":{"KEEP":"1"}}' >"$work/sethome/.claude/settings.json"
+set_before="$(find "$work/sethome" -type f | sort)"
+set_content="$(cat "$work/sethome/.claude/settings.json")"
+pcheck HOME="$work/sethome" PATH="$setpath"
+t_assert_eq "$set_content" "$(cat "$work/sethome/.claude/settings.json")" "check leaves a seeded settings file as it was"
+t_assert_eq "$set_before" "$(find "$work/sethome" -type f | sort)" "check adds and removes no file under a seeded HOME"
+empty_before="$(find "$work/emptyhome" | sort)"
+pcheck HOME="$work/emptyhome" PATH="$setpath"
+t_assert_eq "$empty_before" "$(find "$work/emptyhome" | sort)" "check adds nothing under an empty HOME"
+t_assert_eq "" "$(find "$work/emptyhome" -name 'settings*')" "check writes no settings file under an empty HOME"
+if [ ! -e "$work/emptyhome/.claude" ]; then t__pass; else t__fail "no .claude directory appears under an empty HOME"; fi
+
 t_summary
