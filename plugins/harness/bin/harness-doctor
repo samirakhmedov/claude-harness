@@ -309,11 +309,160 @@ srt_row() {
   return 0
 }
 
+IFS= read -r -d '' STREAM_PY <<'PY' || true
+import os
+import sys
+
+root = sys.argv[1]
+real_root = os.path.realpath(root)
+
+
+def esc(text):
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def listing(path):
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
+cands = []
+for name in listing(os.path.join(root, ".night")):
+    path = os.path.join(root, ".night", name)
+    if os.path.isdir(path) or os.path.islink(path):
+        cands.append(".night/" + name)
+for name in listing(os.path.join(root, ".tasks")):
+    rel = ".tasks/" + name + "/execution/unattended"
+    if os.path.lexists(os.path.join(root, rel)):
+        cands.append(rel)
+cands.sort()
+
+
+# Allocated size: lstat only, no file is opened. Hard links count once per name
+# and symlinks inside a directory are not followed.
+def measure(top):
+    size = 0
+    files = 0
+    stack = [top]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            if cur == top:
+                return None
+            continue
+        try:
+            with it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            size += entry.stat(follow_symlinks=False).st_blocks * 512
+                            files += 1
+                    except OSError:
+                        continue
+        except OSError:
+            if cur == top:
+                return None
+    return size, files
+
+
+sum_bytes = 0
+sum_dirs = 0
+for rel in cands:
+    real = os.path.realpath(os.path.join(root, rel))
+    try:
+        inside = os.path.commonpath([real_root, real]) == real_root
+    except ValueError:
+        inside = False
+    if not inside:
+        print("skip\t%s\toutside\t%s" % (esc(rel), esc(real)))
+        continue
+    if not os.path.isdir(real):
+        print("skip\t%s\tunreadable\t-" % esc(rel))
+        continue
+    got = measure(real)
+    if got is None:
+        print("skip\t%s\tunreadable\t-" % esc(rel))
+        continue
+    sum_bytes += got[0]
+    sum_dirs += 1
+    print("ok\t%s\t%d\t%d" % (esc(rel), got[0], got[1]))
+print("total\t%d\t%d" % (sum_bytes, sum_dirs))
+PY
+
+# stream_logs_rows: prints stream-logs rows; measures allocated size without opening files, removes nothing and never changes the exit code.
+stream_logs_rows() {
+  local root out kind a b c seen total_bytes total_dirs
+  if ! h_have python3; then
+    deferred_line tool-absent:python3 "harness-doctor check  # stream-logs"
+    return 0
+  fi
+  root="$project_root"
+  if [ -z "$root" ]; then
+    if ! root="$("$SELF_ROOT/bin/harness-root" --cwd "$PWD" 2>/dev/null)" || [ -z "$root" ]; then
+      row WARN stream-logs "project root cannot be resolved (harness-root --cwd $PWD failed); skipped"
+      return 0
+    fi
+  fi
+  if [ ! -d "$root" ]; then
+    row WARN stream-logs "project root $root is not a directory; skipped"
+    return 0
+  fi
+  if ! out="$(python3 -I -c "$STREAM_PY" "$root" 2>/dev/null)"; then
+    row WARN stream-logs "stream log sizes cannot be measured; skipped"
+    return 0
+  fi
+  seen=0
+  total_bytes=0
+  total_dirs=0
+  while IFS=$'\t' read -r kind a b c; do
+    case "$kind" in
+      ok)
+        seen=1
+        row OK stream-logs "$a: $b bytes allocated ($c files)"
+        ;;
+      skip)
+        seen=1
+        if [ "$b" = outside ]; then
+          row WARN stream-logs "$a resolves to $c outside the project root; skipped, size not counted"
+        else
+          row WARN stream-logs "$a is not a readable directory; skipped, size not counted"
+        fi
+        ;;
+      total)
+        total_bytes="$a"
+        total_dirs="$b"
+        ;;
+    esac
+  done <<EOF
+$out
+EOF
+  if [ "$seen" = 0 ]; then
+    row OK stream-logs "none found under $root"
+  else
+    row OK stream-logs "total $total_bytes bytes allocated in $total_dirs directories"
+  fi
+  return 0
+}
+
 cmd_check() {
   local fails=0 line name rest present path ver req key val counts usable unusable total file why old_home data_now
   disk_free_row || fails=$((fails + 1))
   cli_pins_rows
   srt_row
+  stream_logs_rows
   measure "$net"
   while IFS= read -r line; do
     name="${line%%$'\t'*}"
