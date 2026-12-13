@@ -2,7 +2,7 @@
 # harness-doctor: measures the host, selects the runtime profile and owns the capability file.
 set -euo pipefail
 # Usage: harness-doctor <mode> [options]
-#   check                  read-only OK/WARN/FAIL rows; exit 1 when a row FAILs
+#   check                  read-only OK/WARN/FAIL rows and DEFERRED lines; exit 1 when a row FAILs
 #   write                  measure and write host-capabilities.json atomically; prints its path
 #   --json                 print the capability file (with --require: only when it is valid)
 #   --profile              print host or sbx
@@ -256,9 +256,64 @@ disk_free_row() {
   return 0
 }
 
+deferred_line() { # class command
+  printf '%s\n' "DEFERRED ($1): $2"
+}
+
+# cli_pin_row <tool>: compares the first line of "<tool> --version" with the pinned list; report only.
+cli_pin_row() {
+  local tool="$1" bin raw line rc err
+  bin="$(command -v "$tool")"
+  raw="$(h_timeout 5 "$bin" --version 2>&1 </dev/null || true)"
+  line="${raw%%$'\n'*}"
+  if [ -z "$line" ]; then
+    row WARN cli-pins "$tool version line is empty ($tool --version)"
+    return 0
+  fi
+  rc=0
+  err="$(cap_cli_pinned "$plugin_root" "$line" 2>&1)" || rc=$?
+  case "$rc" in
+    0) row OK cli-pins "$tool $line is in the pinned list" ;;
+    1) row WARN cli-pins "$tool $line is not in the pinned list $plugin_root/docs/templates/cli-pins.json; holding or updating the version is an owner act and nothing was changed" ;;
+    *) row WARN cli-pins "$tool pin list unusable (${err%%$'\n'*})" ;;
+  esac
+  return 0
+}
+
+# cli_pins_rows: cli-pins rows for claude and, only when present, codex; never changes the exit code.
+cli_pins_rows() {
+  if ! h_have python3; then
+    printf '%s\n' "DEFERRED (tool-absent:python3): python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' $plugin_root/docs/templates/cli-pins.json  # cli-pins"
+    return 0
+  fi
+  if h_have claude; then
+    cli_pin_row claude
+  else
+    deferred_line tool-absent:claude "harness-doctor check"
+  fi
+  if h_have codex; then
+    cli_pin_row codex
+  else
+    deferred_line tool-absent:codex "harness-doctor check"
+  fi
+  return 0
+}
+
+# srt_row: the sandbox runtime line for the unattended launch.
+srt_row() {
+  if h_have srt; then
+    row OK srt "$(command -v srt) (sandbox runtime for the unattended launch)"
+  else
+    deferred_line tool-absent:srt "command -v srt  # srt on PATH; install @anthropic-ai/sandbox-runtime (owner action)"
+  fi
+  return 0
+}
+
 cmd_check() {
   local fails=0 line name rest present path ver req key val counts usable unusable total file why old_home data_now
   disk_free_row || fails=$((fails + 1))
+  cli_pins_rows
+  srt_row
   measure "$net"
   while IFS= read -r line; do
     name="${line%%$'\t'*}"
