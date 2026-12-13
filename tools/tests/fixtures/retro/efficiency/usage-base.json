@@ -1,0 +1,306 @@
+{
+  "deferred": [],
+  "labels": {},
+  "ledger_groups": [
+    {
+      "project": "proja",
+      "rows": 2,
+      "source": "spent.tsv",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-small",
+      "total": "0.400000"
+    },
+    {
+      "project": "proja",
+      "rows": 1,
+      "source": "spent.tsv",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-mid",
+      "total": "2.600000"
+    },
+    {
+      "project": "proja",
+      "rows": 1,
+      "source": "spent.tsv",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-rev",
+      "total": "0.500000"
+    },
+    {
+      "project": "proja",
+      "rows": 1,
+      "source": "spent.tsv",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-nosize",
+      "total": "0.250000"
+    },
+    {
+      "project": "proja",
+      "rows": 1,
+      "source": "usage.tsv",
+      "stage": "plan",
+      "step": "plan",
+      "task": "job-a",
+      "total": "2.000000"
+    }
+  ],
+  "models": [
+    {
+      "cache_creation_tokens": 400,
+      "cache_read_tokens": 500,
+      "cost": "2.000000",
+      "input_tokens": 150,
+      "model": "claude-sonnet-4-5",
+      "output_tokens": 40,
+      "project": "proja",
+      "stage": "plan",
+      "step": "plan",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 160,
+      "cache_read_tokens": 185,
+      "cost": "1.000000",
+      "input_tokens": 55,
+      "model": "claude-sonnet-4-5",
+      "output_tokens": 15,
+      "project": "proja",
+      "stage": "build",
+      "step": "build",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 225,
+      "cost": "0.500000",
+      "input_tokens": 25,
+      "model": "claude-sonnet-4-5",
+      "output_tokens": 8,
+      "project": "proja",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 360,
+      "cost": "1.500000",
+      "input_tokens": 40,
+      "model": "claude-opus-4-5",
+      "output_tokens": 12,
+      "project": "proja",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 90,
+      "cache_read_tokens": 0,
+      "cost": "0.400000",
+      "input_tokens": 10,
+      "model": "claude-haiku-4-5",
+      "output_tokens": 5,
+      "project": "proja",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-small"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 270,
+      "cost": "2.600000",
+      "input_tokens": 30,
+      "model": "claude-haiku-4-5",
+      "output_tokens": 9,
+      "project": "proja",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-mid"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 360,
+      "cost": "0.500000",
+      "input_tokens": 40,
+      "model": "claude-haiku-4-5",
+      "output_tokens": 10,
+      "project": "proja",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-rev"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 45,
+      "cost": "0.250000",
+      "input_tokens": 5,
+      "model": "claude-haiku-4-5",
+      "output_tokens": 2,
+      "project": "proja",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-nosize"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 90,
+      "cost": "0.100000",
+      "input_tokens": 10,
+      "model": "claude-haiku-4-5",
+      "output_tokens": 3,
+      "project": "projb",
+      "stage": "plan",
+      "step": "plan",
+      "task": "job-x"
+    }
+  ],
+  "prices": {
+    "reason": null,
+    "retrieved": "2026-12-11",
+    "source": "HARNESS_RETRO_PRICES",
+    "state": "ok",
+    "unit": "usd-per-million-tokens"
+  },
+  "projects": [],
+  "schema": 1,
+  "stages": [],
+  "steps": [
+    {
+      "cache_creation_tokens": 400,
+      "cache_read_tokens": 500,
+      "input_tokens": 150,
+      "messages": 3,
+      "model": "claude-sonnet-4-5",
+      "project": "proja",
+      "role": "plan",
+      "stage": "plan",
+      "step": "plan",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 160,
+      "cache_read_tokens": 185,
+      "input_tokens": 55,
+      "messages": 3,
+      "model": "claude-sonnet-4-5",
+      "project": "proja",
+      "role": "build",
+      "stage": "build",
+      "step": "build",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 45,
+      "input_tokens": 5,
+      "messages": 1,
+      "model": "claude-sonnet-4-5",
+      "project": "proja",
+      "role": "critique",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 90,
+      "input_tokens": 10,
+      "messages": 1,
+      "model": "claude-opus-4-5",
+      "project": "proja",
+      "role": "subagent",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 180,
+      "input_tokens": 20,
+      "messages": 1,
+      "model": "claude-sonnet-4-5",
+      "project": "proja",
+      "role": "subagent",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 270,
+      "input_tokens": 30,
+      "messages": 1,
+      "model": "claude-opus-4-5",
+      "project": "proja",
+      "role": "fl-decomposer",
+      "stage": "critique",
+      "step": "critique",
+      "task": "job-a"
+    },
+    {
+      "cache_creation_tokens": 90,
+      "cache_read_tokens": 0,
+      "input_tokens": 10,
+      "messages": 1,
+      "model": "claude-haiku-4-5",
+      "project": "proja",
+      "role": "card",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-small"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 270,
+      "input_tokens": 30,
+      "messages": 2,
+      "model": "claude-haiku-4-5",
+      "project": "proja",
+      "role": "card",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-mid"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 360,
+      "input_tokens": 40,
+      "messages": 2,
+      "model": "claude-haiku-4-5",
+      "project": "proja",
+      "role": "card",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-rev"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 45,
+      "input_tokens": 5,
+      "messages": 1,
+      "model": "claude-haiku-4-5",
+      "project": "proja",
+      "role": "card",
+      "stage": "run-card",
+      "step": "run-card",
+      "task": "b-nosize"
+    },
+    {
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 90,
+      "input_tokens": 10,
+      "messages": 1,
+      "model": "claude-haiku-4-5",
+      "project": "projb",
+      "role": "plan",
+      "stage": "plan",
+      "step": "plan",
+      "task": "job-x"
+    }
+  ],
+  "unreadable": []
+}

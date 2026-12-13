@@ -1,0 +1,4 @@
+{"type":"assistant","message":{"id":"m4","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"t5","name":"Read","input":{"file_path":"/work/a.txt"}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":90}},"parent_tool_use_id":null}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t5","content":"ok"}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"m5","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":95}},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"session_id":"sb1","modelUsage":{"claude-sonnet-4-5":{"inputTokens":15,"outputTokens":10,"cacheReadInputTokens":185,"cacheCreationInputTokens":0}}}
