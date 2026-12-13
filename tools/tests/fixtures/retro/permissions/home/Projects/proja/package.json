@@ -1,0 +1,5 @@
+{
+  "name": "fixture-a",
+  "registry": "https://registry.example.org:8443/pkg?token=CANARYQ1",
+  "schema": "https://example.com/schema.json"
+}
