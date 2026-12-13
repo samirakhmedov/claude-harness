@@ -1,0 +1,16 @@
+{
+  "status": "done",
+  "steps": {
+    "release.close": {
+      "status": "done",
+      "reason": "",
+      "stage": "release",
+      "at": "2026-01-01T11:55:00Z"
+    }
+  },
+  "merge": {
+    "from": "MERGE_FROM_SHA",
+    "to": "MERGE_TO_SHA",
+    "main": "main"
+  }
+}

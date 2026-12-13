@@ -1,0 +1,11 @@
+{
+  "status": "done",
+  "steps": {
+    "release.close": {
+      "status": "done",
+      "reason": "",
+      "stage": "release",
+      "at": "2026-01-01T11:00:00Z"
+    }
+  }
+}
