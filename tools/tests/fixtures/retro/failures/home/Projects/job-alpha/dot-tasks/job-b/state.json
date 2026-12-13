@@ -1,0 +1,11 @@
+{
+  "status": "in_progress",
+  "counters": {
+    "plan_critique_rounds": 1
+  },
+  "steps": {
+    "verify": {
+      "status": "deferred"
+    }
+  }
+}

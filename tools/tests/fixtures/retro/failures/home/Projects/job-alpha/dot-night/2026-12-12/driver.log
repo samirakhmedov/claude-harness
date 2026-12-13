@@ -1,0 +1,39 @@
+2026-12-12T01:00:00Z launch card card-one
+2026-12-12T01:00:20Z BLOCKED card-p1: preflight refused stage plan (exit 10): the capability file is missing
+2026-12-12T01:00:40Z BLOCKED card-p2: preflight refused stage build (exit 10): the capability file is stale
+2026-12-12T01:01:00Z BLOCKED card-p3: preflight refused stage build (exit 12): an earlier stage step is not recorded
+2026-12-12T01:01:20Z BLOCKED card-p4: preflight refused stage prepare (exit 1): getcwd failed CANARY-NOT-IN-OUTPUT
+2026-12-12T01:05:00Z launch card card-one
+2026-12-12T01:10:00Z cost of card card-one: 1.25 USD, run total 1.25
+2026-12-12T01:15:00Z card card-one ended: exit 1, class failed, reason stuck
+2026-12-12T01:16:00Z SMOKE card-one: RED (exit 1, log smoke-card-one.log); reverting exactly the merge aaaaaaa
+2026-12-12T01:16:10Z REVERT card-one: done, main was aaaaaaa before the revert (the merge started from bbbbbbb)
+2026-12-12T01:17:00Z FAILED card-one: the card ended without closing the task or recording a merge
+2026-12-12T01:18:00Z STOPPED card-two: a STOP file ended the card
+2026-12-12T01:19:00Z SMOKE card-two: RED (exit 1, log smoke-card-two.log); reverting exactly the merge ccccccc
+2026-12-12T01:19:10Z REVERT card-two: FAILED, the owner must revert ccccccc by hand (rollback tag: night-start-x)
+2026-12-12T01:20:00Z launch card card-two
+2026-12-12T01:22:00Z cost of card card-two: 0.50 USD, run total 1.75
+2026-12-12T01:22:30Z card card-two ended: exit 1, class failed, reason stage-timeout
+2026-12-12T01:23:00Z FAILED card-two: the card ended done but recorded no merge
+2026-12-12T01:23:30Z FAILED card-two: failed (result-linger), exit 1
+2026-12-12T01:24:00Z FAILED card-three: the merge was refused by the owner
+2026-12-12T01:30:00Z launch card card-r1
+2026-12-12T01:30:30Z card card-r1 ended: exit 0, class ok, reason result-linger
+2026-12-12T01:31:00Z launch card card-r2
+2026-12-12T01:31:30Z card card-r2 ended: exit 0, class ok, reason result-linger
+2026-12-12T01:32:00Z launch card card-r3
+2026-12-12T01:32:30Z card card-r3 ended: exit 0, class ok, reason result-linger
+2026-12-12T01:33:00Z launch card card-r4
+2026-12-12T01:33:30Z card card-r4 ended: exit 0, class ok, reason result-linger
+2026-12-12T01:34:00Z launch card card-r5
+2026-12-12T01:34:30Z card card-r5 ended: exit 1, class failed, reason result-linger
+2026-12-12T01:35:00Z launch card card-r6
+2026-12-12T01:35:30Z card card-r6 ended: exit 1, class failed, reason result-linger
+2026-12-12T01:40:00Z STOPPED card-u1: usage limit reached: the weekly limit was reached
+2026-12-12T01:41:00Z STOPPED card-u2: authentication expired
+2026-12-12T01:42:00Z BLOCKED card-q1: a blocking question went to the inbox; the run continues
+2026-12-12T01:43:00Z BLOCKED card-q2: a blocking question went to the inbox; the run continues
+2026-12-12T01:44:00Z STOP lane 1: another lane stopped the run: USD cap reached
+2026-12-12T01:44:10Z STOP lane 2: another lane stopped the run: USD cap reached
+2026-12-12T01:44:20Z STOP lane 3: another lane stopped the run: USD cap reached

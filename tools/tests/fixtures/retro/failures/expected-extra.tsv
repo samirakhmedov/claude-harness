@@ -1,0 +1,64 @@
+# Hand-derived dotted paths and values (cost rules P5, buckets P1, keys P4). A key keeps its trailing space before the tab.
+# Control lines of expected.tsv feed no class, every count unchanged.
+rejected	1
+projects	job-alpha,job-beta,plain
+# preflight
+classes.preflight-exit-10.by.plan	2
+classes.preflight-exit-10.by.build	1
+classes.preflight-exit-12.by.build	1
+classes.preflight-exit-other.by.1	1
+classes.preflight-exit-10.cost.owner_events	3
+classes.preflight-exit-12.cost.owner_events	1
+classes.preflight-exit-other.cost.owner_events	1
+# owner events and events (one per counted unit)
+classes.unregistered-agent.cost.owner_events	2
+classes.critic-cap-reached.cost.owner_events	1
+classes.critic-cap-reached.cost.rounds	3
+classes.identical-revision-loop.cost.rounds	1
+classes.plan-defect.cost.events	1
+classes.plan-defect.by.executor-log	1
+classes.replan-threshold.cost.events	13
+classes.network-host-block.cost.owner_events	3
+classes.retry-exhaustion.cost.events	1
+classes.permission-denial.count	2
+classes.permission-denial.cost.events	2
+classes.permission-denial.by.auto_mode_unchecked	1
+classes.deferred-gate.cost.events	3
+classes.deferred-gate.by.tool-absent	1
+classes.deferred-gate.by.owner-consent	1
+classes.deferred-gate.by.daemon-down	1
+classes.owner-defect-after-done.cost.owner_events	2
+classes.device-tool-contention.cost.events	1
+classes.scope-violation.cost.events	2
+classes.tests-touched-to-pass.cost.events	2
+classes.auth-expired.cost.owner_events	2
+# park-reason buckets (P1): E3 plus the 2 night lines are blocking-question; E8-E11 plus the job-c file are other
+classes.park-reason.cost.owner_events	14
+classes.park-reason.by.critic-cap	1
+classes.park-reason.by.risk-high	1
+classes.park-reason.by.blocking-question	3
+classes.park-reason.by.usage-limit-wait	1
+classes.park-reason.by.driver-failed	1
+classes.park-reason.by.auth-expired	1
+classes.park-reason.by.network	1
+classes.park-reason.by.other	5
+# cost (P5): usage-limit gap 1800 s; valid spent rows 1.25 + 0.50, the exponent row 1e2 is rejected
+classes.usage-limit-wait.cost.seconds	1800
+classes.usd-cap-stop.cost.usd	1.75
+classes.stuck-kill.cost.usd	1.25
+classes.stuck-kill.cost.seconds	600
+classes.stage-timeout.cost.usd	0.50
+classes.stage-timeout.cost.seconds	150
+classes.result-linger-kill.by.ok	4
+classes.result-linger-kill.by.failed	3
+classes.result-linger-kill.cost.usd	0
+classes.result-linger-kill.cost.seconds	180
+classes.smoke-red-merge.by.done	1
+classes.smoke-red-merge.by.failed	1
+classes.smoke-red-merge.cost.usd	1.75
+classes.smoke-red-merge.cost.seconds	600
+classes.card-failed.cost.usd	1.75
+classes.card-failed.cost.seconds	750
+classes.card-failed.by.the card ended without closing the task 	1
+classes.card-failed.by.the card ended done but recorded no merg	1
+classes.card-failed.by.other	1
