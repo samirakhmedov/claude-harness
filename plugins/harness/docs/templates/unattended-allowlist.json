@@ -42,7 +42,10 @@
     "Bash(date:*)",
     "Bash(basename:*)",
     "Bash(dirname:*)",
-    "Bash(pwd:*)"
+    "Bash(pwd:*)",
+    "Agent",
+    "Skill",
+    "TodoWrite"
   ],
   "_comment_gates": "Intentionally empty. No allow rule grants a shell, an interpreter, env, xargs or a package runner through a prefix. A gate command that no narrow rule covers is denied under dontAsk and parked with a proposed rule. HARNESS_RUN_NO_GATE_SHELL=1 stays valid and drops whatever this tier holds.",
   "gates": [],
