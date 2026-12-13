@@ -4,6 +4,16 @@ set -euo pipefail
 # Environment: STUB_FIXTURES (fixture dir), STUB_LOG (launch log), STUB_SEQ (space separated scenario per
 # launch, the last one repeats), STUB_TASK_DIR and STUB_UD (task and unattended dirs), STUB_METER_FILE
 # (counter file to sample), STUB_CLOCK_FILE and STUB_CLOCK_BASE (fake clock the scenarios may move), STUB_AUTH.
+# A scenario name may carry words joined with plus signs: <scenario>[+word]... (for example stop+child+detach).
+#   child     start a sleeping child that stays in the stub's process group
+#   detach    start a grandchild that leaves the group with a new session (python3 os.setsid)
+#   trapterm  ignore TERM in the stub (inherited by its children)
+# Pid files go under "$STUB_LOG.pids/" where <n> is the launch number: <n>.leader (content "pid=<pid> pgid=<pgid>"),
+# <n>.child (pid), <n>.detached (pid), <n>.ready (content "ready", written last).
+# Words are honoured by the scenarios hang, wave, slow, stop, ok-linger, noplugin and pluginerr. spawn_words runs
+# first in each of them, before any emitted line, so the pid files and the ready file exist before the driver reads
+# a line that makes it stop the group. trapterm only matters for the scenarios that end in exec (stop, ok-linger,
+# noplugin, pluginerr); the linger trap of hang, wave and slow replaces it. Every grandchild lasts at most 60 s.
 fx="${STUB_FIXTURES:?}"
 log="${STUB_LOG:?}"
 
@@ -46,6 +56,26 @@ for w in ${STUB_SEQ:-ok}; do
 done
 printf 'launch n=%s scenario=%s meter=%s args=%s\n' "$n" "$scenario" "$meter" "$*" >>"$log"
 
+base="${scenario%%+*}"
+words=""
+case "$scenario" in
+  *+*)
+    words="+${scenario#*+}+"
+    old_ifs="$IFS"
+    IFS=+
+    for w in ${scenario#*+}; do
+      case "$w" in
+        child | detach | trapterm) ;;
+        *)
+          echo "stub claude: unknown word $w" >&2
+          exit 99
+          ;;
+      esac
+    done
+    IFS="$old_ifs"
+    ;;
+esac
+
 mark_done() {
   local f="${STUB_TASK_DIR:?}/state.json" expr
   case "$prompt" in
@@ -56,6 +86,36 @@ mark_done() {
   esac
   jq "$expr" "$f" >"$f.tmp"
   mv "$f.tmp" "$f"
+}
+
+has_word() {
+  case "$words" in
+    *"+$1+"*) return 0 ;;
+  esac
+  return 1
+}
+
+# spawn_words: start what the words ask for and record every pid under "$log.pids"; the ready file comes last.
+spawn_words() {
+  local pids
+  if [ -z "$words" ]; then return 0; fi
+  pids="$log.pids"
+  mkdir -p "$pids"
+  if has_word trapterm; then trap '' TERM; fi
+  printf 'pid=%s pgid=%s\n' "$$" "$(ps -o pgid= -p "$$" | tr -d ' ')" >"$pids/$n.leader"
+  if has_word child; then
+    /bin/sleep 60 &
+    printf '%s\n' "$!" >"$pids/$n.child"
+  fi
+  if has_word detach; then
+    local tries=0
+    python3 -I -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); os.execv("/bin/sleep", ["/bin/sleep", "60"])' "$pids/$n.detached" &
+    while [ ! -s "$pids/$n.detached" ] && [ "$tries" -lt 100 ]; do
+      /bin/sleep 0.05
+      tries=$((tries + 1))
+    done
+  fi
+  printf 'ready\n' >"$pids/$n.ready"
 }
 
 # linger SECONDS_TO_ADD: move the fake clock, then wait; a TERM puts the clock back and ends the stub.
@@ -69,7 +129,7 @@ linger() {
   exit 143
 }
 
-case "$scenario" in
+case "$base" in
   ok)
     emit init-ok.jsonl
     emit result-ok.jsonl
@@ -77,6 +137,7 @@ case "$scenario" in
     exit 0
     ;;
   ok-linger)
+    spawn_words
     emit init-ok.jsonl
     emit result-ok.jsonl
     mark_done
@@ -114,26 +175,32 @@ case "$scenario" in
     exit 1
     ;;
   noplugin)
+    spawn_words
     emit init-no-plugin.jsonl
     exec /bin/sleep 30
     ;;
   pluginerr)
+    spawn_words
     emit init-plugin-errors.jsonl
     exec /bin/sleep 30
     ;;
   hang)
+    spawn_words
     emit init-ok.jsonl
     linger 360000
     ;;
   wave)
+    spawn_words
     emit init-ok.jsonl
     linger 2700
     ;;
   slow)
+    spawn_words
     emit init-ok.jsonl
     linger 300
     ;;
   stop)
+    spawn_words
     emit init-ok.jsonl
     : >"${STUB_UD:?}/STOP"
     exec /bin/sleep 30
