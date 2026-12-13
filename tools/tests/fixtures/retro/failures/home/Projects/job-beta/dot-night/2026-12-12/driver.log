@@ -1,0 +1,2 @@
+2026-12-12T02:00:00Z BLOCKED card-four: preflight refused stage plan (exit 10): the capability file is missing
+2026-12-12T02:01:00Z card card-four ended: exit 1, class failed, reason result-linger

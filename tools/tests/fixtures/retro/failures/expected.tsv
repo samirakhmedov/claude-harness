@@ -1,0 +1,69 @@
+# Hand-derived oracle: class, count, citation. Rows of a class are in collector order (path bytes, line), at most 5.
+# Control lines that feed no class, every count unchanged:
+#   night driver.log:12 STOPPED card-two: a STOP file ended the card (neither usage limit nor authentication expired)
+#   task driver.log:1 parked at stage plan: ... (no class)
+#   task driver.log:4 stage build kept running after its result event, terminating (no class)
+#   task driver.log:5 stage timeout of 600 seconds reached, interrupting stage build (no class)
+#   night driver.log:19 FAILED card-two: failed (result-linger), exit 1 (excluded from card-failed, no class)
+# Traps never counted: report.md, job-a scratch/p01.x, job-a execution/mutation.x, job-b state.json and decisions.md (P2), job-b fixes.md (status not done).
+preflight-exit-10	3	projects/job-alpha/.night/2026-12-12/driver.log:2
+preflight-exit-10	3	projects/job-alpha/.night/2026-12-12/driver.log:3
+preflight-exit-10	3	projects/job-beta/.night/2026-12-12/driver.log:1
+preflight-exit-12	1	projects/job-alpha/.night/2026-12-12/driver.log:4
+preflight-exit-other	1	projects/job-alpha/.night/2026-12-12/driver.log:5
+unregistered-agent	2	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:23
+unregistered-agent	2	projects/job-alpha/.tasks/job-a/handoff/handoff.md:4
+critic-cap-reached	1	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:2
+critic-cap-reached	1	projects/job-alpha/.tasks/job-a/state.json:4
+identical-revision-loop	2	projects/job-alpha/.tasks/job-a/critique/critique-round2.md:5
+identical-revision-loop	2	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:29
+plan-defect	1	projects/job-alpha/.tasks/job-a/execution/decisions.md:3
+plan-defect	1	projects/job-alpha/.tasks/job-a/execution/decisions.md:6
+plan-defect	1	projects/job-alpha/.tasks/job-a/execution/decisions.md:9
+plan-defect	1	projects/job-alpha/.tasks/job-a/execution/executor-log.md:2
+replan-threshold	2	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:32
+replan-threshold	2	projects/job-alpha/.tasks/job-b/execution/decisions.md:30
+park-reason	14	projects/job-alpha/.night/2026-12-12/driver.log:35
+park-reason	14	projects/job-alpha/.night/2026-12-12/driver.log:36
+park-reason	14	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:1
+park-reason	14	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:4
+park-reason	14	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:7
+network-host-block	3	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:14
+network-host-block	3	projects/job-alpha/.tasks/job-a/research/needs-delta.md:5
+network-host-block	3	projects/job-alpha/.tasks/job-a/research/needs-delta.md:6
+usage-limit-wait	3	projects/job-alpha/.night/2026-12-12/driver.log:33
+usage-limit-wait	3	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:2
+usage-limit-wait	3	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:3
+stuck-kill	2	projects/job-alpha/.night/2026-12-12/driver.log:8
+stuck-kill	2	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:6
+stuck-kill	2	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:7
+result-linger-kill	7	projects/job-alpha/.night/2026-12-12/driver.log:22
+result-linger-kill	7	projects/job-alpha/.night/2026-12-12/driver.log:24
+result-linger-kill	7	projects/job-alpha/.night/2026-12-12/driver.log:26
+result-linger-kill	7	projects/job-alpha/.night/2026-12-12/driver.log:28
+result-linger-kill	7	projects/job-alpha/.night/2026-12-12/driver.log:30
+stage-timeout	1	projects/job-alpha/.night/2026-12-12/driver.log:17
+retry-exhaustion	1	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:17
+retry-exhaustion	1	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:8
+smoke-red-merge	2	projects/job-alpha/.night/2026-12-12/driver.log:9
+smoke-red-merge	2	projects/job-alpha/.night/2026-12-12/driver.log:13
+permission-denial	2	projects/job-alpha/.night/2026-12-12/card-one.stdout.jsonl:4
+deferred-gate	3	projects/job-alpha/.tasks/job-a/handoff/handoff.md:3
+deferred-gate	3	projects/job-alpha/.tasks/job-a/state.json:8
+deferred-gate	3	projects/job-alpha/.tasks/job-a/verification/verification.md:3
+deferred-gate	3	projects/job-alpha/.tasks/job-a/verification/verification.md:4
+owner-defect-after-done	2	projects/job-alpha/.tasks/job-a/release/fixes.md:5
+owner-defect-after-done	2	projects/job-alpha/.tasks/job-a/release/fixes.md:6
+device-tool-contention	1	projects/job-alpha/.tasks/job-a/execution/unattended/PARKED.md:26
+scope-violation	2	projects/job-alpha/.tasks/job-a/verification/verification.md:6
+scope-violation	2	projects/job-alpha/.tasks/job-a/verification/verification.md:7
+tests-touched-to-pass	2	projects/job-alpha/.tasks/job-a/verification/verification.md:8
+tests-touched-to-pass	2	projects/job-alpha/.tasks/job-a/verification/verification.md:9
+usd-cap-stop	3	projects/job-alpha/.night/2026-12-12/driver.log:37
+usd-cap-stop	3	projects/job-alpha/.night/2026-12-12/driver.log:38
+usd-cap-stop	3	projects/job-alpha/.night/2026-12-12/driver.log:39
+auth-expired	2	projects/job-alpha/.night/2026-12-12/driver.log:34
+auth-expired	2	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:9
+card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:11
+card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:18
+card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:20

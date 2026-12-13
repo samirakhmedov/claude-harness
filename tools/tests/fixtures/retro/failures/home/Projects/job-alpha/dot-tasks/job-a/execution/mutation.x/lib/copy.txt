@@ -1,0 +1,7 @@
+# decoy copy of driver text kept as a plain text file on purpose
+report "BLOCKED $id: preflight refused stage $pf_stage (exit 10): $msg"
+report "SMOKE $id: RED (exit $rc, log smoke-$id.log); reverting exactly the merge $to"
+report "FAILED $1: $2"
+report "STOPPED $id: authentication expired"
+rc_log "card $id ended: exit $CARD_RC, class $class, reason result-linger"
+echo "gave up after 30s waiting for lock"

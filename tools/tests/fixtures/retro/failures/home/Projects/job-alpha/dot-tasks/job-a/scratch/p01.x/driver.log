@@ -1,0 +1,8 @@
+2026-12-12T03:00:00Z BLOCKED card-x: preflight refused stage plan (exit 10): decoy text
+2026-12-12T03:01:00Z card card-x ended: exit 1, class failed, reason result-linger
+2026-12-12T03:02:00Z card card-x ended: exit 1, class failed, reason stuck
+2026-12-12T03:03:00Z waiting for usage limit until 2026-12-12T09:00:00Z
+2026-12-12T03:04:00Z failed at stage build: retry budget exhausted after failed
+2026-12-12T03:05:00Z auth expired at stage build
+2026-12-12T03:06:00Z STOP lane 1: another lane stopped the run: USD cap reached
+2026-12-12T03:07:00Z harness-lock: gave up after 30s waiting for lock 'x'
