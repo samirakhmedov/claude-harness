@@ -119,8 +119,11 @@ check_cmd host 2 '/usr/bin/sudo ls'
 check_cmd host 2 'xargs -n 1 sudo rm'
 check_cmd host 2 'if true; then sudo ls; fi'
 check_cmd host 2 'bash -c "sudo ls"'
+# shellcheck disable=SC2016
 check_cmd host 2 'echo $(sudo ls)'
+# shellcheck disable=SC2016
 check_cmd host 2 'echo "$(sudo ls)"'
+# shellcheck disable=SC2016
 check_cmd host 2 'echo `sudo ls`'
 check_cmd host 2 $'cat <<EOF\n$(sudo ls)\nEOF'
 # host: text that merely contains the word is not matched
@@ -153,6 +156,7 @@ check_cmd sbx 2 'sudo -n bash profiles/sbx/provision/../../x.sh'
 check_cmd sbx 2 'sudo -n bash profiles/sbx/provision/a.py'
 check_cmd sbx 2 'sudo -n apt-get install -y x ~/.ssh/id_rsa'
 check_cmd sbx 2 'sudo -n apt-get install -y x /etc/sudoers'
+# shellcheck disable=SC2016
 check_cmd sbx 2 'sudo --preserve-env=BAD$VAR apt-get install -y jq'
 check_cmd sbx 2 'ls | sudo tee f'
 
@@ -179,6 +183,7 @@ for prof in host sbx; do
   check_cmd "$prof" 2 'echo hi && git push origin x --force'
   check_cmd "$prof" 2 'bash -c "git push -f"'
   check_cmd "$prof" 2 'env git push --force'
+  check_cmd "$prof" 2 "bash -c 'git push --force origin x'"
   check_cmd "$prof" 0 'git push origin main'
   check_cmd "$prof" 0 'git push -u origin x'
   check_cmd "$prof" 0 'git status'
@@ -192,6 +197,7 @@ done
 
 # ---- secret paths: Read and friends, both profiles
 for prof in host sbx; do
+  # shellcheck disable=SC2088
   for p in .env a/.env.local secrets/x.txt k.pem a.key x.jks .keys/a id_rsa id_rsa.pub \
     '~/.ssh/config' '~/.aws/credentials' '~/.kube/config' '~/.gnupg/x' '~/.config/gh/hosts.yml'; do
     check_path "$prof" 2 Read "$p"
@@ -200,6 +206,7 @@ for prof in host sbx; do
   check_path "$prof" 0 Read 'src/app.js'
   check_path "$prof" 0 Read 'README.md'
   check_path "$prof" 0 Read 'plugins/harness/profiles/host.md'
+  # shellcheck disable=SC2088
   check_path "$prof" 0 Read '~/.config/other/x'
   check_cmd "$prof" 2 'cat .env'
   check_cmd "$prof" 2 'head -n 3 secrets/a'

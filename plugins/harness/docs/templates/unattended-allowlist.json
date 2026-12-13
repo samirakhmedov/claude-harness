@@ -44,11 +44,8 @@
     "Bash(dirname:*)",
     "Bash(pwd:*)"
   ],
-  "_comment_gates": "BROAD TIER. A plan gate script is arbitrary shell by nature, so running it needs bash and env, which in turn let a model run any command through them. HARNESS_RUN_NO_GATE_SHELL=1 drops this tier; the deny list below still applies to either tier.",
-  "gates": [
-    "Bash(bash:*)",
-    "Bash(env:*)"
-  ],
+  "_comment_gates": "Intentionally empty. No allow rule grants a shell, an interpreter, env, xargs or a package runner through a prefix. A gate command that no narrow rule covers is denied under dontAsk and parked with a proposed rule. HARNESS_RUN_NO_GATE_SHELL=1 stays valid and drops whatever this tier holds.",
+  "gates": [],
   "deny": [
     "Bash(git push:*)",
     "Bash(git reset:*)",

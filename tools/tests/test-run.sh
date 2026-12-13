@@ -493,6 +493,9 @@ has_rule() { # <comma list> <rule>
   case ",$1," in *",$2,"*) return 0 ;; esac
   return 1
 }
+# gates tier contract (R-HOT-1 and the H1 gates-tier decision): no allowed rule grants execution through a prefix
+EXEC_RE='^Bash\((bash|sh|zsh|dash|env|xargs|eval|python[0-9.]*|node|npx)([ :*)]|$)'
+exec_hits() { grep -E "$EXEC_RE" || true; }
 mkproj perms
 XENV=(STUB_SEQ="ok ok ok")
 drive --max-usd 5
@@ -504,9 +507,12 @@ for st in task build release; do
   dn="$(rule_list --disallowedTools "$line")"
   t_assert_contains "$line" "--allowedTools " "$st launch passes --allowedTools"
   t_assert_contains "$line" "--disallowedTools " "$st launch passes --disallowedTools"
-  for r in Read Edit Write Glob Grep 'Bash(harness-state:*)' 'Bash(harness-verify:*)' 'Bash(harness-ladder:*)' 'Bash(jq:*)' 'Bash(git status:*)' 'Bash(bash:*)' 'Bash(env:*)'; do
+  for r in Read Edit Write Glob Grep 'Bash(harness-state:*)' 'Bash(harness-verify:*)' 'Bash(harness-ladder:*)' 'Bash(jq:*)' 'Bash(git status:*)'; do
     if has_rule "$al" "$r"; then t_assert_eq ok ok "$st allows $r"; else t_assert_eq "$r" "missing" "$st allows $r"; fi
   done
+  t_assert_eq "" "$(printf '%s\n' "$al" | tr ',' '\n' | exec_hits)" "$st allows no exec-prefix rule"
+  t_assert_not_contains "$al" 'Bash(bash:*)' "$st allows no bash prefix"
+  t_assert_not_contains "$al" 'Bash(env:*)' "$st allows no env prefix"
   for r in 'Bash(git push:*)' 'Bash(git reset:*)' 'Bash(git clean:*)' 'Bash(git branch -D:*)' 'Bash(git commit:*)' 'Bash(git merge:*)' 'Bash(git rebase:*)' 'Bash(rm -rf:*)' 'Bash(curl:*)' 'Bash(wget:*)' 'Bash(ssh:*)' 'Bash(scp:*)'; do
     if has_rule "$dn" "$r"; then t_assert_eq ok ok "$st denies $r"; else t_assert_eq "$r" "missing" "$st denies $r"; fi
   done
@@ -520,7 +526,8 @@ t_assert_not_contains "$al" "Bash(*" "no catch-all Bash rule"
 mkproj perms-dry
 drive --dry-run --allow-unbudgeted
 t_assert_contains "$OUT" "PLAN allowed: Read,Edit,Write,Glob,Grep,Bash(harness-state:*)" "dry run prints the allowed list"
-t_assert_contains "$OUT" "Bash(bash:*),Bash(env:*)" "dry run lists the gates tier"
+t_assert_not_contains "$OUT" 'Bash(bash:*)' "dry run does not allow the bash prefix"
+t_assert_not_contains "$OUT" 'Bash(env:*)' "dry run does not allow the env prefix"
 t_assert_contains "$OUT" "PLAN denied: Bash(git push:*),Bash(git reset:*)" "dry run prints the denied list"
 t_assert_contains "$OUT" "--allowedTools" "dry run command carries --allowedTools"
 t_assert_contains "$OUT" "PLAN add-dir: $PLR" "dry run prints the add-dir plugin root"
@@ -529,15 +536,15 @@ t_assert_contains "$OUT" "--add-dir $PLR" "dry run command carries --add-dir"
 mkproj perms-dry-nogate
 XENV=(HARNESS_RUN_NO_GATE_SHELL=1)
 drive --dry-run --allow-unbudgeted
-t_assert_not_contains "$OUT" "Bash(bash:*)" "NO_GATE_SHELL removes Bash(bash:*)"
-t_assert_not_contains "$OUT" "Bash(env:*)" "NO_GATE_SHELL removes Bash(env:*)"
+t_assert_not_contains "$OUT" "Bash(bash:*)" "NO_GATE_SHELL leaves no Bash(bash:*) rule"
+t_assert_not_contains "$OUT" "Bash(env:*)" "NO_GATE_SHELL leaves no Bash(env:*) rule"
 t_assert_contains "$OUT" "Bash(harness-state:*)" "NO_GATE_SHELL keeps the core tier"
 mkproj perms-nogate
 XENV=(STUB_SEQ="ok" HARNESS_RUN_NO_GATE_SHELL=1)
 drive --max-usd 5 --stages build
 t_assert_eq 0 "$RC" "NO_GATE_SHELL run exit"
 line="$(grep '^launch ' "$P/stub.log" | head -n 1)"
-if has_rule "$(rule_list --allowedTools "$line")" 'Bash(bash:*)'; then t_assert_eq absent present "launch without the gates tier"; else t_assert_eq ok ok "launch without the gates tier"; fi
+if has_rule "$(rule_list --allowedTools "$line")" 'Bash(bash:*)'; then t_assert_eq absent present "launch with NO_GATE_SHELL allows no bash prefix"; else t_assert_eq ok ok "launch with NO_GATE_SHELL allows no bash prefix"; fi
 t_assert_contains "$(rule_list --disallowedTools "$line")" "Bash(git push:*)" "NO_GATE_SHELL keeps the deny list"
 # HARNESS_RUN_ALLOWED_TOOLS replaces the allowed list entirely, the deny list stays
 mkproj perms-override
@@ -551,6 +558,30 @@ mkproj perms-dry-badov
 XENV=(HARNESS_RUN_ALLOWED_TOOLS="Read,,Edit")
 drive --dry-run --allow-unbudgeted
 t_assert_eq 2 "$RC" "an override with an empty entry exits 2"
+# the real template: no exec-prefix rule in any allowed tier, gates tier is an empty array
+TPL="$root/plugins/harness/docs/templates/unattended-allowlist.json"
+t_assert_eq "" "$(jq -r '.core[], .gates[]' "$TPL" | exec_hits)" "the template allows no exec-prefix rule"
+t_assert_eq true "$(jq '.gates == []' "$TPL")" "the gates tier is an empty array"
+# the scan turns red for each exec form pushed into the gates tier
+NEG="$work/neg-allowlist.json"
+for r in 'Bash(bash:*)' 'Bash(bash -c:*)' 'Bash(env:*)'; do
+  jq --arg r "$r" '.gates += [$r]' "$TPL" >"$NEG"
+  t_assert_eq "$r" "$(jq -r '.core[], .gates[]' "$NEG" | exec_hits)" "the scan reports $r pushed into gates"
+done
+# mechanism: a non-empty gates tier is allowed unless HARNESS_RUN_NO_GATE_SHELL is set
+PL5="$work/plugin-gates-fixture"
+cp -R "$PL" "$PL5"
+jq '.gates = ["Bash(harness-fixture:*)"]' "$TPL" >"$PL5/docs/templates/unattended-allowlist.json"
+RUN="$PL5/bin/harness-run"
+mkproj perms-gates-mech
+drive --dry-run --allow-unbudgeted
+t_assert_contains "$OUT" 'Bash(harness-fixture:*)' "a populated gates tier reaches the allowed list"
+mkproj perms-gates-mech-off
+XENV=(HARNESS_RUN_NO_GATE_SHELL=1)
+drive --dry-run --allow-unbudgeted
+t_assert_not_contains "$OUT" 'Bash(harness-fixture:*)' "NO_GATE_SHELL drops a populated gates tier"
+t_assert_contains "$OUT" 'Bash(harness-state:*)' "NO_GATE_SHELL keeps the core tier with a populated gates tier"
+RUN="$PL/bin/harness-run"
 # a missing or malformed template: exit 2, nothing launched
 PL3="$work/plugin-badtpl"
 cp -R "$PL" "$PL3"
