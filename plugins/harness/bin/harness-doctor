@@ -14,7 +14,7 @@ set -euo pipefail
 # Data directory: --data-dir > HARNESS_HOME > ${XDG_STATE_HOME:-$HOME/.local/state}/harness. The file is host-capabilities.json.
 # Profile: sbx iff the sandbox marker is set, SANDBOX_NAME is non-empty and uname -s is Linux, else host;
 # HARNESS_PROFILE overrides (logged). This script is the only place in the plugin that reads the marker.
-# Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE, HARNESS_FAKE_FREE_BYTES.
+# Test hooks: HARNESS_FAKE_UNAME_S, HARNESS_FAKE_NOW, HARNESS_FAKE_HOSTNAME, HARNESS_MIN_CLAUDE, HARNESS_FAKE_FREE_BYTES, HARNESS_FAKE_CODEX_WARN_BYTES.
 # Exit codes: 0 ok, 1 FAIL rows or invalid file, 2 usage, 10 capability file not usable (run /harness:setup).
 
 here="${BASH_SOURCE[0]%/*}"
@@ -193,6 +193,8 @@ cap_file_path() {
 # Free space of the volume that holds the data directory: WARN below 50 GB, FAIL below 20 GB (decimal GB).
 DISK_WARN_BYTES=50000000000
 DISK_CRIT_BYTES=20000000000
+# Size of CODEX_HOME at or above which the codex-logs row warns (decimal bytes, 1 GB = 10^9).
+CODEX_WARN_BYTES=1000000000
 IFS= read -r -d '' DISK_PY <<'PY' || true
 import os
 import shutil
@@ -457,12 +459,105 @@ EOF
   return 0
 }
 
+# codex_logs_entries <dir>: prints "<KiB><TAB><name>" for each direct sub-path of <dir>; reads sizes with du only and changes nothing.
+codex_logs_entries() {
+  local p line k
+  cd "$1" || return 0
+  for p in ./* ./.[!.]* ./..?*; do
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+      continue
+    fi
+    if ! line="$(du -sk "$p" 2>/dev/null)"; then
+      continue
+    fi
+    k="${line%%[[:space:]]*}"
+    case "$k" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    printf '%s\t%s\n' "$k" "${p#./}"
+  done
+  return 0
+}
+
+# codex_logs_row: warns when CODEX_HOME (default $HOME/.codex) is large; measures allocated blocks with du, opens no file, changes nothing and never changes the exit code.
+codex_logs_row() {
+  local threshold home out kb total entries sorted tab k name count largest whole tenth
+  if ! h_have codex; then
+    if ! h_have python3; then
+      deferred_line tool-absent:codex "harness-doctor check"
+    fi
+    return 0
+  fi
+  threshold="$CODEX_WARN_BYTES"
+  if [ -n "${HARNESS_FAKE_CODEX_WARN_BYTES:-}" ]; then
+    case "$HARNESS_FAKE_CODEX_WARN_BYTES" in
+      *[!0-9]*) die "HARNESS_FAKE_CODEX_WARN_BYTES must be an integer of at most 18 digits, got: $HARNESS_FAKE_CODEX_WARN_BYTES" ;;
+    esac
+    [ "${#HARNESS_FAKE_CODEX_WARN_BYTES}" -le 18 ] ||
+      die "HARNESS_FAKE_CODEX_WARN_BYTES must be an integer of at most 18 digits, got: $HARNESS_FAKE_CODEX_WARN_BYTES"
+    threshold="$((10#$HARNESS_FAKE_CODEX_WARN_BYTES))"
+  fi
+  home="${CODEX_HOME:-${HOME:-}/.codex}"
+  if ! h_have du; then
+    deferred_line tool-absent:du "du -sk $home  # codex-logs"
+    return 0
+  fi
+  if ! h_have sort; then
+    deferred_line tool-absent:sort "sort -k1,1nr -k2,2  # codex-logs"
+    return 0
+  fi
+  if [ ! -d "$home" ]; then
+    row WARN codex-logs "CODEX_HOME $home is not a directory; skipped"
+    return 0
+  fi
+  if ! out="$(cd "$home" && du -sk . 2>/dev/null)"; then
+    row WARN codex-logs "size of $home cannot be measured; skipped"
+    return 0
+  fi
+  kb="${out%%[[:space:]]*}"
+  case "$kb" in
+    '' | *[!0-9]*)
+      row WARN codex-logs "size of $home cannot be measured; skipped"
+      return 0
+      ;;
+  esac
+  total=$((kb * 1024))
+  if [ "$total" -lt "$threshold" ]; then
+    return 0
+  fi
+  tab=$'\t'
+  entries="$(codex_logs_entries "$home")" || entries=""
+  sorted="$(sort -t "$tab" -k1,1nr -k2,2 <<EOF
+$entries
+EOF
+)" || sorted=""
+  count=0
+  largest=""
+  while IFS=$'\t' read -r k name; do
+    [ -n "$k" ] || continue
+    [ "$count" -lt 3 ] || break
+    count=$((count + 1))
+    if [ -n "$largest" ]; then
+      largest="$largest, "
+    fi
+    largest="$largest$name $((k * 1024)) bytes"
+  done <<EOF
+$sorted
+EOF
+  [ -n "$largest" ] || largest=none
+  whole=$((total / 1000000000))
+  tenth=$(((total % 1000000000) / 100000000))
+  row WARN codex-logs "$home holds $total bytes allocated ($whole.$tenth GB); at or above $threshold bytes; largest: $largest"
+  return 0
+}
+
 cmd_check() {
   local fails=0 line name rest present path ver req key val counts usable unusable total file why old_home data_now
   disk_free_row || fails=$((fails + 1))
   cli_pins_rows
   srt_row
   stream_logs_rows
+  codex_logs_row
   measure "$net"
   while IFS= read -r line; do
     name="${line%%$'\t'*}"
