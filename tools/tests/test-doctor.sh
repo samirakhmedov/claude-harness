@@ -21,6 +21,8 @@ work="$(t_tmpdir)"
 fakehome="$work/home"
 fakebin="$work/fakebin"
 mkdir -p "$fakehome" "$fakebin"
+noproj="$work/noproject"
+mkdir -p "$noproj"
 
 mkfake() { # name body
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$fakebin/$1"
@@ -36,10 +38,11 @@ mkfake ssh 'echo "Hi user! You have successfully authenticated, but GitHub does 
 
 # docx <env assignments...> <command...>: runs with a clean harness environment, the fake HOME and the fake PATH.
 # The free-space hook is pinned to a healthy value so no case depends on the host disk; a case overrides it per call.
+# The project root is pinned to an empty scratch directory so no check call scans the real project.
 docx() {
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_HOSTNAME -u HARNESS_FAKE_UNAME_S \
-    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME HOME="$fakehome" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 "$@"
+    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME -u HARNESS_PROJECT_ROOT HOME="$fakehome" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 HARNESS_PROJECT_ROOT="$noproj" "$@"
 }
 doc() { docx "$BASH_BIN" "$DOCTOR" "$@"; }
 
@@ -562,5 +565,111 @@ pcheck HOME="$work/emptyhome" PATH="$setpath"
 t_assert_eq "$empty_before" "$(find "$work/emptyhome" | sort)" "check adds nothing under an empty HOME"
 t_assert_eq "" "$(find "$work/emptyhome" -name 'settings*')" "check writes no settings file under an empty HOME"
 if [ ! -e "$work/emptyhome/.claude" ]; then t__pass; else t__fail "no .claude directory appears under an empty HOME"; fi
+
+# ---- stream-logs rows
+# mkfile <path> <bytes>: a zero-filled file of the given size, parent directories created
+mkfile() {
+  mkdir -p "${1%/*}"
+  dd if=/dev/zero of="$1" bs="$2" count=1 2>/dev/null
+}
+# blk <files...>: allocated bytes (blocks times 512) summed over the files, never read from a literal
+blk() {
+  python3 -I -c 'import os, sys; print(sum(os.lstat(p).st_blocks * 512 for p in sys.argv[1:]))' "$@"
+}
+# sums <dir...>: the sorted checksum list of every regular file below the directories
+sums() {
+  find "$@" -type f | sort | while IFS= read -r f; do shasum -a 256 "$f"; done
+}
+# scheck <root|-> <env assignments...>: runs check; '-' passes no --project-root; sets SL_RC and SL_OUT
+SL_RC=0
+SL_OUT=
+scheck() {
+  local sl_root="$1"
+  shift
+  SL_RC=0
+  if [ "$sl_root" = "-" ]; then
+    SL_OUT="$(docx "$@" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/sl-data" 2>&1)" || SL_RC=$?
+  else
+    SL_OUT="$(docx "$@" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/sl-data" --project-root "$sl_root" 2>&1)" || SL_RC=$?
+  fi
+}
+
+slp="$work/sl/proj"
+sl_ua="$slp/.tasks/job-a/execution/unattended"
+sl_nt="$slp/.night/2026-01-01"
+mkfile "$sl_ua/stage-a.stdout.jsonl" 20000
+mkfile "$sl_ua/stage-a.stderr.txt" 1
+mkfile "$sl_ua/probe log.txt" 5000
+mkfile "$sl_ua/sub/deep.txt" 300
+mkfile "$work/sl/outside/big.bin" 200000
+mkfile "$work/sl/outside2/unattended/big.bin" 200000
+ln -s "$work/sl/outside/big.bin" "$sl_ua/link-out"
+mkfile "$sl_nt/card-x.stdout.jsonl" 5000
+mkfile "$sl_nt/card-x.stderr.txt" 1
+mkfile "$slp/.night/.DS_Store" 10
+ln -s "$work/sl/outside" "$slp/.night/2026-01-03"
+mkdir -p "$slp/.tasks/job-c"
+ln -s "$work/sl/outside2" "$slp/.tasks/job-c/execution"
+ln -s "$work/sl/missing" "$slp/.night/2026-01-04"
+
+exp_a="$(blk "$sl_ua/stage-a.stdout.jsonl" "$sl_ua/stage-a.stderr.txt" "$sl_ua/probe log.txt" "$sl_ua/sub/deep.txt")"
+exp_n="$(blk "$sl_nt/card-x.stdout.jsonl" "$sl_nt/card-x.stderr.txt")"
+exp_big="$(blk "$work/sl/outside/big.bin")"
+real_out="$(cd "$work/sl/outside" && pwd -P)"
+before_sums="$(sums "$slp/.tasks" "$slp/.night" "$work/sl/outside" "$work/sl/outside2")"
+before_tree="$(find "$slp" "$work/sl/outside" "$work/sl/outside2" | sort)"
+
+# baseline: an empty project prints the none-found row; its exit code is the reference
+scheck "$noproj"
+sl_base_rc="$SL_RC"
+t_assert_contains "$SL_OUT" "OK stream-logs: none found under $noproj" "empty project gives the none-found row"
+t_assert_not_contains "$SL_OUT" "total " "empty project gives no total row"
+
+scheck "$slp"
+t_assert_contains "$SL_OUT" "OK stream-logs: .tasks/job-a/execution/unattended: $exp_a bytes allocated (4 files)" "first stream directory row with its allocated size"
+t_assert_contains "$SL_OUT" "OK stream-logs: .night/2026-01-01: $exp_n bytes allocated (2 files)" "second stream directory row with its allocated size"
+t_assert_contains "$SL_OUT" "OK stream-logs: total $((exp_a + exp_n)) bytes allocated in 2 directories" "total counts only the two inside directories"
+t_assert_contains "$SL_OUT" "WARN stream-logs: .night/2026-01-03 resolves to $real_out outside the project root; skipped, size not counted" "symlink to an outside directory is skipped with its real path"
+t_assert_contains "$SL_OUT" "WARN stream-logs: .tasks/job-c/execution/unattended resolves to" "linked execution directory is reported"
+t_assert_contains "$SL_OUT" "WARN stream-logs: .night/2026-01-04" "dangling symlink is reported"
+t_assert_eq 3 "$(printf '%s\n' "$SL_OUT" | grep -c 'stream-logs: .*skipped')" "exactly three skipped rows"
+t_assert_not_contains "$SL_OUT" "FAIL stream-logs" "no stream-logs row is a FAIL"
+t_assert_not_contains "$SL_OUT" "none found" "found directories give no none-found row"
+if [ "$exp_a" -gt "$exp_n" ]; then t__pass; else t__fail "the larger directory must show the larger allocated size"; fi
+t_assert_not_contains "$SL_OUT" "total $((exp_a + exp_n + exp_big)) " "outside file size is not counted"
+t_assert_eq "$sl_base_rc" "$SL_RC" "stream-logs rows never change the exit code"
+
+# nothing is removed or rewritten
+t_assert_eq "$before_sums" "$(sums "$slp/.tasks" "$slp/.night" "$work/sl/outside" "$work/sl/outside2")" "checksums of every file under the fixture directories unchanged"
+t_assert_eq "$before_tree" "$(find "$slp" "$work/sl/outside" "$work/sl/outside2" | sort)" "no file, symlink or directory added or removed"
+
+# root fallback: no --project-root, the root comes from the environment
+scheck - HARNESS_PROJECT_ROOT="$slp"
+t_assert_contains "$SL_OUT" "OK stream-logs: .tasks/job-a/execution/unattended: $exp_a bytes allocated (4 files)" "root fallback measures the environment root"
+t_assert_eq "$sl_base_rc" "$SL_RC" "root fallback keeps the exit code"
+
+# unresolved root: the home directory is refused by the root resolver
+(
+  cd "$fakehome"
+  scheck - HARNESS_PROJECT_ROOT=
+  printf '%s' "$SL_RC" >"$work/sl-rc"
+  printf '%s' "$SL_OUT" >"$work/sl-out"
+)
+t_assert_contains "$(cat "$work/sl-out")" "WARN stream-logs: project root cannot be resolved" "unresolved root gives one WARN row"
+t_assert_eq "$sl_base_rc" "$(cat "$work/sl-rc")" "unresolved root keeps the exit code"
+scheck "$work/sl/not-a-dir"
+t_assert_contains "$SL_OUT" "project root $work/sl/not-a-dir is not a directory; skipped" "missing root directory is reported"
+
+# python3 absent: DEFERRED with the exact command, never an OK row
+rc=0
+out="$(docx HARNESS_FAKE_FREE_BYTES= PATH="$nopy" "$BASH_BIN" "$DOCTOR" check --data-dir "$work/sl-nopy" --project-root "$slp" 2>/dev/null)" || rc=$?
+t_assert_contains "$out" "DEFERRED (tool-absent:python3): harness-doctor check  # stream-logs" "python3 absent defers the stream-logs rows"
+t_assert_not_contains "$out" "OK stream-logs" "python3 absent gives no OK stream-logs row"
+
+# measurement failure: a python3 that fails gives one WARN row
+mkbin "$work/badpy" python3 'exit 1'
+scheck "$slp" PATH="$work/badpy:$fakebin:$minbin"
+t_assert_contains "$SL_OUT" "WARN stream-logs: stream log sizes cannot be measured; skipped" "failing python3 gives one WARN row"
+t_assert_not_contains "$SL_OUT" "OK stream-logs" "failing python3 gives no OK stream-logs row"
 
 t_summary
