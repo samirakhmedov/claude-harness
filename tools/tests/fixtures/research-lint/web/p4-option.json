@@ -1,0 +1,17 @@
+[
+  {
+    "question": "Which docs?",
+    "blocking": false,
+    "options": [
+      {
+        "label": "Docs",
+        "links": [],
+        "pros": ["tiers"],
+        "cons": ["none"],
+        "facts": [
+          "The page lists tiers. URL https://unlisted.example.com/never; retrieved 2026-01-15; version n/a; release date n/a."
+        ]
+      }
+    ]
+  }
+]

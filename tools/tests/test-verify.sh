@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for plugins/harness/bin/harness-verify: records, owner-checks, budget, budget-take, deferred-lint,
-# vocab, features check, gate-lint and research-lint. Each check is driven by a fixture of its real failure shape and
+# vocab, features check, gate-lint, research-lint and the web-log check. Each check is driven by a fixture of its real failure shape and
 # is also shown to pass on the clean shape. Absent optional artefacts never fail a close-path call.
 set -euo pipefail
 
@@ -505,5 +505,165 @@ rl_at 1 RSL-NODATE "$work/rsl-flip/line-nodate.md" 3
 printf '%s\n' '# Flip' '' 'F-1 The policy page lists three tiers. URL https://example.org/docs/policy; retrieved 2026-01-15; version n/a; release date n/a.' >"$work/rsl-flip/na.md"
 rl "$work/rsl-flip/na.md"
 t_assert_eq 0 "$RC" "flip n/a pair"
+
+# ---- web-log check (research-lint --web-log)
+FXW="$FXR/web"
+FXS="$here/fixtures/streams"
+FXL="$FXW/logs"
+
+# rlw_pass <path> <log>...: exit 0 and a PASS line with every given web log.
+rlw_pass() {
+  local path="$1" args=() lg
+  shift
+  for lg in "$@"; do args+=(--web-log "$lg"); done
+  rl "$path" "${args[@]}"
+  t_assert_eq 0 "$RC" "research-lint web-log exit for $path"
+  t_assert_contains "$OUT" "PASS research-lint: " "research-lint web-log pass line for $path"
+}
+
+# web-log: usage rule
+RC=0
+ERR="$(HOME="$rsl_home" HARNESS_HOME="$rsl_home/harness" bash "$BIN" 2>&1 1>/dev/null)" || RC=$?
+t_assert_contains "$ERR" "--web-log" "usage names --web-log"
+t_assert_contains "$ERR" "string-equal" "usage states the string-equal rule"
+t_assert_contains "$(sed -n 1,45p "$BIN")" "string-equal" "header states the string-equal rule"
+rl "$FXW/p4-not-fetched.md" --web-log
+t_assert_eq 2 "$RC" "--web-log without a value"
+
+# web-log: P4 not fetched
+rl_at 1 RSL-NOFETCH "$FXW/p4-not-fetched.md" 3 --web-log "$FXS/web-fetch.jsonl"
+rl_at 1 RSL-NOFETCH "$FXW/p4-table.md" 6 --web-log "$FXS/web-fetch.jsonl"
+t_assert_not_contains "$OUT" "p4-table.md:5:" "table header row is not a finding"
+rl_at 1 RSL-NOFETCH "$FXW/p4-option.json" 12 --web-log "$FXS/web-fetch.jsonl"
+rlw_pass "$FXW/unverified-exempt.md" "$FXS/web-fetch.jsonl"
+rlw_pass "$FXW/sentence-end.md" "$FXS/web-fetch.jsonl"
+
+# web-log: P5 subagent links
+rlw_pass "$FXW/p5-subagent-links.md" "$FXS/subagent-web.jsonl"
+rl_at 1 RSL-NOFETCH "$FXW/p5-subagent-links.md" 3 --web-log "$FXS/web-fetch.jsonl"
+
+# web-log: P6 resume
+rlw_pass "$FXW/p6-resume.md" "$FXS/resume-launch-1.jsonl" "$FXS/resume-launch-2.jsonl"
+rlw_pass "$FXW/p6-resume.md" "$FXS/resume-launch-2.jsonl" "$FXS/resume-launch-1.jsonl"
+rl_at 1 RSL-NOFETCH "$FXW/p6-resume.md" 3 --web-log "$FXS/resume-launch-2.jsonl"
+
+# web-log: P7 http
+rl_at 1 RSL-NOFETCH "$FXW/p7-http.md" 3 --web-log "$FXS/web-fetch.jsonl"
+# web-log: P7 trailing slash
+rl_at 1 RSL-NOFETCH "$FXW/p7-trailing-slash.md" 3 --web-log "$FXS/web-fetch.jsonl"
+# web-log: P7 fragment
+rl_at 1 RSL-NOFETCH "$FXW/p7-fragment.md" 3 --web-log "$FXS/web-fetch.jsonl"
+# web-log: P7 md suffix
+rl_at 1 RSL-NOFETCH "$FXW/p7-md-suffix.md" 3 --web-log "$FXS/web-fetch.jsonl"
+# web-log: P7 redirect text
+rl_at 1 RSL-NOFETCH "$FXW/p7-redirect.md" 3 --web-log "$FXL/redirect.jsonl"
+# web-log: P7 byte-equal
+rlw_pass "$FXW/p7-byte-equal.md" "$FXS/web-fetch.jsonl"
+
+# web-log: P10 fetch failed
+rl_at 1 RSL-FETCHFAIL "$FXW/p10-fetchfail.md" 15 --web-log "$FXS/web-fetch.jsonl"
+t_assert_contains "$OUT" "RSL-FETCHFAIL: $FXW/p10-fetchfail.md:16:" "status 404 shape fails with its own code"
+t_assert_not_contains "$OUT" "RSL-NOFETCH" "a failed fetch is not reported as not fetched"
+# web-log: P10 parked
+rlw_pass "$FXW/p10-parked" "$FXS/web-fetch.jsonl"
+# web-log: retry succeeded
+rlw_pass "$FXW/retry-ok.md" "$FXL/retry.jsonl"
+
+# web-log: MANIFEST curl
+rlw_pass "$FXW/manifest" "$FXL/bash-curl.jsonl"
+# web-log: MANIFEST no curl
+rl "$FXW/manifest" --web-log "$FXS/web-fetch.jsonl"
+t_assert_eq 1 "$RC" "manifest entry without a matching Bash call"
+t_assert_contains "$OUT" "RSL-NOFETCH: $FXW/manifest/01-sources.md:3:" "manifest entry without curl fails at the citing line"
+# web-log: MANIFEST malformed
+rl "$FXW/manifest-malformed" --web-log "$FXL/bash-curl.jsonl"
+t_assert_eq 1 "$RC" "manifest line without TABs is ignored"
+t_assert_contains "$OUT" "RSL-NOFETCH: $FXW/manifest-malformed/01-sources.md:3:" "malformed manifest line gives no evidence"
+
+# web-log: W1 missing
+rl "$FXW/p4-not-fetched.md" --web-log "$work/absent.jsonl"
+t_assert_eq 1 "$RC" "missing web log exits 1"
+t_assert_eq "DEFERRED (owner-consent): harness-verify research-lint $FXW/p4-not-fetched.md --web-log $work/absent.jsonl" "$OUT" "missing web log prints the re-run command"
+t_assert_not_contains "$OUT" "PASS" "missing web log never passes"
+t_assert_contains "$ERR" "$work/absent.jsonl" "missing web log is named on stderr"
+# web-log: W1 deferred-lint
+printf '%s\n' "$OUT" >"$work/w1.md"
+v deferred-lint "$work/w1.md"
+t_assert_eq 0 "$RC" "deferred-lint accepts the web-log line"
+t_assert_contains "$OUT" "PASS deferred-lint: 1 DEFERRED line(s) checked" "deferred-lint counts the web-log line"
+# web-log: W1 unreadable
+: >"$work/locked.jsonl"
+chmod 000 "$work/locked.jsonl"
+if [ -r "$work/locked.jsonl" ]; then
+  echo "skip W1 unreadable: file stays readable for this user"
+else
+  rl "$FXW/p4-not-fetched.md" --web-log "$work/locked.jsonl"
+  t_assert_eq 1 "$RC" "unreadable web log exits 1"
+  t_assert_contains "$OUT" "DEFERRED (owner-consent): " "unreadable web log prints the owner-consent line"
+fi
+chmod 600 "$work/locked.jsonl"
+# web-log: W1 directory
+rl "$FXW/p4-not-fetched.md" --web-log "$work"
+t_assert_eq 1 "$RC" "a directory as web log exits 1"
+t_assert_contains "$OUT" "DEFERRED (owner-consent): " "a directory as web log prints the owner-consent line"
+# web-log: W1 undecodable
+printf '\377\376\n' >"$work/undecodable.jsonl"
+rl "$FXW/p4-not-fetched.md" --web-log "$work/undecodable.jsonl"
+t_assert_eq 1 "$RC" "undecodable web log exits 1"
+t_assert_contains "$OUT" "DEFERRED (owner-consent): " "undecodable web log prints the owner-consent line"
+
+# web-log: zst read
+if command -v zstd >/dev/null 2>&1; then
+  cp "$FXS/web-fetch.jsonl" "$work/z.jsonl"
+  zstd -q -o "$work/z.jsonl.zst" "$work/z.jsonl"
+  rlw_pass "$FXW/p7-byte-equal.md" "$work/z.jsonl.zst"
+  rl_at 1 RSL-NOFETCH "$FXW/p4-not-fetched.md" 3 --web-log "$work/z.jsonl.zst"
+else
+  echo "DEFERRED (tool-absent:zstd): zstd -q -o <f>.zst <f>"
+  printf 'placeholder\n' >"$work/z.jsonl.zst"
+fi
+# web-log: zst corrupt
+printf 'not zstd\n' >"$work/corrupt.jsonl.zst"
+if command -v zstd >/dev/null 2>&1; then
+  rl "$FXW/p7-byte-equal.md" --web-log "$work/corrupt.jsonl.zst"
+  t_assert_eq 1 "$RC" "corrupt sealed web log exits 1"
+  t_assert_contains "$OUT" "DEFERRED (owner-consent): " "corrupt sealed web log prints the owner-consent line"
+else
+  echo "DEFERRED (tool-absent:zstd): zstd -dc -- $work/corrupt.jsonl.zst"
+fi
+# web-log: zstd absent
+minbin="$work/minbin"
+mkdir -p "$minbin"
+for t in bash python3 dirname basename cat sed tr env; do
+  src="$(command -v "$t" 2>/dev/null || true)"
+  [ -n "$src" ] || continue
+  ln -s "$src" "$minbin/$t"
+done
+hash -r
+x="$(PATH="$minbin" command -v zstd || true)"
+t_assert_eq "" "$x" "zstd is not found on the minimal PATH"
+RC=0
+OUT="$(PATH="$minbin" HOME="$rsl_home" HARNESS_HOME="$rsl_home/harness" "$(command -v bash)" "$BIN" research-lint "$FXW/p7-byte-equal.md" --web-log "$work/z.jsonl.zst" 2>/dev/null)" || RC=$?
+hash -r
+t_assert_eq 1 "$RC" "sealed web log without zstd exits 1"
+t_assert_eq "DEFERRED (tool-absent:zstd): zstd -dc -- $work/z.jsonl.zst" "$(printf '%s\n' "$OUT" | sed -n 1p)" "sealed web log without zstd prints the tool-absent line"
+
+# web-log: garbage log
+printf '%s\n' 'not json' >"$work/garbage-only.jsonl"
+{ printf '%s\n' 'not json'; cat "$FXS/web-fetch.jsonl"; } >"$work/garbage-mixed.jsonl"
+rlw_pass "$FXW/p7-byte-equal.md" "$work/garbage-mixed.jsonl"
+rl_at 1 RSL-NOFETCH "$FXW/p7-byte-equal.md" 3 --web-log "$work/garbage-only.jsonl"
+t_assert_not_contains "$OUT" "PASS" "a log without records gives no evidence"
+# web-log: no web-log unchanged
+rl "$FXW/p4-not-fetched.md"
+t_assert_eq 0 "$RC" "no web check without the option"
+t_assert_contains "$OUT" "PASS research-lint: " "no web check without the option: pass line"
+# web-log: links trap
+rl_at 1 RSL-NOFETCH "$FXW/links-in-fetch-text.md" 3 --web-log "$FXL/fetch-links-text.jsonl"
+# web-log: search results
+rlw_pass "$FXW/search-results.md" "$FXS/web-search.jsonl"
+# web-log: search structured
+rlw_pass "$FXW/search-structured.md" "$FXL/search-structured.jsonl"
+rl_at 1 RSL-NOFETCH "$FXW/search-structured.md" 3 --web-log "$FXS/web-search.jsonl"
 
 t_summary
