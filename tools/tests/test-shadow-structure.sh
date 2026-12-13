@@ -9,6 +9,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 S="$root/tools/e2e/shadow-run.sh"
@@ -33,6 +34,7 @@ for label in doctor-write-require V11-offline V11-hook-offline ledger-audit-buil
   core-without-testing-plugin core-with-testing-plugin pool-smoke-loopback parity real-driver-probes; do
   has "label $label" "$label" "$S"
 done
+# shellcheck disable=SC2016 # literal pattern
 has "conformance label pattern" 'conformance-$n' "$S"
 has "all four conformance runs" 'for n in loopback android ios web' "$S"
 has "driver run stages" '--stages task,build,release' "$S"
@@ -44,11 +46,23 @@ has "driver budget options" "--budget-file" "$S"
 has "driver budget task dir" "--budget-task-dir" "$S"
 has "driver budget key" "--budget-key p40" "$S"
 has "driver dollar cap" "--max-usd" "$S"
+# shellcheck disable=SC2016 # literal pattern
+has "the shared run helpers are sourced" '. "$P/lib/run-common.sh"' "$S"
+# shellcheck disable=SC2016 # literal pattern
+has "build denials are read per launch" 's_denials_stage "$ud/build"' "$S"
+# shellcheck disable=SC2016 # literal pattern
+has "release denials are read per launch" 's_denials_stage "$ud/release"' "$S"
+if grep -qE 'build\.stdout\.jsonl|release\.stdout\.jsonl' "$S"; then
+  t_assert_eq absent present "the single-file stage stream names are gone"
+else
+  t_assert_eq 0 0 "the single-file stage stream names are gone"
+fi
 bare='--[b]are'
 skip='dangerously-[s]kip-permissions'
 if grep -nE -- "$bare|$skip" "$S" >/dev/null; then t_assert_eq clean found "forbidden claude flag"; else t_assert_eq 0 0 "no forbidden claude flag"; fi
 
 # the live section: budget-take comes before the one direct claude invocation
+# shellcheck disable=SC2016 # literal pattern
 take="$(lineno 'budget-take "$TD" --key p40' "$S")"
 call="$(lineno 'claude --plugin-dir' "$S")"
 if [ "$take" -gt 0 ] && [ "$call" -gt "$take" ]; then t_assert_eq 0 0 "budget-take precedes the claude call"; else t_assert_eq ordered "take=$take call=$call" "budget-take precedes the claude call"; fi
@@ -65,6 +79,7 @@ has "resume labels" 'driver-run-light-resume-build' "$S"
 has "resume labels release" 'driver-run-light-resume-release' "$S"
 # the marker is written before the driver is started
 mk="$(lineno 'live_line "LIVE-RESUME-USED' "$S")"
+# shellcheck disable=SC2016 # literal pattern
 dr="$(lineno 'bash "$P/bin/harness-run" --task "$id" --stages build,release' "$S")"
 if [ "$mk" -gt 0 ] && [ "$dr" -gt "$mk" ]; then t_assert_eq 0 0 "the resume marker precedes the driver start"; else t_assert_eq ordered "mk=$mk dr=$dr" "the resume marker precedes the driver start"; fi
 t_assert_eq 1 "$(grep -cE 'unset WORKTREE TASK_DIR && export HARNESS_HOME' "$S" || true)" "the direct claude subshell unsets WORKTREE and TASK_DIR"
@@ -72,20 +87,90 @@ t_assert_eq 1 "$(grep -cE 'unset WORKTREE TASK_DIR && export HARNESS_HOME' "$S" 
 helpers="$work/helpers.sh"
 awk '/^s_(init|result|cost|tool_uses)\(\)/' "$S" >"$helpers"
 : >"$work/empty.jsonl"
+# shellcheck source=/dev/null
 t_assert_eq "" "$(. "$helpers"; s_result "$work/empty.jsonl")" "no result event on an empty stream"
+# shellcheck source=/dev/null
 t_assert_eq 0 "$(. "$helpers"; s_cost "$work/empty.jsonl")" "cost 0 on an empty stream"
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"x","plugins":[]}' '{"type":"result","total_cost_usd":0.25,"num_turns":3}' >"$work/two.jsonl"
+# shellcheck source=/dev/null
 t_assert_eq 0.25 "$(. "$helpers"; s_cost "$work/two.jsonl")" "cost of the result event"
+# shellcheck source=/dev/null
 t_assert_eq 0 "$(. "$helpers"; s_tool_uses "$work/two.jsonl")" "no tool_use in a stream without assistant events"
+
+# the per-launch denial reader: distinct denials over every launch of a stage, plain or sealed
+stage_helper="$work/stage_helper.sh"
+awk '/^s_denials_stage\(\) \{/{f=1} f{print} f && /^}/{exit}' "$S" >"$stage_helper"
+t_assert_eq yes "$([ -s "$stage_helper" ] && echo yes || echo no)" "stage denial helper extracted"
+denials_helper="$work/denials_helper.sh"
+awk '/^s_denials\(\)/' "$S" >"$denials_helper"
+t_assert_eq yes "$([ -s "$denials_helper" ] && echo yes || echo no)" "one-file denial helper extracted"
+tmpd="$work/tmpd"
+mkdir -p "$tmpd" "$work/stages" "$work/home" "$work/harness-home" "$work/plain"
+# shellcheck source=/dev/null
+den() { ( export TMPDIR="$tmpd" HOME="$work/home" HARNESS_HOME="$work/harness-home"; . "$root/plugins/harness/lib/portable.sh"; . "$root/plugins/harness/lib/run-common.sh"; . "$work/stage_helper.sh"; s_denials_stage "$1" ); }
+ev_a='{"type":"result","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_a"}]}'
+ev_b='{"type":"result","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_b"}]}'
+ev_sys='{"type":"system","subtype":"init","session_id":"x","plugins":[]}'
+# legacy file: the old one-file helper and the stage helper agree
+mkdir -p "$work/stages/legacy"
+printf '%s\n' "$ev_sys" "$ev_a" >"$work/stages/legacy/build.stdout.jsonl"
+# shellcheck source=/dev/null
+t_assert_eq 1 "$(. "$work/denials_helper.sh"; s_denials "$work/stages/legacy/build.stdout.jsonl")" "the one-file helper counts the legacy stream"
+t_assert_eq 1 "$(den "$work/stages/legacy/build" 2>/dev/null)" "a legacy single stream counts like the one-file helper"
+# a stage without any launch file
+mkdir -p "$work/stages/none"
+t_assert_eq 0 "$(den "$work/stages/none/release" 2>/dev/null)" "a stage with no launch file has no denials"
+# a launch holding only a system event
+mkdir -p "$work/stages/sysonly"
+printf '%s\n' "$ev_sys" >"$work/stages/sysonly/build.001.stdout.jsonl"
+t_assert_eq 0 "$(den "$work/stages/sysonly/build" 2>/dev/null)" "a launch without a result event has no denials"
+# plain launch files only
+mkdir -p "$work/stages/plain2"
+printf '%s\n' "$ev_a" >"$work/stages/plain2/build.001.stdout.jsonl"
+printf '%s\n' "$ev_b" >"$work/stages/plain2/build.002.stdout.jsonl"
+t_assert_eq 2 "$(den "$work/stages/plain2/build" 2>/dev/null)" "two plain launches add their denials"
+if command -v zstd >/dev/null 2>&1; then
+  printf '%s\n' "$ev_a" >"$work/plain/a"
+  printf '%s\n' "$ev_b" >"$work/plain/b"
+  mkdir -p "$work/stages/two" "$work/stages/repeat" "$work/stages/mixed" "$work/stages/corrupt"
+  zstd -q -c <"$work/plain/a" >"$work/stages/two/build.001.stdout.jsonl.zst"
+  zstd -q -c <"$work/plain/b" >"$work/stages/two/build.002.stdout.jsonl.zst"
+  t_assert_eq 2 "$(den "$work/stages/two/build" 2>/dev/null)" "two sealed launches add their denials"
+  zstd -q -c <"$work/plain/a" >"$work/stages/repeat/build.001.stdout.jsonl.zst"
+  zstd -q -c <"$work/plain/a" >"$work/stages/repeat/build.002.stdout.jsonl.zst"
+  t_assert_eq 1 "$(den "$work/stages/repeat/build" 2>/dev/null)" "a denial repeated in a later launch counts once"
+  printf '%s\n' "$ev_a" >"$work/stages/mixed/build.001.stdout.jsonl"
+  zstd -q -c <"$work/plain/b" >"$work/stages/mixed/build.002.stdout.jsonl.zst"
+  t_assert_eq 2 "$(den "$work/stages/mixed/build" 2>/dev/null)" "a plain and a sealed launch add their denials"
+  printf 'this is not a zstd archive\n' >"$work/stages/corrupt/build.001.stdout.jsonl.zst"
+  t_assert_eq unreadable "$(den "$work/stages/corrupt/build" 2>/dev/null)" "a corrupt sealed launch is unreadable"
+  # zstd absent: a PATH that holds the other tools but not zstd
+  stub="$work/stub"
+  den_nozstd() { ( hash -r; den "$1" ); } # the command hash of the caller must not still know zstd
+  mkdir -p "$stub"
+  for tool in jq mktemp rm sort cat tr awk; do ln -s "$(command -v "$tool")" "$stub/$tool"; done
+  t_assert_eq unreadable "$(PATH="$stub" den_nozstd "$work/stages/two/build" 2>"$work/absent.err")" "a sealed launch without zstd is unreadable"
+  t_assert_contains "$(cat "$work/absent.err")" "DEFERRED (tool-absent:zstd)" "the missing zstd is reported as deferred"
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-shadow-structure.sh"
+fi
+# no helper call may leave its temp file behind (every call above ran with TMPDIR set to the scratch directory)
+t_assert_eq yes "$([ -d "$tmpd" ] && echo yes || echo no)" "the scratch temp directory exists"
+left="$(find "$tmpd" -name 'rc-stage.*')"
+t_assert_eq "" "$left" "no temp file is left behind"
 
 # the light-profile-closes block: owner-checks, budget, audit before the record, the record, audit after, status
 blk="$work/block.txt"
 awk '/^chk_light_closes\(\) \{/{f=1} f{print} f && /^}/{exit}' "$S" >"$blk"
 t_assert_eq yes "$([ -s "$blk" ] && echo yes || echo no)" "light-profile-closes block extracted"
+# shellcheck disable=SC2016 # literal pattern
 a="$(lineno 'harness-verify owner-checks "$d"' "$blk")"
+# shellcheck disable=SC2016 # literal pattern
 b="$(lineno 'harness-verify budget "$d"' "$blk" "$a")"
+# shellcheck disable=SC2016 # literal pattern
 c="$(lineno 'harness-ladder audit --task-dir "$d" --stage release' "$blk" "$b")"
 r="$(lineno 'release.close done --reason close --stage release' "$blk" "$c")"
+# shellcheck disable=SC2016 # literal pattern
 d2="$(lineno 'harness-ladder audit --task-dir "$d" --stage release' "$blk" "$((r + 1))")"
 st="$(lineno 'status=done phases.flow_release.status=done --stage release' "$blk" "$d2")"
 if [ "$a" -gt 0 ] && [ "$b" -gt "$a" ] && [ "$c" -gt "$b" ] && [ "$r" -gt "$c" ] && [ "$d2" -gt "$r" ] && [ "$st" -gt "$d2" ]; then
@@ -97,6 +182,7 @@ has "owner-checks spelled for the gate greps" 'harness-verify owner-checks' "$S"
 hasre "budget spelled for the gate greps" 'harness-verify budget( |$)' "$S"
 
 # no write target outside the shadow directory and the scratch dirs
+# shellcheck disable=SC2016 # literal pattern
 if grep -nE '>>?[[:space:]]*"?\$(TD|WT|P|PT|PROJ_ROOT)/' "$S" >/dev/null; then
   t_assert_eq clean found "no redirection into the task, worktree or plugin directories"
 else
@@ -166,6 +252,20 @@ t_assert_eq 1 "$(jq -r '.attempts_used' "$TD1/execution/live-budget.json")" "att
 # scratch directories of the offline section are removed again
 t_assert_eq 0 "$(find "$TD1/execution/shadow" -maxdepth 1 -name 'off.*' | wc -l | tr -d ' ')" "offline scratch directory removed"
 
+# the offline section also passes when the build stage holds sealed per-launch streams
+if command -v zstd >/dev/null 2>&1; then
+  TDA="$(mk_td accept no yes)"
+  mkdir -p "$TDA/execution/unattended"
+  zstd -q -c <"$work/plain/a" >"$TDA/execution/unattended/build.001.stdout.jsonl.zst"
+  zstd -q -c <"$work/plain/b" >"$TDA/execution/unattended/build.002.stdout.jsonl.zst"
+  RC=0
+  OUT="$(PATH="$fakebin:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" TASK_DIR="$TDA" "$BASH_BIN" "$S" 2>&1)" || RC=$?
+  t_assert_eq 0 "$RC" "offline run with sealed launch streams exits 0"
+  t_assert_contains "$OUT" "PASS V11-offline" "offline labels printed with sealed launch streams"
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-shadow-structure.sh"
+fi
+
 # ---- --live is refused when live.md exists, and nothing is invoked
 n_before="$(wc -l <"$FAKE_CLAUDE_LOG" | tr -d ' ')"
 RC=0
@@ -221,7 +321,7 @@ t_assert_eq 2 "$RC" "--live-resume without live.md exits 2"
 t_assert_contains "$OUT" "live.md is absent" "refusal names the missing live.md"
 t_assert_eq no "$([ -e "$TD5/execution/shadow" ] && echo yes || echo no)" "a refused resume writes nothing"
 # the task of the preserved project is done: refused
-TD6="$(mk_resume six done)"
+TD6="$(mk_resume six "done")"
 b6="$(sha "$TD6/execution/shadow/live.md")"
 RC=0
 OUT="$(PATH="$fakebin:$PATH" TASK_DIR="$TD6" "$BASH_BIN" "$S" --live-resume 2>&1)" || RC=$?
