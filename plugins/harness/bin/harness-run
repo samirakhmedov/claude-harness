@@ -22,7 +22,8 @@ set -euo pipefail
 # wait, post-wait probe) first runs `harness-verify budget-take`; a refusal means no launch and exit 1.
 # Environment: HARNESS_PROJECT_ROOT (project root), HARNESS_RUN_RETRIES (3), HARNESS_RUN_STUCK_MIN (90),
 # HARNESS_RUN_STAGE_TIMEOUT_S (build: none, other stages 43200), HARNESS_RUN_POLL_S (5),
-# HARNESS_RUN_KILL_GRACE_S (60), HARNESS_RUN_RESULT_GRACE_S (20), HARNESS_RUN_PERMISSION_MODE (unset: the
+# HARNESS_RUN_KILL_GRACE_S (60, the single TERM-to-KILL grace of a stage group stop), HARNESS_RUN_RESULT_GRACE_S
+# (20), HARNESS_RUN_PERMISSION_MODE (unset: the
 # owner's settings decide), HARNESS_RUN_NO_GATE_SHELL (1: drop the gates tier of the allowlist),
 # HARNESS_RUN_ALLOWED_TOOLS (comma separated replacement of the whole allowed list).
 # Permissions: every stage launch passes --allowedTools and --disallowedTools read from
@@ -33,6 +34,12 @@ set -euo pipefail
 # `/harness:<stage> <TASK_ID> --unattended` for build and release, plus fixed flags.
 # A failed task is never resumed here: resuming is an explicit owner action recorded as a decision.
 #
+# Every stage runs as leader of its own session and process group (h_exec_session), so $! is the group id; on
+# every stop (STOP file, stuck stream, stage timeout, wave deadline, result linger, init failure) the whole group
+# gets TERM, then KILL after HARNESS_RUN_KILL_GRACE_S seconds (h_stop_group); a process still alive afterwards,
+# including one that left the group with a new session, becomes a `SURVIVOR <stage>: pid=<pid> ppid=<ppid>
+# pgid=<pgid>` line in driver.log and is never killed; a stage that ends by itself is not swept.
+#
 # The environment is never printed or logged; the credentials file is never read.
 
 here="${BASH_SOURCE[0]%/*}"
@@ -41,8 +48,10 @@ here="$(cd "$here" && pwd -P)"
 SELF="$here/${BASH_SOURCE[0]##*/}"
 SELF_ROOT="$(cd "$here/.." && pwd -P)"
 # shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/portable.sh"
 # shellcheck source=plugins/harness/lib/run-common.sh
+# shellcheck disable=SC1091
 . "$SELF_ROOT/lib/run-common.sh"
 
 die2() {
@@ -181,6 +190,8 @@ if [ -n "$PLUGIN_ROOT_OPT" ]; then
   PLUGIN_ROOT="$(cd "$PLUGIN_ROOT_OPT" && pwd -P)"
 fi
 PBIN="$PLUGIN_ROOT/bin"
+# run-common.sh reads RC_BIN_DIR
+# shellcheck disable=SC2034
 RC_BIN_DIR="$PBIN"
 
 # the permission rules of every stage launch; a missing or malformed template stops the driver before any launch
@@ -199,10 +210,7 @@ DEFAULT_STAGES="$(printf '%s' "$RESOLVED" | jq -r '.profile_stages as $p | .stag
   | [$p[] | $c[.] | select(. != null)] | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | join(",")')"
 STAGES_CSV="${STAGES_OPT:-$DEFAULT_STAGES}"
 [[ $STAGES_CSV =~ ^[a-z]+(,[a-z]+)*$ ]] || die2 "--stages must be a comma separated list of stage commands"
-OLD_IFS="$IFS"
-IFS=,
-STAGE_LIST=($STAGES_CSV)
-IFS="$OLD_IFS"
+IFS=, read -r -a STAGE_LIST <<<"$STAGES_CSV"
 for s in "${STAGE_LIST[@]}"; do
   case "$s" in task | build | release) ;; *) die2 "unknown stage: $s (known: task, build, release)" ;; esac
 done
@@ -256,10 +264,10 @@ stage_done() {
       return 1
       ;;
     build)
-      [ "$(state_get phases.execution.status)" = done ] && return 0
-      [ "$(state_get status)" = done ]
+      [ "$(state_get phases.execution.status)" = "done" ] && return 0
+      [ "$(state_get status)" = "done" ]
       ;;
-    release) [ "$(state_get status)" = done ] ;;
+    release) [ "$(state_get status)" = "done" ] ;;
   esac
 }
 
@@ -423,18 +431,20 @@ sleep_for() {
   done
 }
 
-# terminate PID [FIRST]: FIRST (default INT), then TERM, then KILL, each followed by a grace period.
-terminate() {
-  local pid="$1" first="${2:-INT}" s i
-  for s in "$first" TERM KILL; do
-    kill -"$s" "$pid" 2>/dev/null || return 0
-    i=0
-    while [ "$i" -lt "$KILL_GRACE" ]; do
-      kill -0 "$pid" 2>/dev/null || return 0
-      sleep 1
-      i=$((i + 1))
-    done
-  done
+# stop_stage STAGE PGID: stops the process group of a stage (TERM, grace, KILL) and logs every survivor.
+stop_stage() {
+  local stage="$1" pgid="$2" out line rc=0
+  out="$(h_stop_group "$pgid" "$KILL_GRACE")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    rc_log "NOTE $stage: the group stop was refused (exit $rc); the stage process may still run"
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      'survivor pid='*) rc_log "SURVIVOR $stage: ${line#survivor } (still alive after the group stop; not killed)" ;;
+    esac
+  done <<EOF
+$out
+EOF
   return 0
 }
 
@@ -480,7 +490,7 @@ check_init() {
     1) ;;
     *)
       if [ -n "${3:-}" ]; then
-        terminate "$3" TERM
+        stop_stage "$2" "$3"
         wait "$3" 2>/dev/null || true
       fi
       rc_finish_failed "$2" "$cause"
@@ -523,8 +533,8 @@ launch_stage() {
     wave_start="$start"
     wave_budget="$(wave_budget_min "$wave_idx")"
   fi
-  (cd "$ROOT" && exec "${CMD[@]}") >"$out" 2>"$err" </dev/null &
-  pid=$!
+  ( cd "$ROOT" && h_exec_session "${CMD[@]}" ) >"$out" 2>"$err" </dev/null &
+  pid=$! # the stage leads its own process group, so this is the group id
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$POLL_S"
     kill -0 "$pid" 2>/dev/null || break
@@ -537,8 +547,8 @@ launch_stage() {
     if [ "$stopping" = 0 ] && [ -e "$UD/STOP" ]; then
       stopping=1
       END_REASON=stop
-      rc_log "STOP requested, interrupting stage $stage"
-      terminate "$pid" INT
+      rc_log "STOP requested, stopping stage $stage"
+      stop_stage "$stage" "$pid"
       continue
     fi
     if [ "$INIT_OK" = 0 ]; then check_init "$out" "$stage" "$pid"; fi
@@ -549,7 +559,7 @@ launch_stage() {
         stopping=1
         END_REASON=result-linger
         rc_log "stage $stage kept running after its result event, terminating"
-        terminate "$pid" TERM
+        stop_stage "$stage" "$pid"
         continue
       fi
     fi
@@ -558,16 +568,16 @@ launch_stage() {
       if [ $((now - last)) -gt $((STUCK_MINUTES * 60)) ]; then
         stopping=1
         END_REASON=stuck
-        rc_log "stream silent for $STUCK_MINUTES minutes, interrupting stage $stage"
-        terminate "$pid" INT
+        rc_log "stream silent for $STUCK_MINUTES minutes, stopping stage $stage"
+        stop_stage "$stage" "$pid"
         continue
       fi
     fi
     if [ "$stopping" = 0 ] && [ "$tmo" -gt 0 ] && [ $((now - start)) -gt "$tmo" ]; then
       stopping=1
-      END_REASON=stage-timeout
-      rc_log "stage timeout of $tmo seconds reached, interrupting stage $stage"
-      terminate "$pid" INT
+      END_REASON="stage-timeout"
+      rc_log "stage timeout of $tmo seconds reached, stopping stage $stage"
+      stop_stage "$stage" "$pid"
       continue
     fi
     if [ "$stopping" = 0 ] && [ "$stage" = build ]; then
@@ -580,8 +590,8 @@ launch_stage() {
       if [ -n "$wave_budget" ] && [ "$wave_budget" -gt 0 ] && [ $((now - wave_start)) -gt $((wave_budget * 60)) ]; then
         stopping=1
         END_REASON="wave-deadline:$wave_idx:$wave_budget"
-        rc_log "wave $wave_idx exceeded time_budget_min $wave_budget, interrupting stage $stage"
-        terminate "$pid" INT
+        rc_log "wave $wave_idx exceeded time_budget_min $wave_budget, stopping stage $stage"
+        stop_stage "$stage" "$pid"
         continue
       fi
     fi

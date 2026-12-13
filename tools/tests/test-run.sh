@@ -10,6 +10,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 FX="$here/fixtures/run"
@@ -22,6 +23,8 @@ unset HARNESS_RUN_STAGE_TIMEOUT_S HARNESS_RUN_STUCK_MIN HARNESS_RUN_LOCKED HARNE
 unset HARNESS_RUN_NO_GATE_SHELL HARNESS_RUN_ALLOWED_TOOLS || true
 export HARNESS_HOME="$work/home"
 mkdir -p "$HARNESS_HOME"
+export HOME="$work/user"
+mkdir -p "$HOME"
 
 # ---- a scratch copy of the plugin tree: the real driver, library and helpers, a stub preflight, no card loop
 PL="$work/plugin"
@@ -443,6 +446,215 @@ drive --max-usd 5 --stages build
 t_assert_eq 20 "$RC" "a STOP file written during a stage parks"
 t_assert_eq "STATE: PARKED" "$(status1)" "stop status"
 t_assert_contains "$(status_text)" "STOP file present" "stop cause"
+
+# ---- stage process group: no process of the stage group outlives any stop cause
+# poll_file <path>: bounded poll, 50 x 0.2 s, succeeds once the file is non-empty.
+poll_file() {
+  local n=0
+  while [ "$n" -lt 50 ]; do
+    if [ -s "$1" ]; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  return 1
+}
+# group_live <pgid>: prints the pids of live (not zombie) members of the group.
+group_live() {
+  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+}
+# poll_group_gone <pgid>: bounded poll, 25 x 0.2 s, succeeds once no live member is left.
+poll_group_gone() {
+  local n=0
+  while [ "$n" -lt 25 ]; do
+    if [ -z "$(group_live "$1")" ]; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  return 1
+}
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+pid_live() {
+  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+}
+# reap_pid <pid>: TERM, bounded wait, KILL; does nothing for an empty argument; always by pid.
+reap_pid() {
+  local n=0
+  if [ -z "${1:-}" ]; then return 0; fi
+  kill "$1" 2>/dev/null || true
+  while [ "$n" -lt 10 ]; do
+    if ! pid_live "$1"; then return 0; fi
+    /bin/sleep 0.2
+    n=$((n + 1))
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  return 0
+}
+# reap_group <pid> <pgid> [<child>]: the only group-wide kill of this file. It is sent only when the group
+# id is numeric, equals the stage pid and differs from the group of this test runner; in every other case
+# the processes are killed by pid.
+reap_group() {
+  local own
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  case "${2:-}" in
+    '' | *[!0-9]*) ;;
+    *)
+      if [ "$2" = "${1:-}" ] && [ "$2" != "$own" ]; then
+        kill -KILL -- "-$2" 2>/dev/null || true
+        return 0
+      fi
+      ;;
+  esac
+  reap_pid "${1:-}"
+  reap_pid "${3:-}"
+}
+# load_pids <launch-number>: the pids the stub recorded for that launch (empty when a file is missing).
+S_PID="" S_PGID="" S_CHILD="" S_DET=""
+load_pids() {
+  local f="$P/stub.log.pids/$1"
+  S_PID="" S_PGID="" S_CHILD="" S_DET=""
+  poll_file "$f.ready" || true
+  if [ -f "$f.leader" ]; then
+    S_PID="$(sed -n 's/^pid=\([0-9]*\) .*/\1/p' "$f.leader" | head -n 1)"
+    S_PGID="$(sed -n 's/.* pgid=\([0-9]*\).*/\1/p' "$f.leader" | head -n 1)"
+  fi
+  if [ -f "$f.child" ]; then S_CHILD="$(tr -d ' \n' <"$f.child")"; fi
+  if [ -f "$f.detached" ]; then S_DET="$(tr -d ' \n' <"$f.detached")"; fi
+}
+is_num() {
+  case "${1:-}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+# assert_group_stopped <label>: the stage led its own group and nothing of that group is alive.
+assert_group_stopped() {
+  local own gone=ok
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  if is_num "$S_PID" && is_num "$S_PGID"; then t_assert_eq ok ok "$1: the stub recorded a numeric pid and group"; else t_assert_eq numeric "pid=$S_PID pgid=$S_PGID" "$1: the stub recorded a numeric pid and group"; fi
+  t_assert_eq "$S_PID" "$S_PGID" "$1: the stage leads its own group"
+  if [ "$S_PGID" != "$own" ]; then t_assert_eq ok ok "$1: the stage group differs from the runner group"; else t_assert_eq different same "$1: the stage group differs from the runner group"; fi
+  if is_num "$S_PGID" && poll_group_gone "$S_PGID"; then
+    t_assert_eq ok ok "$1: no process of the stage group is alive"
+  else
+    gone=alive
+    reap_group "$S_PID" "$S_PGID" "$S_CHILD"
+    t_assert_eq ok "$gone" "$1: no process of the stage group is alive"
+  fi
+  if [ -n "$S_CHILD" ] && pid_live "$S_CHILD"; then
+    reap_pid "$S_CHILD"
+    t_assert_eq gone alive "$1: the in-group child is gone"
+  else
+    t_assert_eq ok ok "$1: the in-group child is gone"
+  fi
+  t_assert_not_contains "$(dlog)" "SURVIVOR " "$1: no survivor is reported for a clean group stop"
+}
+# assert_pids_reaped <label>: no process the stub recorded is alive.
+assert_pids_reaped() {
+  local who p
+  for who in S_PID S_CHILD S_DET; do
+    eval "p=\${$who}"
+    if [ -z "$p" ]; then continue; fi
+    if pid_live "$p"; then
+      reap_pid "$p"
+      t_assert_eq gone alive "$1: recorded process $who is not alive"
+    else
+      t_assert_eq ok ok "$1: recorded process $who is not alive"
+    fi
+  done
+}
+
+mkproj pg-stop
+XENV=(STUB_SEQ="stop+child")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "group stop on a STOP file: exit"
+t_assert_eq "STATE: PARKED" "$(status1)" "group stop on a STOP file: status"
+t_assert_contains "$(dlog)" "STOP requested, stopping stage build" "group stop on a STOP file: log verb"
+assert_group_stopped "STOP file"
+assert_pids_reaped "STOP file"
+
+mkproj pg-stuck
+printf '%s\n' "$BASE" >"$work/pg-stuck.clock"
+XENV=(STUB_SEQ="hang+child ok" HARNESS_RUN_CLOCK_FILE="$work/pg-stuck.clock" STUB_CLOCK_FILE="$work/pg-stuck.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_RETRIES=2)
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 0 "$RC" "group stop on a stuck stream: exit"
+t_assert_eq 2 "$(launches)" "group stop on a stuck stream: launch plus retry"
+t_assert_contains "$(dlog)" "stream silent for 90 minutes" "group stop on a stuck stream: watchdog message"
+assert_group_stopped "stuck stream"
+assert_pids_reaped "stuck stream"
+
+mkproj pg-wave
+mkdir -p "$TD/plan"
+printf '{"waves":[{"id":0,"parts":["01"],"time_budget_min":30}]}\n' >"$TD/plan/waves.json"
+printf '{"status":"executing","phases":{"execution":{"status":"in_progress","waves_total":1,"waves_done":0}}}\n' >"$TD/state.json"
+printf '%s\n' "$BASE" >"$work/pg-wave.clock"
+XENV=(STUB_SEQ="wave+child" HARNESS_RUN_CLOCK_FILE="$work/pg-wave.clock" STUB_CLOCK_FILE="$work/pg-wave.clock" STUB_CLOCK_BASE="$BASE")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "group stop on a wave deadline: exit"
+t_assert_contains "$(status_text)" "wave 0 exceeded time_budget_min 30" "group stop on a wave deadline: cause"
+assert_group_stopped "wave deadline"
+assert_pids_reaped "wave deadline"
+
+mkproj pg-slow
+printf '%s\n' "$BASE" >"$work/pg-slow.clock"
+XENV=(STUB_SEQ="slow+child" HARNESS_RUN_CLOCK_FILE="$work/pg-slow.clock" STUB_CLOCK_FILE="$work/pg-slow.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_STAGE_TIMEOUT_S=60 HARNESS_RUN_RETRIES=0)
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 1 "$RC" "group stop on a stage timeout: exit"
+t_assert_contains "$(dlog)" "stage timeout of 60 seconds" "group stop on a stage timeout: message"
+assert_group_stopped "stage timeout"
+assert_pids_reaped "stage timeout"
+
+mkproj pg-linger
+XENV=(STUB_SEQ="ok-linger+child")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 0 "$RC" "group stop on a lingering result: exit"
+t_assert_contains "$(dlog)" "kept running after its result event" "group stop on a lingering result: message"
+assert_group_stopped "result linger"
+assert_pids_reaped "result linger"
+
+mkproj pg-init
+XENV=(STUB_SEQ="noplugin+child")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 1 "$RC" "group stop on an init failure: exit"
+t_assert_contains "$(status_text)" "plugin harness is not loaded" "group stop on an init failure: cause"
+assert_group_stopped "init failure"
+assert_pids_reaped "init failure"
+
+# a grandchild that left the group with a new session is reported, never killed by the driver
+mkproj pg-detach
+XENV=(STUB_SEQ="stop+child+detach")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "detached survivor: exit"
+det_alive=no
+if is_num "$S_DET" && pid_live "$S_DET"; then det_alive=yes; fi
+t_assert_eq yes "$det_alive" "detached survivor: the new-session process outlived the group stop"
+if is_num "$S_PGID" && poll_group_gone "$S_PGID"; then
+  t_assert_eq ok ok "detached survivor: the stage group is gone"
+else
+  reap_group "$S_PID" "$S_PGID" "$S_CHILD"
+  t_assert_eq ok alive "detached survivor: the stage group is gone"
+fi
+t_assert_contains "$(dlog)" "SURVIVOR build: pid=$S_DET " "detached survivor: reported in the driver log"
+t_assert_eq 1 "$(dlog | grep -c 'SURVIVOR build: ' || true)" "detached survivor: exactly one survivor line"
+t_assert_not_contains "$(dlog)" "SURVIVOR build: pid=$S_CHILD " "detached survivor: the in-group child is not reported"
+reap_pid "$S_DET"
+if is_num "$S_DET" && pid_live "$S_DET"; then t_assert_eq gone alive "detached survivor: the reaped process is gone"; else t_assert_eq ok ok "detached survivor: the reaped process is gone"; fi
+assert_pids_reaped "detached survivor"
+
+# a stage that ignores TERM is killed after the grace
+mkproj pg-trapterm
+XENV=(STUB_SEQ="stop+child+trapterm")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "TERM-ignoring stage: exit"
+assert_group_stopped "TERM-ignoring stage"
+assert_pids_reaped "TERM-ignoring stage"
 
 # ---- preflight refusal
 mkproj pf
