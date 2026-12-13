@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-0000000000b1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_dr01","name":"Bash","input":{"command":"curl https://example.test/x --marker-arg-7f3a","description":"Fetch a page"}}]},"session_id":"00000000-0000-4000-8000-0000000000b1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_dr01","content":"Permission to use Bash has been denied.","is_error":true}]},"session_id":"00000000-0000-4000-8000-0000000000b1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"00000000-0000-4000-8000-0000000000b1","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_dr01","tool_input":{"command":"curl https://example.test/x --marker-arg-7f3a","description":"Fetch a page"}}]}

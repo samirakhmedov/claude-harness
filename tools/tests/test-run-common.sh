@@ -5,6 +5,7 @@
 # and no network is used. Cases that need the real zstd tool are skipped with a DEFERRED line when it is absent.
 # The stage readers (classification over all launches, the recomputed stage cost and every exit of its
 # embedded Python block) are covered with the fixtures of tools/tests/fixtures/launch.
+# The denial reader, its family derivation and the parkers are covered with the denial fixtures of that directory.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -167,6 +168,18 @@ t_assert_eq "stage finished
 success" "$sig" "rc_signal_text prints result, error, error_status and subtype lines"
 t_assert_eq "usage-limit" "$(rc_classify_text "You've hit your session limit" 1 no no)" "rc_classify_text on a limit text"
 t_assert_eq "auth-expired" "$(rc_classify_text "plain" 1 no no "$work/clock")" "rc_classify_text honours the marker file"
+
+# helpers of the permission denial cases (used inside and outside the zstd block)
+DFX="$repo_root/tools/tests/fixtures/launch"
+# dn_heads FILE: the number of entry headings of a parked file.
+dn_heads() {
+  grep -c '^## ' "$1" || true
+}
+# dn_ud NAME: sets UD to a fresh scratch directory for one denial case.
+dn_ud() {
+  UD="$work/dn/$1"
+  mkdir -p "$UD"
+}
 
 if [ "$have_zstd" = yes ]; then
   realzstd="$(command -v zstd)"
@@ -388,8 +401,286 @@ EOF
   t_assert_eq 0.010400 "$got" "two launches without a trailing newline between them"
   t_assert_not_contains "$got" "0.000800" "the result of the first launch is not merged away"
   t_assert_not_contains "$got" "0.009600" "the result of the second launch is not merged away"
+
+  # permission denials over sealed stages
+  dn_ud z1
+  mk_stage "$work/dn/z1/plan" denial-result-only denial-system-only
+  t_assert_eq parked "$(rc_park_denials_stage plan "$work/dn/z1/plan")" "sealed stage with two denial launches is parked"
+  t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "sealed stage: one entry per denied family"
+  dn_ud z2
+  mk_stage "$work/dn/z2/plan" denial-result-only
+  printf 'garbage' >"$work/dn/z2/plan.002.stdout.jsonl.zst"
+  rc=0
+  out="$(rc_park_denials_stage plan "$work/dn/z2/plan" 2>/dev/null)" || rc=$?
+  t_assert_eq 1 "$rc" "a corrupt sealed launch is refused by the stage parker"
+  t_assert_eq "" "$out" "a corrupt sealed launch prints nothing"
+  t_assert_exit 1 test -e "$work/dn/z2/PARKED.md"
+  dn_ud z3
+  hash -r
+  rc=0
+  out="$(PATH="$minbin" rc_park_denials_stage plan "$work/k1/plan" 2>"$work/dn/z3.err")" || rc=$?
+  hash -r
+  t_assert_eq 3 "$rc" "stage parker without zstd returns 3"
+  t_assert_eq "" "$out" "stage parker without zstd prints nothing"
+  t_assert_contains "$(cat "$work/dn/z3.err")" "DEFERRED (tool-absent:zstd)" "stage parker without zstd names the tool"
+  t_assert_exit 1 test -e "$work/dn/z3/PARKED.md"
 else
   echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run-common.sh"
 fi
+
+# ---- permission denials
+# Every case builds its own directory with dn_ud, so heading counts never depend on an earlier case.
+
+# result-only denial: parked entry, heading, no command text, parked class, exit 20
+dn_ud r1
+before="$(rc_fsize "$UD/PARKED.md")"
+out="$(rc_park_denials plan "$DFX/denial-result-only.jsonl")"
+after="$(rc_fsize "$UD/PARKED.md")"
+grew=no
+if [ "$after" -gt "$before" ]; then grew=yes; fi
+t_assert_eq parked "$out" "result-only denial is parked"
+t_assert_eq 1 "$(dn_heads "$UD/PARKED.md")" "result-only denial: one entry"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_contains "$txt" "PERMISSION-DENIED: tool=Bash family=curl decision_reason_type=unknown" "result-only entry line"
+t_assert_contains "$txt" "proposed allow rule: Bash(curl:*)" "result-only proposed rule"
+t_assert_eq "## $(rc_utc_now) plan" "$(head -n 1 "$UD/PARKED.md")" "entry heading"
+t_assert_not_contains "$txt" "marker-arg-7f3a" "no command argument in the entry"
+t_assert_not_contains "$txt" "example.test" "no command url in the entry"
+t_assert_not_contains "$txt" "curl https" "no command text in the entry"
+t_assert_eq parked "$(rc_classify "$DFX/denial-result-only.jsonl" "" 1 no "$grew")" "growth of the parked file selects the parked class"
+t_assert_eq failed "$(rc_classify "$DFX/denial-result-only.jsonl" "" 1 no no)" "without growth the class is failed"
+x=0
+( unset RC_BIN_DIR; UD="$work/dn/r1" TASK_ID=fixture-task rc_finish_parked plan "permission denied" ) >/dev/null 2>&1 || x=$?
+t_assert_eq 20 "$x" "rc_finish_parked exits 20"
+t_assert_eq "STATE: PARKED" "$(head -n 1 "$work/dn/r1/STATUS.md")" "status file says parked"
+t_assert_exit 0 test -f "$work/dn/r1/NEEDS-OWNER"
+
+# system-only denial
+dn_ud s1
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-system-only.jsonl")" "system-only denial is parked"
+t_assert_eq 1 "$(dn_heads "$UD/PARKED.md")" "system-only denial: one entry"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_contains "$txt" "family=wget decision_reason_type=rule" "system-only entry line"
+t_assert_contains "$txt" "proposed allow rule: Bash(wget:*)" "system-only proposed rule"
+t_assert_not_contains "$txt" "marker-arg-9c1d" "no command argument in the system-only entry"
+
+# no denial: nothing printed but none, an existing file is left alone
+dn_ud n1
+FX_OK="$DFX/signal-ok.jsonl"
+rc=0
+out="$(rc_park_denials plan "$FX_OK")" || rc=$?
+t_assert_eq none "$out" "a clean stream prints none"
+t_assert_eq 0 "$rc" "a clean stream returns 0"
+t_assert_exit 1 test -e "$UD/PARKED.md"
+printf 'existing\n' >"$UD/PARKED.md"
+cp "$UD/PARKED.md" "$work/dn/n1.saved"
+t_assert_eq none "$(rc_park_denials plan "$FX_OK")" "a clean stream prints none again"
+t_same "$work/dn/n1.saved" "$UD/PARKED.md" "an existing parked file is untouched by a clean stream"
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-system-only.jsonl")" "the empty denial list of a stream adds no extra entry"
+t_assert_eq 1 "$(dn_heads "$UD/PARKED.md")" "only the one denial is parked"
+
+# both places: system line and result list, a repeated result, a non-Bash tool
+dn_ud b1
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-both.jsonl")" "denials in both places are parked"
+t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "both places: one entry per family"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_contains "$txt" "family=curl decision_reason_type=classifier,rule" "reasons of both lines are joined"
+t_assert_contains "$txt" "proposed allow rule: Bash(curl:*)" "both places: curl rule"
+t_assert_contains "$txt" "tool=Write family=Write decision_reason_type=unknown" "non-Bash tool entry"
+t_assert_contains "$txt" "proposed allow rule: Write" "non-Bash tool rule"
+t_assert_not_contains "$txt" "marker-arg-1a2b" "first command argument is not written"
+t_assert_not_contains "$txt" "marker-arg-3c4d" "second command argument is not written"
+t_assert_not_contains "$txt" "marker-content-5e6f" "file content is not written"
+recs="$(rc_denials "$DFX/denial-both.jsonl")"
+t_assert_eq 2 "$(printf '%s\n' "$recs" | wc -l | tr -d ' ')" "rc_denials prints two records"
+t_assert_eq "Bash
+Write" "$(printf '%s\n' "$recs" | cut -f1)" "tools of the two records"
+
+# compound commands: control operators, redirects, assignments, git subcommands
+dn_ud c1
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-compound.jsonl")" "compound commands are parked"
+t_assert_eq 6 "$(dn_heads "$UD/PARKED.md")" "compound commands: one entry per program"
+recs="$(rc_denials "$DFX/denial-compound.jsonl")"
+t_assert_eq "$(printf '%s\n' cd git 'git log' 'git status' head wc)" "$(printf '%s\n' "$recs" | cut -f2)" "compound families in order"
+t_assert_eq "Bash(git status:*)" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "git status" { print $4 }')" "git subcommand rule"
+t_assert_eq "Bash(wc:*)" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "wc" { print $4 }')" "wc rule"
+t_assert_eq "Bash(git:*)" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "git" { print $4 }')" "git without subcommand rule"
+bad="$(printf '%s\n' "$recs" | cut -f2 | grep -E '^(FOO|out\.test|>)' || true)"
+t_assert_eq "" "$bad" "assignments are skipped and redirect targets are dropped"
+
+# multi-line commands: newline separates commands, a heredoc body is never read
+dn_ud ml1
+printf '%s\n' '{"type":"result","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_ml01","tool_input":{"command":"cd /tmp/fixture-project\ncurl https://example.test/z --marker-arg-6a7b"}},{"tool_name":"Bash","tool_use_id":"toolu_ml02","tool_input":{"command":"cat <<EOF\nmarker-body-8c9d\nEOF\nwget https://example.test/w"}}]}' >"$work/dn/multiline.jsonl"
+recs="$(rc_denials "$work/dn/multiline.jsonl")"
+t_assert_eq 4 "$(printf '%s\n' "$recs" | wc -l | tr -d ' ')" "multi-line commands give four records"
+t_assert_eq "$(printf '%s\n' cat cd curl unknown)" "$(printf '%s\n' "$recs" | cut -f2)" "multi-line families"
+t_assert_eq "none: the command is not in the stream" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "unknown" { print $4 }')" "unknown family has no rule"
+t_assert_eq "Bash(cat:*)" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "cat" { print $4 }')" "cat rule"
+t_assert_eq parked "$(rc_park_denials plan "$work/dn/multiline.jsonl")" "multi-line commands are parked"
+t_assert_eq 4 "$(dn_heads "$UD/PARKED.md")" "multi-line commands: four entries"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_not_contains "$txt" "marker-body-8c9d" "heredoc body is not written"
+t_assert_not_contains "$txt" "wget" "text after a heredoc is not read"
+t_assert_not_contains "$txt" "marker-arg-6a7b" "multi-line argument is not written"
+t_assert_not_contains "$txt" "example.test" "multi-line url is not written"
+
+# unknown branches: missing ids, bad names, bad inputs, junk entries
+dn_ud u1
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-unknown.jsonl")" "unknown cases are parked"
+t_assert_eq 3 "$(dn_heads "$UD/PARKED.md")" "unknown cases: three entries"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_contains "$txt" "tool=Bash family=ls decision_reason_type=unknown" "entry without an id keeps its command"
+t_assert_contains "$txt" "proposed allow rule: Bash(ls:*)" "ls rule"
+t_assert_contains "$txt" "tool=Bash family=unknown decision_reason_type=rule" "denial without a command"
+t_assert_contains "$txt" "tool=unknown family=unknown decision_reason_type=unknown" "denial with an invalid tool name"
+t_assert_eq 2 "$(grep -c 'proposed allow rule: none: the command is not in the stream' "$UD/PARKED.md" || true)" "two entries have no proposed rule"
+t_assert_not_contains "$txt" "marker-arg-0f1e" "unbalanced command text is not written"
+t_assert_not_contains "$txt" "unterminated" "unbalanced command word is not written"
+t_assert_not_contains "$txt" "Bad Tool" "invalid tool name is not written"
+{ printf 'not json\n\n[1,2]\n'; cat "$DFX/denial-unknown.jsonl"; } >"$work/u-extra.jsonl"
+t_assert_eq "$(rc_denials "$DFX/denial-unknown.jsonl")" "$(rc_denials "$work/u-extra.jsonl")" "bad lines and non-object values are skipped"
+
+# git options and path-like programs
+dn_ud go1
+printf '%s\n' '{"type":"result","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_go01","tool_input":{"command":"git -c http.extraheader=marker-secret-2b7c -C /tmp/fixture-project fetch --all"}},{"tool_name":"Bash","tool_use_id":"toolu_go02","tool_input":{"command":"/usr/bin/curl https://example.test/q"}}]}' >"$work/dn/git-opts.jsonl"
+recs="$(rc_denials "$work/dn/git-opts.jsonl")"
+t_assert_eq 2 "$(printf '%s\n' "$recs" | wc -l | tr -d ' ')" "git options give two records"
+t_assert_eq "git fetch
+unknown" "$(printf '%s\n' "$recs" | cut -f2)" "git option values are skipped and a path is unknown"
+t_assert_eq "Bash(git fetch:*)" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "git fetch" { print $4 }')" "git fetch rule"
+t_assert_eq "none: the command is not in the stream" "$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "unknown" { print $4 }')" "a path program has no rule"
+t_assert_eq parked "$(rc_park_denials plan "$work/dn/git-opts.jsonl")" "git options are parked"
+t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "git options: two entries"
+txt="$(cat "$UD/PARKED.md")"
+t_assert_contains "$txt" "family=git fetch" "git fetch family is written"
+t_assert_contains "$txt" "proposed allow rule: Bash(git fetch:*)" "git fetch rule is written"
+t_assert_not_contains "$txt" "marker-secret-2b7c" "git option value is not written"
+t_assert_not_contains "$txt" "http.extraheader" "git option name value is not written"
+t_assert_not_contains "$txt" "/tmp/fixture-project" "git directory is not written"
+t_assert_not_contains "$txt" "/usr/bin" "program path is not written"
+t_assert_not_contains "$txt" "example.test" "git options url is not written"
+
+# an entry without a tool name and a program name that is too long are both unknown
+dn_ud lg1
+long="$(printf '%0130d' 0 | tr 0 a)"
+printf '{"type":"result","permission_denials":[{"tool_use_id":"toolu_lg01","tool_input":{"command":"ls"}},{"tool_name":"Bash","tool_use_id":"toolu_lg02","tool_input":{"command":"%s --x"}}]}\n' "$long" >"$work/dn/long.jsonl"
+recs="$(rc_denials "$work/dn/long.jsonl")"
+t_assert_eq "Bash	unknown
+unknown	unknown" "$(printf '%s\n' "$recs" | cut -f1,2)" "a missing tool name and a long program are unknown"
+t_assert_eq parked "$(rc_park_denials plan "$work/dn/long.jsonl")" "unknown tool and long program are parked"
+t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "unknown tool and long program: two entries"
+t_assert_not_contains "$(cat "$UD/PARKED.md")" "$long" "a long program name is not written"
+
+# shell grammar: continuations, rejected constructs, reserved words, loops
+dn_ud gr1
+want="$(printf '%s\n' curl docker 'git log' rsync scp touch true unknown)"
+t_assert_eq "$want" "$(rc_denials "$DFX/denial-grammar.jsonl" | cut -f2)" "grammar families, sorted"
+t_assert_eq parked "$(rc_park_denials plan "$DFX/denial-grammar.jsonl")" "grammar denials are parked"
+t_assert_eq 8 "$(dn_heads "$UD/PARKED.md")" "grammar: eight entries"
+txt="$(cat "$UD/PARKED.md")"
+for m in marker-cont-3e4f marker-hash-5a6b marker-subst-7c8d marker-quoted-1a2b marker-esc-3c4d marker-qnl-1b2c \
+  marker-arr-4d5e marker-procsub-9e0f marker-bt-6f7a fixturedir "family=do " "family=then " "family=-o " "Bash(do:*)"; do
+  t_assert_not_contains "$txt" "$m" "grammar entry never holds $m"
+done
+for m in "family=rsync " "family=scp " "family=touch " "family=true " "family=docker " "family=git log "; do
+  t_assert_contains "$txt" "$m" "grammar entry holds $m"
+done
+
+# stage variant over plain launches
+dn_ud st
+l="$(rc_launch_next "$work/dn/st/plan")"
+cat "$DFX/denial-result-only.jsonl" >"$l"
+l="$(rc_launch_next "$work/dn/st/plan")"
+cat "$DFX/signal-ok.jsonl" >"$l"
+l="$(rc_launch_next "$work/dn/st/plan")"
+cat "$DFX/denial-result-only.jsonl" >"$l"
+t_assert_eq parked "$(rc_park_denials_stage plan "$work/dn/st/plan")" "stage with a repeated denial is parked"
+t_assert_eq 1 "$(dn_heads "$UD/PARKED.md")" "a repeated denial counts once"
+dn_ud st2
+l="$(rc_launch_next "$work/dn/st2/plan")"
+cat "$DFX/signal-ok.jsonl" >"$l"
+rc=0
+out="$(rc_park_denials_stage plan "$work/dn/st2/plan")" || rc=$?
+t_assert_eq none "$out" "a clean stage prints none"
+t_assert_eq 0 "$rc" "a clean stage returns 0"
+t_assert_exit 1 test -e "$work/dn/st2/PARKED.md"
+dn_ud st3
+l="$(rc_launch_next "$work/dn/st3/plan")"
+cat "$DFX/denial-system-only.jsonl" >"$l"
+l="$(rc_launch_next "$work/dn/st3/plan")"
+cat "$DFX/denial-result-only.jsonl" >"$l"
+t_assert_eq parked "$(rc_park_denials_stage plan "$work/dn/st3/plan")" "stage with two denied families is parked"
+t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "two denied families: two entries"
+dn_ud st4
+rc=0
+out="$(rc_denials_stage "$work/dn/st4/plan" 2>/dev/null)" || rc=$?
+t_assert_eq 1 "$rc" "a stage without launches returns 1"
+t_assert_eq "" "$out" "a stage without launches prints nothing"
+rc=0
+out="$(rc_park_denials_stage plan "$work/dn/st4/plan" 2>"$work/dn/st4.err")" || rc=$?
+t_assert_eq 1 "$rc" "parking a stage without launches returns 1"
+t_assert_eq "" "$out" "parking a stage without launches prints nothing"
+t_assert_contains "$(cat "$work/dn/st4.err")" "nothing parked" "the stage parker says nothing was parked"
+t_assert_exit 1 test -e "$work/dn/st4/PARKED.md"
+
+# failure codes of the reader and the parker
+dn_ud fc
+rc=0
+err="$(rc_denials "$work/dn/missing.jsonl" 2>&1 >/dev/null)" || rc=$?
+t_assert_eq 1 "$rc" "rc_denials on a missing file returns 1"
+t_assert_contains "$err" "cannot read" "missing file message"
+rc=0
+out="$(rc_park_denials plan "$work/dn/missing.jsonl" 2>/dev/null)" || rc=$?
+t_assert_eq 1 "$rc" "rc_park_denials on a missing file returns 1"
+t_assert_eq "" "$out" "rc_park_denials on a missing file prints nothing"
+t_assert_exit 1 test -e "$UD/PARKED.md"
+printf '\377\376\n' >"$work/dn/bad-utf8.jsonl"
+rc=0
+err="$(rc_denials "$work/dn/bad-utf8.jsonl" 2>&1 >/dev/null)" || rc=$?
+t_assert_eq 4 "$rc" "rc_denials on invalid UTF-8 returns 4"
+t_assert_contains "$err" "not valid UTF-8" "invalid UTF-8 message"
+rc=0
+out="$(rc_park_denials plan "$work/dn/bad-utf8.jsonl" 2>/dev/null)" || rc=$?
+t_assert_eq 4 "$rc" "rc_park_denials on invalid UTF-8 returns 4"
+t_assert_eq "" "$out" "rc_park_denials on invalid UTF-8 prints nothing"
+t_assert_exit 1 test -e "$UD/PARKED.md"
+
+# no retry: nothing from a denied command is ever run
+dn_ud nr
+stubs="$work/dn/stubs"
+mkdir -p "$stubs"
+for s in curl wget git claude docker rsync scp; do
+  printf '#!/bin/sh\n: >"%s"\n' "$work/dn/ran.marker" >"$stubs/$s"
+  chmod 755 "$stubs/$s"
+done
+hash -r
+for f in denial-result-only denial-system-only denial-both denial-compound denial-unknown denial-grammar; do
+  PATH="$stubs:$PATH" rc_park_denials plan "$DFX/$f.jsonl" >/dev/null
+  PATH="$stubs:$PATH" rc_denials "$DFX/$f.jsonl" >/dev/null
+done
+for f in "$work/dn/multiline.jsonl" "$work/dn/git-opts.jsonl"; do
+  PATH="$stubs:$PATH" rc_park_denials plan "$f" >/dev/null
+  PATH="$stubs:$PATH" rc_denials "$f" >/dev/null
+done
+hash -r
+t_assert_exit 1 test -e "$work/dn/ran.marker"
+t_assert_eq "claude curl docker git rsync scp wget" "$(find "$stubs" -mindepth 1 | sed 's|.*/||' | sort | tr '\n' ' ' | sed 's/ $//')" "the stub directory is unchanged by the run"
+
+# a repeated run appends again
+dn_ud d1
+rc_park_denials plan "$DFX/denial-result-only.jsonl" >/dev/null
+size1="$(rc_fsize "$UD/PARKED.md")"
+rc_park_denials plan "$DFX/denial-result-only.jsonl" >/dev/null
+size2="$(rc_fsize "$UD/PARKED.md")"
+t_assert_eq 2 "$(dn_heads "$UD/PARKED.md")" "a repeated run appends a second entry"
+if [ "$size2" -gt "$size1" ]; then
+  t_assert_eq grew grew "the file is larger after the second run"
+else
+  t_assert_eq grew "same-or-smaller" "the file is larger after the second run"
+fi
+
+# every embedded Python block is under test
+blocks="$(grep -oE "RC_[A-Z_]+_PY <<'PY'" "$repo_root/plugins/harness/lib/run-common.sh" | sed "s/ <<'PY'//" | sort | tr '\n' ' ')"
+t_assert_eq "RC_COST_PY RC_DENIALS_PY " "$blocks" "every embedded Python block has a test"
 
 t_summary

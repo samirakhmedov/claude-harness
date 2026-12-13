@@ -31,6 +31,15 @@
 # price file, and 3 both when zstd is absent (DEFERRED line on stderr from the collect step) and when a model
 # has no price entry (message naming the model on stderr), so stderr is the only distinguisher. A result event
 # without modelUsage is skipped silently when another result carries it, a known undercount path.
+#
+# Permission denials: rc_denials FILE and rc_denials_stage BASE print one record per distinct (tool, family) of
+# the denials of a launch or of every launch of a stage; rc_park_denials STAGE FILE and rc_park_denials_stage
+# STAGE BASE append one PARKED.md entry per record through rc_park_append (the proposed allow rule is text for
+# the owner, nothing is applied) and print `parked` or `none`. A family that cannot be derived safely is the
+# sentinel `unknown`. Return codes: 0 with `parked` or `none` on stdout; 1 unreadable file or no launch; 3 zstd
+# absent (DEFERRED line from the collect step); 4 Python failure or bad input. `none` means "no denial found"
+# and is not the class `ok`. Only structured fields are read (tool_name, tool_use_id, tool_input,
+# decision_reason_type, and id, name and input of assistant tool_use blocks), never message text.
 
 RC_APOS=$'\xe2\x80\x99'
 
@@ -511,6 +520,286 @@ rc_stage_cost() {
   fi
   rm -f -- "$tmp"
   return "$rc"
+}
+
+# ---------------------------------------------------------------- permission denials
+
+# The denial reader: stdin is the plain stream of one launch or of a whole stage, argv is unused. Output: one
+# line per distinct (tool, family), sorted: tool TAB family TAB reasons TAB rule. Only structured fields are read.
+# No part of a command is run; the command is only split into words to derive the program (family).
+# Exit code 4: the stream is not valid UTF-8.
+IFS= read -r -d '' RC_DENIALS_PY <<'PY' || true
+import json
+import re
+import shlex
+import sys
+
+REASON_TYPES = ("rule", "mode", "classifier", "asyncAgent")
+TOOL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+SUBCMD = re.compile(r"[a-z][a-z0-9-]*")
+PUNCT = "();<>|&\n"
+REJECT = re.compile(r"[\\`#]|\$\(|<\(|>\(|=\(|'[();<>|&\n]+'|\"[();<>|&\n]+\"")
+RESERVED = ("!", "{", "}", "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "time", "esac")
+NOLIST = ("for", "select", "case")
+SUBCOMMAND_PROGRAMS = ("git",)
+VALUE_OPTS = ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix")
+UNSAFE_CHARS = ",()*=/:@"
+NO_RULE = "none: the command is not in the stream"
+
+
+def safe_family(fam):
+    if not fam or len(fam) > 120:
+        return "unknown"
+    for ch in fam:
+        if ch in UNSAFE_CHARS or ord(ch) < 32 or ord(ch) == 127:
+            return "unknown"
+    return fam
+
+
+def git_family(rest):
+    k = 0
+    while k < len(rest):
+        w = rest[k]
+        k += 1
+        if w.startswith("-"):
+            if w in VALUE_OPTS:
+                k += 1
+            continue
+        if SUBCMD.fullmatch(w):
+            return "git " + w
+    return "git"
+
+
+def command_family(words):
+    j = 0
+    while j < len(words) and (ASSIGN.match(words[j]) or words[j] in RESERVED):
+        j += 1
+    if j >= len(words):
+        return None
+    prog = words[j]
+    if prog in NOLIST:
+        return None
+    if prog in SUBCOMMAND_PROGRAMS:
+        return safe_family(git_family(words[j + 1:]))
+    return safe_family(prog)
+
+
+def add_family(fams, fam):
+    if fam is not None and fam not in fams:
+        fams.append(fam)
+
+
+def bash_families(cmd):
+    if not isinstance(cmd, str):
+        return None
+    cmd = cmd.replace("\\\n", "")
+    if REJECT.search(cmd):
+        return None
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return None
+    tokens.append(";")
+    fams = []
+    words = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if all(c in PUNCT for c in tok):
+            if "<<" in tok:
+                add_family(fams, command_family(words))
+                add_family(fams, "unknown")
+                return fams
+            if "<" in tok or ">" in tok:
+                i += 1
+                continue
+            add_family(fams, command_family(words))
+            words = []
+            continue
+        words.append(tok)
+    return fams
+
+
+def first_str(*vals):
+    for v in vals:
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+    data = sys.stdin.read()
+except UnicodeDecodeError:
+    sys.stderr.write("rc_denials: the stream is not valid UTF-8\n")
+    sys.exit(4)
+
+uses = {}
+denials = {}
+counter = [0]
+
+
+def denial_for(tid):
+    if isinstance(tid, str) and tid:
+        key = tid
+    else:
+        counter[0] += 1
+        key = ("noid", counter[0])
+    if key not in denials:
+        denials[key] = {"rtool": None, "stool": None, "rinput": None, "reasons": set()}
+    return key, denials[key]
+
+
+for line in data.split("\n"):
+    if not line.strip():
+        continue
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(ev, dict):
+        continue
+    kind = ev.get("type")
+    if kind == "assistant":
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "tool_use" and isinstance(item.get("id"), str):
+                    uses[item["id"]] = (item.get("name"), item.get("input"))
+    elif kind == "system" and ev.get("subtype") == "permission_denied":
+        _key, d = denial_for(ev.get("tool_use_id"))
+        if d["stool"] is None:
+            d["stool"] = first_str(ev.get("tool_name"))
+        rt = ev.get("decision_reason_type")
+        if isinstance(rt, str) and rt in REASON_TYPES:
+            d["reasons"].add(rt)
+    elif kind == "result":
+        pd = ev.get("permission_denials")
+        if isinstance(pd, list):
+            for ent in pd:
+                if not isinstance(ent, dict):
+                    continue
+                _key, d = denial_for(ent.get("tool_use_id"))
+                if d["rtool"] is None:
+                    d["rtool"] = first_str(ent.get("tool_name"))
+                if d["rinput"] is None and isinstance(ent.get("tool_input"), dict):
+                    d["rinput"] = ent.get("tool_input")
+
+groups = {}
+for key, d in denials.items():
+    use = uses.get(key) if isinstance(key, str) else None
+    use_name = use[0] if use else None
+    use_input = use[1] if use else None
+    tool = first_str(d["rtool"], d["stool"], use_name)
+    if tool is None or not TOOL_RE.fullmatch(tool):
+        tool = "unknown"
+    if isinstance(d["rinput"], dict):
+        inp = d["rinput"]
+    elif isinstance(use_input, dict):
+        inp = use_input
+    else:
+        inp = None
+    if tool == "unknown":
+        fams = ["unknown"]
+    elif tool != "Bash":
+        fams = [tool]
+    else:
+        cmd = inp.get("command") if isinstance(inp, dict) else None
+        fams = bash_families(cmd)
+        if not fams:
+            fams = ["unknown"]
+    for family in fams:
+        if family == "unknown":
+            rule = NO_RULE
+        elif tool == "Bash":
+            rule = "Bash(%s:*)" % family
+        else:
+            rule = tool
+        slot = groups.setdefault((tool, family), [set(), rule])
+        slot[0].update(d["reasons"])
+
+for tool, family in sorted(groups):
+    reasons, rule = groups[(tool, family)]
+    sys.stdout.write("\t".join((tool, family, ",".join(sorted(reasons)) or "unknown", rule)) + "\n")
+PY
+
+# rc_denials FILE: reads the plain stream FILE and prints one line per distinct (tool, family):
+# tool TAB family TAB decision_reason_type values joined with commas (unknown when no system line names one)
+# TAB proposed allow rule. Prints nothing when the stream has no denial. Returns 1 when FILE is not a readable
+# regular file and 4 when the Python reader fails. No part of any command is executed.
+rc_denials() {
+  local f="$1" out="" rc=0
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    printf 'rc_denials: cannot read %s\n' "$f" >&2
+    return 1
+  fi
+  out="$(python3 -I -c "$RC_DENIALS_PY" <"$f")" || rc=4
+  if [ "$rc" = 0 ] && [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  fi
+  return "$rc"
+}
+
+# rc_denials_stage BASE: like rc_denials over every launch of the stage (rc_stage_collect). Returns the collect
+# code (1 or 3) or 4 for a Python failure; nothing is printed on stdout unless the read succeeded.
+rc_denials_stage() {
+  local base="$1" tmp rc=0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/rc-stage.XXXXXX")" || return 1
+  rc_stage_collect "$base" "$tmp" || rc=$?
+  if [ "$rc" = 0 ]; then
+    rc_denials "$tmp" || rc=$?
+  fi
+  rm -f -- "$tmp"
+  return "$rc"
+}
+
+# rc_park_denial_records STAGE RECORDS (private): appends one PARKED.md entry per record line and prints
+# `parked` when at least one entry was appended, else `none`.
+rc_park_denial_records() {
+  local stage="$1" records="$2" tool family reasons rule n=0
+  while IFS=$'\t' read -r tool family reasons rule; do
+    [ -n "$tool" ] || continue
+    rc_park_append "$stage" "$(printf 'PERMISSION-DENIED: tool=%s family=%s decision_reason_type=%s\nproposed allow rule: %s' "$tool" "$family" "$reasons" "$rule")"
+    n=$((n + 1))
+  done <<<"$records"
+  if [ "$n" -gt 0 ]; then
+    echo parked
+  else
+    echo none
+  fi
+}
+
+# rc_park_denials STAGE FILE: parks every distinct (tool, family) denial of the launch FILE through
+# rc_park_append and prints `parked` or `none`; returns 0. When FILE cannot be read nothing is printed or
+# appended and the reader code (1 or 4) is returned (fail closed, no guessed class).
+rc_park_denials() {
+  local stage="$1" file="$2" records rc=0
+  records="$(rc_denials "$file")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    return "$rc"
+  fi
+  rc_park_denial_records "$stage" "$records"
+  return 0
+}
+
+# rc_park_denials_stage STAGE BASE: like rc_park_denials over every launch of the stage. When a launch cannot
+# be read nothing is printed or appended, a message goes to stderr and the code (1, 3 or 4) is returned.
+rc_park_denials_stage() {
+  local stage="$1" base="$2" records rc=0
+  records="$(rc_denials_stage "$base")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "rc_park_denials_stage: a launch of $base is not readable, nothing parked" >&2
+    return "$rc"
+  fi
+  rc_park_denial_records "$stage" "$records"
+  return 0
 }
 
 # ---------------------------------------------------------------- live-budget metering
