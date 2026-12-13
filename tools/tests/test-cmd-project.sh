@@ -7,6 +7,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 P="$root/plugins/harness"
@@ -21,6 +22,7 @@ t_assert_exit 0 bash "$P/bin/harness-ladder" check --files "$F" --plugin-root "$
 
 # ---- first body line is the exact injection and it is the only line starting with the marker
 first="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && NF { print; exit }' "$F")"
+# shellcheck disable=SC2016
 case "$first" in
   '!`"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage prepare --plugin-root "${CLAUDE_PLUGIN_ROOT}"`') t_assert_eq 0 0 "first body line is the exact injection" ;;
   *) t_assert_eq "injection" "$first" "first body line is the exact injection" ;;
@@ -106,5 +108,70 @@ done
 t_assert_eq 9 "$(grep -c '^## Stage [1-9]' "$PF")" "project-flow has nine stage headings"
 t_assert_contains "$(cat "$P/commands/run-card.md")" 'harness-project" card-context' "run-card.md names harness-project card-context"
 t_assert_contains "$(cat "$root/CLAUDE.md")" "fl-decomposer" "CLAUDE.md names fl-decomposer"
+
+# ---- brief intake: --brief-file, the three --project cases and the refusals
+# shellcheck disable=SC2016
+intake_pins=(
+  '[--brief-file PATH]'
+  'alloc "<HARNESS_ROOT>/.tasks" --slug "<slug>" --brief-file "<path>"'
+  '--prefix "<PREFIX>" --number "<NNN>" --slug "<slug>" --exact'
+  'The key never comes from a token inside the brief.'
+  'an existing id resumes'
+  'an unknown id with a brief allocates exactly that id'
+  'an unknown id without a brief is refused and allocates nothing'
+  'refuses and names that project'
+  'stop when the printed id differs from the requested id'
+  'a brief file and brief text together stop the command before anything is written'
+  'a brief file with an existing id stops the command before anything is written'
+  'A non-zero exit of `alloc` stops the command'
+  'the script writes `$TASK_DIR/project.md` and `$TASK_DIR/task.md`'
+  'the Write tool is never used for a brief file'
+  'this command never opens a brief file itself'
+  'else stop and name the directory'
+  'Resumed project (`--project ID` with an existing directory, step 2)'
+  'Resume (`--project ID` with an existing directory) follows six rules.'
+  'This is a new project: steps 4 to 7 run.'
+)
+intake_old=(
+  'If the brief contains a task key'
+  'with the Write tool, both with the heading'
+  'task key of the form'
+)
+
+# intake_ok <file>: succeeds only when every pinned sentence is present and no 0.3.0 phrase is left.
+intake_ok() {
+  local f="$1" p
+  for p in "${intake_pins[@]}"; do
+    grep -qF -- "$p" "$f" || return 1
+  done
+  for p in "${intake_old[@]}"; do
+    if grep -qF -- "$p" "$f"; then return 1; fi
+  done
+  return 0
+}
+
+t_assert_exit 0 intake_ok "$F"
+for p in "${intake_pins[@]}"; do
+  t_assert_contains "$body" "$p" "project.md pins: $p"
+  t_assert_eq 1 "$(grep -cF -- "$p" "$F")" "pinned sentence is on exactly one line: $p"
+done
+for p in "${intake_old[@]}"; do
+  t_assert_not_contains "$body" "$p" "project.md has no 0.3.0 phrase: $p"
+done
+
+# Planted copies: each drops one pinned line (a line filter, no sed -i), so the checker must fail on it.
+pd="$(t_tmpdir)"
+grep -vF -e 'refuses and names that project' "$F" >"$pd/no-other-slug.md" || true
+t_assert_exit 1 intake_ok "$pd/no-other-slug.md"
+grep -vF -e 'an unknown id without a brief is refused and allocates nothing' "$F" >"$pd/no-unknown-id-refusal.md" || true
+t_assert_exit 1 intake_ok "$pd/no-unknown-id-refusal.md"
+i=0
+for p in "${intake_pins[@]}"; do
+  i=$((i + 1))
+  grep -vF -e "$p" "$F" >"$pd/cut-$i.md" || true
+  t_assert_exit 1 intake_ok "$pd/cut-$i.md"
+done
+{ cat "$F"; printf '%s\n' 'If the brief contains a task key of the form <LETTERS>-<digits>, add a prefix and a number.'; } >"$pd/old-step.md"
+t_assert_exit 1 intake_ok "$pd/old-step.md"
 
 t_summary
