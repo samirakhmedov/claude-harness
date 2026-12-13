@@ -174,4 +174,51 @@ done
 { cat "$F"; printf '%s\n' 'If the brief contains a task key of the form <LETTERS>-<digits>, add a prefix and a number.'; } >"$pd/old-step.md"
 t_assert_exit 1 intake_ok "$pd/old-step.md"
 
+# ---- research web lint: explicit log operands, placed before the research critic gate
+web_log_markers=(
+  'CLAUDE_CODE_SESSION_ID'
+  'subagents'
+  'PARKED.md'
+  'RSL-FETCHFAIL'
+  'unverified'
+  'DEFERRED (owner-consent)'
+  'not a letter or digit'
+)
+
+# web_log_ok <file>: succeeds only when the lint call carries explicit --web-log operands, precedes the first
+# research critic mention, and no line globs or lists the transcript root.
+web_log_ok() {
+  local f="$1" rl cr m
+  grep -qE -- 'research-lint.*--web-log|--web-log.*research-lint' "$f" || return 1
+  rl="$(grep -n 'research-lint' "$f" | head -n 1 | cut -d: -f1 || true)"
+  cr="$(grep -n 'research\.critic' "$f" | head -n 1 | cut -d: -f1 || true)"
+  if [ -z "$rl" ] || [ -z "$cr" ] || [ "$rl" -ge "$cr" ]; then return 1; fi
+  if grep -oE -- '--web-log [^ ]+' "$f" | grep -qE -- '[*?[]'; then return 1; fi
+  if grep -qE 'projects[^ ]*[*?[]' "$f"; then return 1; fi
+  if grep -qE '(ls|find)[^`]*projects["'"'"']?([[:space:]]|$)' "$f"; then return 1; fi
+  for m in "${web_log_markers[@]}"; do
+    grep -qF -- "$m" "$f" || return 1
+  done
+  return 0
+}
+
+rl="$(grep -n 'research-lint' "$F" | head -n 1 | cut -d: -f1 || true)"
+cr="$(grep -n 'research\.critic' "$F" | head -n 1 | cut -d: -f1 || true)"
+if [ -n "$rl" ] && [ -n "$cr" ] && [ "$rl" -lt "$cr" ]; then t_assert_eq 0 0 "research-lint precedes the research critic gate"; else t_assert_eq 0 1 "research-lint precedes the research critic gate"; fi
+
+t_assert_exit 0 web_log_ok "$F"
+
+# Planted copies: each must fail the checker. Built with cat, printf and grep -v only.
+{ cat "$F"; printf '%s\n' '--web-log ~/.claude/projects/*/*.jsonl'; } >"$pd/plant-glob.md"
+t_assert_exit 1 web_log_ok "$pd/plant-glob.md"
+{ cat "$F"; printf '%s\n' 'ls ~/.claude/projects'; } >"$pd/plant-ls.md"
+t_assert_exit 1 web_log_ok "$pd/plant-ls.md"
+{ cat "$F"; printf '%s\n' "find ~/.claude/projects -name '*.jsonl'"; } >"$pd/plant-find.md"
+t_assert_exit 1 web_log_ok "$pd/plant-find.md"
+# shellcheck disable=SC2016 # the planted call line is literal text, its variables must not expand
+{ grep -vF -e 'research-lint' "$F" || true; printf '%s\n' '"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" research-lint "$TASK_DIR/research" --web-log "$TASK_DIR/execution/unattended/task.stdout.jsonl"'; } >"$pd/plant-late.md"
+t_assert_exit 1 web_log_ok "$pd/plant-late.md"
+grep -v -e '--web-log' "$F" >"$pd/plant-no-flag.md" || true
+t_assert_exit 1 web_log_ok "$pd/plant-no-flag.md"
+
 t_summary

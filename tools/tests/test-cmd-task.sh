@@ -7,6 +7,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 P="$root/plugins/harness"
@@ -24,6 +25,7 @@ mode="$(jq -r '.preflight_mode' "$P/ladder/ladder.json")"
 first="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && NF { print; exit }' "$F")"
 case "$mode" in
   inject+hook)
+    # shellcheck disable=SC2016 # the single-quoted pattern holds literal backtick and dollar text
     case "$first" in
       '!`"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage prepare --plugin-root "${CLAUDE_PLUGIN_ROOT}"`') t_assert_eq 0 0 "first body line is the exact injection" ;;
       *) t_assert_eq "injection" "$first" "first body line is the exact injection" ;;
@@ -72,6 +74,7 @@ done
 
 # ---- an existing task id with no brief text reads the brief from the task directory and never allocates
 t_assert_contains "$body" "is never allocated again" "existing --task id is never re-allocated"
+# shellcheck disable=SC2016 # the needle is literal prose with backticks and a dollar sign
 t_assert_contains "$body" 'read the brief from `$TASK_DIR/task.md`' "existing --task id reads the brief from task.md"
 
 # ---- never closes the task
@@ -81,5 +84,47 @@ if grep -nE '(^|[^._a-z])status=done' "$F" >/dev/null; then t_assert_eq 0 1 "top
 if grep -n 'python3' "$F" >/dev/null; then t_assert_eq 0 1 "inline python snippet"; else t_assert_eq 0 0 "no inline python snippet"; fi
 if grep -nE '(critic|iteration)[^.]*cap[^.]*[0-9]|max.parallel[^.]*[0-9]' "$F" >/dev/null; then t_assert_eq 0 1 "numeric default in prose"; else t_assert_eq 0 0 "no numeric critic cap or max_parallel"; fi
 if grep -nE 'subagent_type:[[:space:]]*"general-purpose"' "$F" >/dev/null; then t_assert_eq 0 1 "general-purpose fallback"; else t_assert_eq 0 0 "no general-purpose fallback"; fi
+
+# ---- the research web lint runs before the critic gate with explicit --web-log operands and never globs the transcript store
+# web_log_ok <file>: exit 0 when the file wires the lint correctly, 1 otherwise.
+web_log_ok() {
+  local f="$1" a b op
+  grep -E -- 'research-lint.*--web-log|--web-log.*research-lint' "$f" >/dev/null || return 1
+  a="$(grep -n 'research-lint' "$f" | head -n 1 | cut -d: -f1)"
+  b="$(grep -n '^## Critic gate for research and spec' "$f" | head -n 1 | cut -d: -f1)"
+  { [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; } || return 1
+  while IFS= read -r op; do
+    case "${op#--web-log }" in
+      *'*'* | *'?'* | *'['*) return 1 ;;
+    esac
+  done < <(grep -oE -- '--web-log [^ ]+' "$f" || true)
+  if grep -E 'projects[^ ]*[*?[]' "$f" >/dev/null; then return 1; fi
+  if grep -E '(ls|find)[^`]*projects["'"'"']?([[:space:]]|$)' "$f" >/dev/null; then return 1; fi
+  local k
+  for k in 'CLAUDE_CODE_SESSION_ID' 'subagents' 'PARKED.md' 'RSL-FETCHFAIL' 'unverified' 'DEFERRED (owner-consent)' 'not a letter or digit'; do
+    grep -qF -- "$k" "$f" || return 1
+  done
+  return 0
+}
+
+t_assert_exit 0 web_log_ok "$F"
+
+rl="$(grep -n 'research-lint' "$F" | head -n 1 | cut -d: -f1)"
+cg="$(grep -n '^## Critic gate for research and spec' "$F" | head -n 1 | cut -d: -f1)"
+if [ -n "$rl" ] && [ -n "$cg" ] && [ "$rl" -lt "$cg" ]; then t_assert_eq 0 0 "research-lint precedes the critic gate"; else t_assert_eq 0 1 "research-lint precedes the critic gate"; fi
+
+# Planted copies (cat, printf and grep -v only, no sed -i): the checker must fail on each.
+wd="$(t_tmpdir)"
+{ cat "$F"; printf '%s\n' '--web-log ~/.claude/projects/*/*.jsonl'; } >"$wd/glob-operand.md"
+t_assert_exit 1 web_log_ok "$wd/glob-operand.md"
+{ cat "$F"; printf '%s\n' 'ls ~/.claude/projects'; } >"$wd/list-root.md"
+t_assert_exit 1 web_log_ok "$wd/list-root.md"
+{ cat "$F"; printf '%s\n' "find ~/.claude/projects -name '*.jsonl'"; } >"$wd/find-root.md"
+t_assert_exit 1 web_log_ok "$wd/find-root.md"
+# shellcheck disable=SC2016 # the appended call line is literal text
+{ grep -v 'research-lint' "$F" || true; printf '%s\n' '"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" research-lint "$TASK_DIR/research" --web-log <file>'; } >"$wd/lint-after-gate.md"
+t_assert_exit 1 web_log_ok "$wd/lint-after-gate.md"
+grep -v -e '--web-log' "$F" >"$wd/no-flag.md" || true
+t_assert_exit 1 web_log_ok "$wd/no-flag.md"
 
 t_summary
