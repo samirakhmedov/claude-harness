@@ -1,0 +1,8 @@
+{
+  "status": "running",
+  "merge": {
+    "from": "MERGE_FROM_SHA",
+    "to": "MERGE_TO_SHA",
+    "main": "main"
+  }
+}
