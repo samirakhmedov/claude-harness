@@ -2,16 +2,22 @@
 
 One walkthrough of `/harness:project`: a large brief becomes a prepared board of cards that the card loop can run. The command prepares everything and prints a launch line; it never starts the run. The example project id is `ABC-001-shop`. Step order, tiers and skippability are data in `${CLAUDE_PLUGIN_ROOT}/ladder/ladder.json` (profile `project`); contracts are in `${CLAUDE_PLUGIN_ROOT}/docs/conventions.md` (sections 5, 9, 14, 17), which wins on any disagreement. The command text is `${CLAUDE_PLUGIN_ROOT}/commands/project.md`; the deterministic gates are the subcommands of `harness-project`, none of which runs a model. Everything is in English.
 
-Start: `/harness:project "<brief>" [--project ID] [--lane-prefix P] [--max-cards N]`. The project directory is `.tasks/ABC-001-shop/` and it always runs in place (no worktree). The board is created under `.tasks/ABC-001-shop/board`.
+Start: `/harness:project "<brief>" [--brief-file PATH] [--project ID] [--lane-prefix P] [--max-cards N]`. The project directory is `.tasks/ABC-001-shop/` and it always runs in place (no worktree). The board is created under `.tasks/ABC-001-shop/board`.
 
 The nine stages below group the ladder stages `prepare`, `research`, `spec`, `decompose`, `sweep` and `launch`. Each stage ends with `harness-ladder audit`, a handoff in `handoff/<stage>.md` and the next stage refuses to start on an incomplete ledger.
 
 ## Stage 1: Preflight and intake
 
-- Command: the preflight injection of the command, then `harness-state alloc` for a new project and `harness-preflight --stage prepare --task ABC-001-shop --ensure-isolation --in-place`.
-- Writes: `project.md`, `task.md` (both `# ABC-001-shop` plus the brief unchanged), `flow-config.json` with `"profile": "project"`, `state.json`, and the intake values `project.board_dir`, `project.lane_prefix`, `project.max_cards`.
+- Command: the preflight injection of the command, then `harness-state alloc` for a new project (with `--brief-file` when a brief file is given; with `--prefix`, `--number`, `--slug` and `--exact` for an unknown `--project` id) and `harness-preflight --stage prepare --task ABC-001-shop --ensure-isolation --in-place`.
+- Writes: `project.md`, `task.md` (both `# ABC-001-shop`, a blank line and the brief unchanged; with a brief file the script writes them, with brief text the command writes them with the Write tool), `flow-config.json` with `"profile": "project"`, `state.json`, and the intake values `project.board_dir`, `project.lane_prefix`, `project.max_cards`.
 - Ledger steps: `prepare.preflight` and `prepare.isolation`.
-- Owner actions: give the brief and, optionally, the three flags. A `--project` value that is not `<PREFIX>-<NNN>-<slug>`, a `--lane-prefix` outside `^[A-Za-z0-9][A-Za-z0-9._-]*$` or a `--max-cards` that is not a positive integer stops the command before anything is written.
+- Owner actions: give the brief as text or as a file (`--brief-file PATH`) and, optionally, the flags. The key never comes from a token inside the brief. The checks below run before anything is written:
+  - No `--project`: a new project; the key comes from the workspace-prefix allocation.
+  - `--project ID` with an existing directory: an existing id resumes (see Resume); a brief file with an existing id stops the command before anything is written.
+  - `--project ID` with no such directory and a brief: an unknown id with a brief allocates exactly that id (the script is called with `--exact`).
+  - `--project ID` with no such directory and no brief: an unknown id without a brief is refused and allocates nothing.
+  - `--project ID` with no such directory, where another project holds the same `<PREFIX>-<NNN>` with another slug: the command refuses and names that project, and allocates nothing.
+  - A `--project` value that is not `<PREFIX>-<NNN>-<slug>`, a `--lane-prefix` outside `^[A-Za-z0-9][A-Za-z0-9._-]*$`, a `--max-cards` that is not a positive integer, or a brief file together with brief text stops the command before anything is written. A missing, empty, whitespace-only, unreadable or secret-path brief file is refused by the script (exit 3 or 4) and nothing is allocated.
 
 ## Stage 2: Scope and research
 
@@ -110,6 +116,7 @@ harness-run --cards --board-dir <absolute path of .tasks/ABC-001-shop/board> --l
 Re-run `/harness:project --project ABC-001-shop`; no brief is needed because it is in `project.md`.
 
 - The id must match `<PREFIX>-<NNN>-<slug>` and `state.json` plus `flow-config.json` (profile `project`) must exist, else the command stops.
+- A `--brief-file` passed with an existing id stops the command: the brief is already in `project.md`.
 - A stage is skipped when its phase is done: `prepare` when `prepare.isolation` is recorded, the others when `phases.flow_<stage>.status` is `done`. The run resumes at the first stage that is not done.
 - Inside a stage a step with a `steps.<id>` entry is not repeated, except the gates `decompose.lint`, `decompose.coverage`, `sweep.readiness` and the access check, which are recomputed at every stage entry.
 - When `launch` is already done, a re-run only reprints the readiness summary and the launch line; `materialize` stays idempotent.
