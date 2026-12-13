@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers of the unattended runners (bin/harness-run and the card loop). Sourced, never executed.
 # Requires lib/portable.sh to be sourced first. Bash 3.2 compatible; no GNU-only tools.
 #
@@ -11,6 +12,25 @@
 # Classifier sources (the only places a message may be matched): S1 exit code, S2 stderr, S3 final result
 # line, S4 system lines. Assistant, user and tool-result content is never matched. The credentials file is
 # never read; the login state comes from `claude auth status` and from the stage output.
+#
+# Launch streams: every claude launch of a stage writes its own <base>.<NNN>.stdout.jsonl (rc_launch_next names
+# it, never overwriting). rc_seal compresses a finished launch file once to <base>.<NNN>.stdout.jsonl.zst and
+# removes the plain copy only after the sealed copy verifies. rc_launch_files lists the launches of a stage and
+# rc_stream_cat reads one, plain or sealed. The zstd tool is required for sealing and for reading .zst files;
+# when it is absent rc_seal and rc_stream_cat return 3 with a DEFERRED line and keep the plain file.
+#
+# Stage readers: rc_stage_collect joins all launches of a stage, rc_signal_text_stage and rc_classify_stage
+# classify over every launch (rc_classify_stage returns 2 and prints nothing when a launch is not readable) and
+# rc_stage_cost BASE PRICE_FILE prints the stage cost with six decimals, recomputed with python3 from the
+# per-model token counts: per session and model the maximum of each token field over all result events, then
+# the sum over sessions, so a resumed result that repeats earlier spend counts once. Price file (JSON):
+# {"schema":1,"retrieved":"<date>","unit":"usd-per-million-tokens","models":{"<model id>":{"input":"<dec>",
+# "output":"<dec>","cache_read":"<dec>","cache_write":"<dec>"}}}; prices are decimal strings, cache_write prices
+# every cacheCreationInputTokens token, web search requests are not priced. rc_stage_cost returns 1 for an
+# unreadable launch or a stage without launches, 2 when no result carries modelUsage, 4 for bad input or a bad
+# price file, and 3 both when zstd is absent (DEFERRED line on stderr from the collect step) and when a model
+# has no price entry (message naming the model on stderr), so stderr is the only distinguisher. A result event
+# without modelUsage is skipped silently when another result carries it, a known undercount path.
 
 RC_APOS=$'\xe2\x80\x99'
 
@@ -36,6 +56,12 @@ rc_log() { printf '%s %s\n' "$(rc_utc_now)" "$*" >>"$UD/driver.log"; }
 
 # ---------------------------------------------------------------- classifier
 
+# rc_signal_filter: reads JSONL on stdin and prints S3 and S4 (one value per line) of its system and result events.
+rc_signal_filter() {
+  { jq -cR 'fromjson? | select(.type=="system" or .type=="result")' 2>/dev/null || true; } \
+    | { jq -r '(.result // "" | tostring), (.error // "" | tostring), (.error_status // "" | tostring), (.subtype // "" | tostring)' 2>/dev/null || true; }
+}
+
 # rc_signal_text FILE [STDERR_FILE]: prints S2, S3 and S4 (one value per line). Never reads assistant or user content.
 rc_signal_text() {
   local f="$1" e="${2:-}"
@@ -43,8 +69,7 @@ rc_signal_text() {
     cat -- "$e" || true
   fi
   if [ -f "$f" ]; then
-    { jq -cR 'fromjson? | select(.type=="system" or .type=="result")' "$f" 2>/dev/null || true; } \
-      | { jq -r '(.result // "" | tostring), (.error // "" | tostring), (.error_status // "" | tostring), (.subtype // "" | tostring)' 2>/dev/null || true; }
+    rc_signal_filter <"$f"
   fi
   return 0
 }
@@ -67,11 +92,11 @@ rc_has_429() {
   grep -qE '(^|[^0-9A-Za-z])429([^0-9A-Za-z]|$)' <<<"$1"
 }
 
-# rc_classify FILE STDERR EXIT PHASE_DONE PARKED_GREW [AUTH_MARKER]
-# Prints one of: ok, parked, auth-expired, usage-limit, transient, failed.
+# rc_classify_text TEXT EXIT PHASE_DONE PARKED_GREW [AUTH_MARKER]
+# Prints one of: ok, parked, auth-expired, usage-limit, transient, failed, deciding from the signal TEXT.
 # Exit 143 (the driver ended a lingering process after its final event) counts as 0 when the phase is done.
-rc_classify() {
-  local f="$1" e="$2" rc="$3" done_="$4" grew="$5" marker="${6:-}" text
+rc_classify_text() {
+  local text="$1" rc="$2" done_="$3" grew="$4" marker="${5:-}"
   if [ "$done_" != yes ] && [ "$grew" = yes ]; then
     echo parked
     return 0
@@ -80,7 +105,6 @@ rc_classify() {
     echo ok
     return 0
   fi
-  text=$(rc_signal_text "$f" "$e")
   if rc_has_auth_text "$text" || grep -qFx 'authentication_failed' <<<"$text" \
     || { [ -n "$marker" ] && [ -e "$marker" ]; }; then
     echo auth-expired
@@ -99,6 +123,14 @@ rc_classify() {
     return 0
   fi
   echo failed
+}
+
+# rc_classify FILE STDERR EXIT PHASE_DONE PARKED_GREW [AUTH_MARKER]
+# Prints one of: ok, parked, auth-expired, usage-limit, transient, failed (see rc_classify_text).
+rc_classify() {
+  local f="$1" e="$2" rc="$3" done_="$4" grew="$5" marker="${6:-}" text
+  text=$(rc_signal_text "$f" "$e")
+  rc_classify_text "$text" "$rc" "$done_" "$grew" "$marker"
 }
 
 # rc_limit_line FILE STDERR: the first signal line that names a limit, or nothing.
@@ -182,6 +214,305 @@ rc_usage_append() {
   printf '%s\t%s\t%s\t%s\t%s\n' "$(rc_utc_now)" "$2" "$3" "${4:--}" "$5" >>"$f"
 }
 
+# ---------------------------------------------------------------- launch streams
+
+# rc_launch_next BASE: creates the empty file BASE.NNN.stdout.jsonl for the next free NNN (highest existing
+# NNN, plain or sealed, plus one; 001 when none) and prints its path. The file is created with noclobber, so
+# an existing file is never overwritten; a lost race retries with the next number, three times at most.
+# Returns 1 with a message on stderr beyond 999 or when the file cannot be created (no directory is created).
+rc_launch_next() {
+  local base="$1" p rest n max=0 tries=0 f
+  for p in "$base".[0-9][0-9][0-9].stdout.jsonl "$base".[0-9][0-9][0-9].stdout.jsonl.zst; do
+    [ -e "$p" ] || continue
+    rest="${p#"$base".}"
+    n=$((10#${rest%%.*}))
+    if [ "$n" -gt "$max" ]; then max=$n; fi
+  done
+  n=$((max + 1))
+  while [ "$tries" -lt 3 ]; do
+    if [ "$n" -gt 999 ]; then
+      echo "rc_launch_next: no free launch number under $base" >&2
+      return 1
+    fi
+    f="$(printf '%s.%03d.stdout.jsonl' "$base" "$n")"
+    if (
+      set -C
+      : >"$f"
+    ) 2>/dev/null; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+    [ -e "$f" ] || break
+    n=$((n + 1))
+    tries=$((tries + 1))
+  done
+  echo "rc_launch_next: cannot create a launch file under $base" >&2
+  return 1
+}
+
+# rc_launch_files BASE: the launch files of a stage, one path per line in launch order: the legacy
+# BASE.stdout.jsonl first when present, then each NNN ascending as the plain file, else the sealed one.
+# When both copies of one NNN exist the plain file is listed and a warning goes to stderr.
+rc_launch_files() {
+  local base="$1" p rest nums="" n plain
+  if [ -e "$base.stdout.jsonl" ]; then printf '%s\n' "$base.stdout.jsonl"; fi
+  for p in "$base".[0-9][0-9][0-9].stdout.jsonl "$base".[0-9][0-9][0-9].stdout.jsonl.zst; do
+    [ -e "$p" ] || continue
+    rest="${p#"$base".}"
+    nums="$nums${rest%%.*}"$'\n'
+  done
+  [ -n "$nums" ] || return 0
+  for n in $(printf '%s' "$nums" | sort -u); do
+    plain="$base.$n.stdout.jsonl"
+    if [ -e "$plain" ]; then
+      if [ -e "$plain.zst" ]; then
+        echo "warning: both plain and sealed copy exist, reading the plain file: $plain" >&2
+      fi
+      printf '%s\n' "$plain"
+    elif [ -e "$plain.zst" ]; then
+      printf '%s\n' "$plain.zst"
+    fi
+  done
+  return 0
+}
+
+# rc_stream_cat FILE: writes the bytes of a launch file, plain or sealed (detected by the .zst extension).
+# Returns 1 when the file cannot be read or decompressed, 3 with a DEFERRED line on stderr when a sealed
+# file needs zstd and the tool is absent.
+rc_stream_cat() {
+  local f="$1"
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    echo "rc_stream_cat: cannot read $f" >&2
+    return 1
+  fi
+  case "$f" in
+    *.zst)
+      if ! command -v zstd >/dev/null 2>&1; then
+        echo "DEFERRED (tool-absent:zstd): zstd -dc -- $f" >&2
+        return 3
+      fi
+      if ! zstd -dc -- "$f" 2>/dev/null; then
+        echo "rc_stream_cat: cannot decompress $f" >&2
+        return 1
+      fi
+      ;;
+    *)
+      cat -- "$f" || return 1
+      ;;
+  esac
+  return 0
+}
+
+# rc_seal FILE: compresses a finished launch file once and removes the plain copy only after the sealed
+# copy verifies. FILE must be named <base>.NNN.stdout.jsonl. Prints SEALED <FILE>.zst and returns 0 on
+# success. Returns 1 (plain file kept) for a refused name, an existing sealed copy or a failed compress or
+# verify step; the sealed copy created by this call is removed again. Returns 3 with the DEFERRED line on
+# stdout when zstd is absent (plain file kept). Before the zstd probe only shell builtins run, so the
+# absent-tool case works with a PATH that holds no command.
+rc_seal() {
+  local f="$1" z
+  case "$f" in
+    *.[0-9][0-9][0-9].stdout.jsonl) ;;
+    *)
+      printf 'rc_seal: not a launch file name (<base>.NNN.stdout.jsonl): %s\n' "$f" >&2
+      return 1
+      ;;
+  esac
+  if [ ! -f "$f" ]; then
+    printf 'rc_seal: no such file: %s\n' "$f" >&2
+    return 1
+  fi
+  if ! command -v zstd >/dev/null 2>&1; then
+    printf 'DEFERRED (tool-absent:zstd): zstd -q -o %s.zst %s\n' "$f" "$f"
+    return 3
+  fi
+  z="$f.zst"
+  if [ -e "$z" ]; then
+    printf 'rc_seal: the sealed copy already exists, nothing done: %s\n' "$z" >&2
+    return 1
+  fi
+  if ! zstd -q -o "$z" "$f"; then
+    rm -f -- "$z"
+    printf 'rc_seal: compression failed, plain file kept: %s\n' "$f" >&2
+    return 1
+  fi
+  if ! zstd -tq "$z"; then
+    rm -f -- "$z"
+    printf 'rc_seal: the sealed copy did not verify, plain file kept: %s\n' "$f" >&2
+    return 1
+  fi
+  if ! rm -f -- "$f"; then
+    printf 'rc_seal: cannot remove the plain file after sealing: %s\n' "$f" >&2
+    return 1
+  fi
+  printf 'SEALED %s\n' "$z"
+  return 0
+}
+
+# ---------------------------------------------------------------- stage readers and stage cost
+
+# rc_stage_collect BASE DEST: writes the bytes of every launch of the stage into the file DEST, in launch
+# order, with one newline after each launch so a last line without a newline never merges with the first line
+# of the next launch (both readers ignore the blank lines this adds). Returns 1 or 3 (the code of the failing
+# rc_stream_cat) after naming the failing launch on stderr, and 1 when the stage has no launch file. DEST is a
+# temp file of the caller, so a partly read corrupt archive is never used.
+rc_stage_collect() {
+  local base="$1" dest="$2" files p n=0 rc
+  files="$(rc_launch_files "$base")" || return 1
+  : >"$dest"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    n=$((n + 1))
+    rc=0
+    rc_stream_cat "$p" >>"$dest" || rc=$?
+    if [ "$rc" != 0 ]; then
+      echo "rc_stage_collect: launch not readable: $p" >&2
+      return "$rc"
+    fi
+    printf '\n' >>"$dest"
+  done <<<"$files"
+  if [ "$n" = 0 ]; then
+    echo "rc_stage_collect: no launch files under $base" >&2
+    return 1
+  fi
+  return 0
+}
+
+# rc_signal_text_stage BASE [STDERR_FILE]: the signal text (see rc_signal_text) of every launch of the stage.
+# When a launch cannot be read nothing is printed on stdout and the collect code (1 or 3) is returned.
+rc_signal_text_stage() {
+  local base="$1" e="${2:-}" tmp rc=0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/rc-stage.XXXXXX")" || return 1
+  rc_stage_collect "$base" "$tmp" || rc=$?
+  if [ "$rc" = 0 ]; then
+    rc_signal_text "$tmp" "$e" || rc=$?
+  fi
+  rm -f -- "$tmp"
+  return "$rc"
+}
+
+# rc_classify_stage BASE STDERR EXIT PHASE_DONE PARKED_GREW [AUTH_MARKER]
+# Like rc_classify, but reads the signal text of every launch of the stage. When a launch cannot be read
+# nothing is printed on stdout, a message goes to stderr and 2 is returned (fail closed, no guessed class).
+rc_classify_stage() {
+  local base="$1" e="$2" rc="$3" done_="$4" grew="$5" marker="${6:-}" text out_rc=0
+  text="$(rc_signal_text_stage "$base" "$e")" || out_rc=$?
+  if [ "$out_rc" != 0 ]; then
+    echo "rc_classify_stage: a launch of $base is not readable, no class guessed" >&2
+    return 2
+  fi
+  rc_classify_text "$text" "$rc" "$done_" "$grew" "$marker"
+}
+
+# The cost recompute: stdin is the concatenated stream of a stage, argument 1 the price file. Per session the
+# maximum of every token field of each model over all result events is kept (a resumed result repeats earlier
+# spend), the sessions are added and the tokens are priced per million with exact decimals.
+# Exit codes: 2 no result event carried modelUsage, 3 a model has no price entry, 4 bad input or price file.
+IFS= read -r -d '' RC_COST_PY <<'PY' || true
+import json
+import sys
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, getcontext
+
+getcontext().prec = 60
+FIELDS = (
+    ("inputTokens", "input"),
+    ("outputTokens", "output"),
+    ("cacheReadInputTokens", "cache_read"),
+    ("cacheCreationInputTokens", "cache_write"),
+)
+
+
+def die(code, msg):
+    sys.stderr.write("rc_stage_cost: " + msg + "\n")
+    sys.exit(code)
+
+
+usage = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(ev, dict) or ev.get("type") != "result":
+        continue
+    mu = ev.get("modelUsage")
+    if not isinstance(mu, dict):
+        continue
+    sid = ev.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        die(4, "a result event with modelUsage has no session_id")
+    sess = usage.setdefault(sid, {})
+    for model, tokens in mu.items():
+        if not isinstance(tokens, dict):
+            die(4, "modelUsage of " + model + " is not an object")
+        slot = sess.setdefault(model, {})
+        for key, _name in FIELDS:
+            v = tokens.get(key, 0)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                die(4, "token field " + key + " of " + model + " is not a non-negative integer")
+            if v > slot.get(key, 0):
+                slot[key] = v
+            else:
+                slot.setdefault(key, 0)
+
+if not usage:
+    die(2, "no result event carried modelUsage")
+
+try:
+    with open(sys.argv[1], "r") as fh:
+        table = json.load(fh)
+except (OSError, ValueError, IndexError) as exc:
+    die(4, "cannot read the price file: " + str(exc))
+if not isinstance(table, dict) or type(table.get("schema")) is not int or table.get("schema") != 1:
+    die(4, "the price file must be an object with schema 1")
+models = table.get("models")
+if not isinstance(models, dict):
+    die(4, "the price file has no models object")
+
+total = Decimal(0)
+for sid in sorted(usage):
+    for model in sorted(usage[sid]):
+        entry = models.get(model)
+        if entry is None:
+            die(3, "no price entry for model " + model)
+        if not isinstance(entry, dict):
+            die(4, "the price entry of " + model + " is not an object")
+        for key, name in FIELDS:
+            raw = entry.get(name)
+            if not isinstance(raw, str):
+                die(4, "price " + name + " of " + model + " is not a decimal string")
+            try:
+                price = Decimal(raw)
+            except InvalidOperation:
+                die(4, "price " + name + " of " + model + " is not a decimal string")
+            if not price.is_finite() or price < 0:
+                die(4, "price " + name + " of " + model + " is not a non-negative decimal")
+            total += Decimal(usage[sid][model][key]) * price
+
+cost = (total / Decimal(1000000)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+print(format(cost, "f"))
+PY
+
+# rc_stage_cost BASE PRICE_FILE: the cost of the whole stage in USD with six decimals, recomputed from the
+# per-model token counts of every launch at the prices of PRICE_FILE (see RC_COST_PY). Returns the collect
+# code (1 or 3) or the Python code (2, 3, 4) unchanged; nothing is printed on stdout unless the cost is valid.
+rc_stage_cost() {
+  local base="$1" prices="$2" tmp out rc=0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/rc-stage.XXXXXX")" || return 1
+  rc_stage_collect "$base" "$tmp" || rc=$?
+  if [ "$rc" = 0 ]; then
+    out="$(python3 -I -c "$RC_COST_PY" "$prices" <"$tmp")" || rc=$?
+    if [ "$rc" = 0 ]; then
+      printf '%s\n' "$out"
+    fi
+  fi
+  rm -f -- "$tmp"
+  return "$rc"
+}
+
 # ---------------------------------------------------------------- live-budget metering
 
 # rc_meter_take DIR KEY FILE: runs harness-verify budget-take immediately before a claude launch.
@@ -214,8 +545,10 @@ rc_load_allowlist() {
     RC_ALLOWLIST_ERR="the allowlist template is malformed (needs schema 1 and non-empty core and deny lists of rule strings without commas): $tpl"
     return 1
   fi
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
   RC_DENIED="$(jq -r '.deny | join(",")' "$tpl")"
   if [ -n "${HARNESS_RUN_ALLOWED_TOOLS:-}" ]; then
+    # shellcheck disable=SC2034 # consumed by the script that sources this file
     case "$HARNESS_RUN_ALLOWED_TOOLS" in
       *$'\n'* | ,* | *, | *,,*) RC_ALLOWLIST_ERR="HARNESS_RUN_ALLOWED_TOOLS must be a comma separated list of rules without empty entries"; return 1 ;;
     esac
@@ -223,6 +556,7 @@ rc_load_allowlist() {
     return 0
   fi
   if [ "${HARNESS_RUN_NO_GATE_SHELL:-}" = 1 ]; then g=false; fi
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
   RC_ALLOWED="$(jq -r --argjson g "$g" '(.core + (if $g then .gates else [] end)) | join(",")' "$tpl")"
 }
 
@@ -294,6 +628,6 @@ rc_finish_done() {
   rc_status_write DONE all "all stages done"
   rm -f "$UD/NEEDS-OWNER"
   rc_log "all stages done"
-  rc_notify done
+  rc_notify "done"
   exit 0
 }

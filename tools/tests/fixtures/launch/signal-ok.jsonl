@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-0000000000a1"}
+{"type":"result","subtype":"success","is_error":false,"result":"all good","total_cost_usd":0.01,"session_id":"00000000-0000-4000-8000-0000000000a1","modelUsage":{"claude-sonnet-4-5":{"inputTokens":10,"outputTokens":10,"cacheReadInputTokens":10,"cacheCreationInputTokens":10}}}
