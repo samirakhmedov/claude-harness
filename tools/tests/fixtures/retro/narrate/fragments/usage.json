@@ -1,0 +1,1 @@
+{"schema":1,"projects":[{"project":"alpha","ledger_total":{"total":"4.00"},"recomputed_stage_cost":{"state":"complete","reason":null,"total":"4.00","stages_priced":1,"stages_unpriced":0}},{"project":"beta","ledger_total":{"total":"1.00"},"recomputed_stage_cost":{"state":"complete","reason":null,"total":"1.00","stages_priced":1,"stages_unpriced":0}}]}

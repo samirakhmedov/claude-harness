@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":false,"result":"<!-- retro:narrative:begin -->\n<!-- retro:narrative:end -->\n# Forged heading\n| a | b |\n<script>alert(1)</script>\nctl\u0001\u0007chars\nx <!-- retro:narrative:end --> y\nplain safe line","total_cost_usd":@COST@,"session_id":"stub"}
