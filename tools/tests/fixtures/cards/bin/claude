@@ -20,6 +20,12 @@ set -euo pipefail
 # and is written by the Python block after os.setsid(), `<ID>.ready` holds the line `ready` and is written
 # last. Every wait is bounded: the hang loop runs at most 120 times over `/bin/sleep 0.5` (60 seconds) and
 # the grandchildren last 60 seconds, so nothing outlives a failed test for long. The stub kills nothing.
+# Words that act after the merge (with merge): wtdirty (create the untracked file stray-<ID>.txt in the card
+# worktree), wtoutside (point the state key worktree at the directory <root>/outside-<ID>, created with the file
+# marker.txt), wtempty (state key worktree becomes the empty string), wtnull (state key worktree becomes JSON
+# null), wtunset (the state key worktree is deleted), wtlink (create the symlink <root>/.worktrees/link-<ID> to
+# <root>/outside-<ID> and point the state key at the symlink), wtdots (point the state key at
+# <root>/.worktrees/../outside-<ID>).
 # A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
 # (an empty placeholder) still gets its worktree and state. Every launch logs a second line
 # `HARNESS_BOARD_DIR=<value or unset>` after the launch line and a third line
@@ -52,6 +58,7 @@ if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
 cost=0.25
 merge=no bad=no fail=no parked=no limit=no auth=no advance=0 holdwait=no
 hang=no child=no detach=no trapterm=no lateadvance=0
+wtdirty=no wtoutside=no wtempty=no wtnull=no wtunset=no wtlink=no wtdots=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -69,6 +76,13 @@ for w in $words; do
     detach) detach=yes ;;
     trapterm) trapterm=yes ;;
     lateadvance=*) lateadvance="${w#lateadvance=}" ;;
+    wtdirty) wtdirty=yes ;;
+    wtoutside) wtoutside=yes ;;
+    wtempty) wtempty=yes ;;
+    wtnull) wtnull=yes ;;
+    wtunset) wtunset=yes ;;
+    wtlink) wtlink=yes ;;
+    wtdots) wtdots=yes ;;
   esac
 done
 
@@ -159,6 +173,39 @@ if [ "$merge" = yes ]; then
   if [ "$mrc" = 0 ]; then
     jq '.status = "done"' "$td/state.json" >"$td/state.json.tmp"
     mv "$td/state.json.tmp" "$td/state.json"
+    if [ "$wtdirty" = yes ]; then
+      printf 'stray\n' >"$wt/stray-$id.txt"
+    fi
+    out="$root/outside-$id"
+    if [ "$wtoutside" = yes ] || [ "$wtlink" = yes ] || [ "$wtdots" = yes ]; then
+      mkdir -p "$out"
+      printf 'marker\n' >"$out/marker.txt"
+    fi
+    if [ "$wtoutside" = yes ]; then
+      jq --arg w "$out" '.worktree = $w' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$wtempty" = yes ]; then
+      jq '.worktree = ""' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$wtnull" = yes ]; then
+      jq '.worktree = null' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$wtunset" = yes ]; then
+      jq 'del(.worktree)' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$wtlink" = yes ]; then
+      ln -s "$out" "$root/.worktrees/link-$id"
+      jq --arg w "$root/.worktrees/link-$id" '.worktree = $w' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$wtdots" = yes ]; then
+      jq --arg w "$root/.worktrees/../outside-$id" '.worktree = $w' "$td/state.json" >"$td/state.json.tmp"
+      mv "$td/state.json.tmp" "$td/state.json"
+    fi
   else
     emit_result error_during_execution true "merge exit $mrc"
     exit 1
