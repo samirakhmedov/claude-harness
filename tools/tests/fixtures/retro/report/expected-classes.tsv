@@ -1,0 +1,23 @@
+# Hand-derived oracle: class, count, citation. Rows of a class are in collector class order, then citation order (path bytes, line), at most 5.
+# Classes absent from this list have count 0 in this home.
+# Control lines that feed no class, every count unchanged:
+#   alpha night driver.log:1 and :7 (a launch line and a STOP-file line)
+#   alpha task-a PARKED.md:5 (a risk line: it only sets the bucket of its park entry)
+#   alpha task-a critique-round1.md (the first round never loops by itself)
+#   alpha and beta executor-log.md, the lines that report PASS
+preflight-exit-10	2	projects/alpha/.night/2026-12-12/driver.log:2
+preflight-exit-10	2	projects/alpha/.night/2026-12-12/driver.log:3
+preflight-exit-12	1	projects/alpha/.night/2026-12-12/driver.log:4
+unregistered-agent	1	projects/beta/.tasks/task-b/execution/unattended/PARKED.md:2
+critic-cap-reached	1	projects/alpha/.tasks/task-a/execution/unattended/PARKED.md:2
+identical-revision-loop	1	projects/alpha/.tasks/task-a/critique/critique-round2.md:5
+plan-defect	2	projects/alpha/.tasks/task-a/execution/executor-log.md:2
+plan-defect	2	projects/beta/.tasks/task-b/execution/executor-log.md:2
+park-reason	5	projects/alpha/.night/2026-12-12/driver.log:8
+park-reason	5	projects/alpha/.tasks/task-a/execution/unattended/PARKED.md:1
+park-reason	5	projects/alpha/.tasks/task-a/execution/unattended/PARKED.md:4
+park-reason	5	projects/alpha/.tasks/task-a/execution/unattended/PARKED.md:7
+park-reason	5	projects/beta/.tasks/task-b/execution/unattended/PARKED.md:1
+network-host-block	1	projects/alpha/.tasks/task-a/execution/unattended/PARKED.md:8
+stuck-kill	1	projects/alpha/.night/2026-12-12/driver.log:5
+card-failed	1	projects/alpha/.night/2026-12-12/driver.log:6
