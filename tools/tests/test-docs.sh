@@ -9,6 +9,7 @@ here="${BASH_SOURCE[0]%/*}"
 here="$(cd "$here" && pwd -P)"
 repo_root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
+# shellcheck disable=SC1091
 . "$here/lib.sh"
 
 D="$repo_root/plugins/harness/docs"
@@ -75,7 +76,62 @@ t_assert_eq "2" "$(jq -r '.max_parallel' "$D/templates/flow-config.json")" "max_
 t_assert_exit 0 jq empty "$D/templates/unattended-settings.json"
 
 # ---- twelve topics
-n="$(ls "$D"/topics/*.md | wc -l | tr -d ' ')"
+n="$(find "$D/topics" -name '*.md' | wc -l | tr -d ' ')"
 t_assert_eq 12 "$n" "topic count"
+
+# ---- stream-log and research-lint contract documents
+RL="$D/run-logs.md"
+RS="$D/research-lint.md"
+code_dir="$repo_root/plugins/harness"
+
+t_assert_exit 0 test -f "$RL"
+t_assert_exit 0 test -f "$RS"
+rl_lines="$(wc -l <"$RL" | tr -d ' ')"
+rs_lines="$(wc -l <"$RS" | tr -d ' ')"
+if [ "$rl_lines" -le 90 ]; then t_assert_eq ok ok "run-logs <= 90 lines"; else t_assert_eq "<=90" "$rl_lines" "run-logs line cap"; fi
+if [ "$rs_lines" -le 90 ]; then t_assert_eq ok ok "research-lint <= 90 lines"; else t_assert_eq "<=90" "$rs_lines" "research-lint line cap"; fi
+
+# run-logs.md binds: compressed stream file name, the zstd-absent DEFERRED line, the doctor
+# check name and the retention statement
+t_assert_exit 0 grep -qF -- 'stdout.jsonl.zst' "$RL"
+t_assert_exit 0 grep -qF -- 'DEFERRED (tool-absent:zstd)' "$RL"
+t_assert_exit 0 grep -qF -- 'stream-logs' "$RL"
+t_assert_exit 0 grep -qF -- 'no automatic deletion' "$RL"
+
+# research-lint.md binds: the web-log flag, the manifest path, the owner-consent DEFERRED line,
+# the steering-report heading and the stated gap (no URL or query check)
+t_assert_exit 0 grep -qF -- '--web-log' "$RS"
+t_assert_exit 0 grep -qF -- 'research/raw/<name>/MANIFEST' "$RS"
+t_assert_exit 0 grep -qF -- 'owner-consent' "$RS"
+t_assert_exit 0 grep -qF -- 'DEFERRED (owner-consent)' "$RS"
+t_assert_exit 0 grep -qF -- 'Pages that tried to steer the agent' "$RS"
+t_assert_exit 0 grep -qi -- 'no URL' "$RS"
+t_assert_exit 0 grep -qF -- 'no URL or query check' "$RS"
+
+# drift cross-checks: the strings the documents describe still exist in the code
+t_assert_exit 0 grep -qF -- 'DEFERRED (tool-absent:zstd)' "$code_dir/lib/run-common.sh"
+t_assert_exit 0 grep -qF -- '<base>.<NNN>.stdout.jsonl' "$code_dir/lib/run-common.sh"
+t_assert_exit 0 grep -qF -- 'stream-logs' "$code_dir/bin/harness-doctor"
+t_assert_exit 0 grep -qF -- 'DEFERRED (owner-consent): ' "$code_dir/bin/harness-verify"
+t_assert_exit 0 grep -qF -- 'Pages that tried to steer the agent' "$code_dir/bin/harness-verify"
+
+# every RSL code the verifier emits is named in research-lint.md
+codes="$(grep -o '"RSL-[A-Z-]*"' "$code_dir/bin/harness-verify" | tr -d '"' | sort -u)"
+ncodes="$(printf '%s\n' "$codes" | grep -c . || true)"
+if [ "$ncodes" -ge 12 ]; then t_assert_eq ok ok "RSL code count >= 12"; else t_assert_eq ">=12" "$ncodes" "RSL code count"; fi
+for c in $codes; do
+  t_assert_exit 0 grep -qF -- "$c" "$RS"
+done
+
+# negative cases: removing one contract string from a scratch copy makes the check fail
+neg="$(t_tmpdir)"
+grep -vF 'owner-consent' "$RS" >"$neg/research-lint.md" || true
+grep -vF 'stdout.jsonl.zst' "$RL" >"$neg/run-logs.md" || true
+t_assert_exit 1 grep -qF -- 'owner-consent' "$neg/research-lint.md"
+t_assert_exit 1 grep -qF -- 'stdout.jsonl.zst' "$neg/run-logs.md"
+grep -vF 'no URL or query check' "$RS" >"$neg/research-lint-nogap.md" || true
+t_assert_exit 1 grep -qF -- 'no URL or query check' "$neg/research-lint-nogap.md"
+grep -vF 'RSL-UNVERIFIED' "$RS" >"$neg/research-lint-nocode.md" || true
+t_assert_exit 1 grep -qF -- 'RSL-UNVERIFIED' "$neg/research-lint-nocode.md"
 
 t_summary
