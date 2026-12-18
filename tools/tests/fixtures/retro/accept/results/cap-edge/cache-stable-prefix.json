@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "proposal": "cache-stable-prefix",
+  "arms": {
+    "old": {"total_cost_usd": "25.00"},
+    "new": {"total_cost_usd": "25.00"}
+  },
+  "saving": {"measured": true, "metric": "total_cost_usd", "old": "25.00", "new": "25.00"},
+  "signals": {
+    "verifier_first_pass_rate": {"direction": "higher", "old": "0.8000", "new": "0.8000"},
+    "smoke_red_rate": {"direction": "lower", "old": "0.1000", "new": "0.1000"}
+  }
+}
