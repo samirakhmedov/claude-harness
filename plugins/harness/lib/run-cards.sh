@@ -23,6 +23,8 @@ set -euo pipefail
 # counter is untouched. After the launch: classifier of lib/run-common.sh; a merge recorded in state.json
 # (merge.to) is smoke-tested under the merge lock (the card ran harness-merge with NIGHT_RUN=1, which kept
 # the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
+# After a green smoke run and an ok card, the worktree that state.json records is removed with git worktree remove
+# (no force flag) when it lies under <project root>/.worktrees; refusals and keeps are `WORKTREE <id>:` lines in report.md and never change the card outcome.
 # A card that failed is moved to `blocked` with the cause, so it is not retried by the next run on its own.
 # Stops: window over (--until), no ready cards while no other lane has a card in flight (an idle lane waits
 # HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready), USD cap
@@ -491,8 +493,10 @@ seal_card_stream() {
 
 # smoke_and_revert ID FROM TO: sets SMOKE_RESULT to green or red (revert attempted); the merge lock is held
 # by this runner and released by the caller.
+# SMOKE_RAN is yes only when the smoke command ran and exited 0 (a skipped run leaves it no).
 smoke_and_revert() {
   local id="$1" from="$2" to="$3" log="$RUN_DIR/smoke-$1.log" rc=0 head
+  SMOKE_RAN=no
   if [ -z "${HARNESS_SMOKE_CMD:-}" ]; then
     report "SMOKE $id: skipped (HARNESS_SMOKE_CMD is not set)"
     SMOKE_RESULT=green
@@ -501,6 +505,7 @@ smoke_and_revert() {
   (cd "$ROOT" && h_timeout "$SMOKE_TIMEOUT" bash -c "$HARNESS_SMOKE_CMD") >"$log" 2>&1 </dev/null || rc=$?
   if [ "$rc" = 0 ]; then
     report "SMOKE $id: green (log smoke-$id.log)"
+    SMOKE_RAN=yes
     SMOKE_RESULT=green
     return 0
   fi
@@ -519,6 +524,53 @@ smoke_and_revert() {
   fi
 }
 
+# remove_card_worktree ID: after a green smoke run of a merged card, remove its worktree with git worktree remove and no force flag; every outcome is a WORKTREE report line and the function always returns 0
+remove_card_worktree() {
+  local id="$1" wt wtroot real out rc=0
+  if [ "${SMOKE_RAN:-no}" != yes ]; then
+    report "WORKTREE $id: kept, no smoke run was configured"
+    return 0
+  fi
+  wt="$(state_get "$id" worktree)"
+  if [ -z "$wt" ] || [ "$wt" = null ]; then
+    report "WORKTREE $id: REFUSED, state.json records no worktree path"
+    return 0
+  fi
+  case "$wt" in
+    /*) ;;
+    *) wt="$ROOT/$wt" ;;
+  esac
+  if [ ! -d "$ROOT/.worktrees" ]; then
+    report "WORKTREE $id: REFUSED, $ROOT/.worktrees does not exist"
+    return 0
+  fi
+  wtroot="$(h_realpath "$ROOT/.worktrees")"
+  real="$(h_realpath "$wt" 2>/dev/null)" || real=""
+  if [ -z "$real" ]; then
+    report "WORKTREE $id: REFUSED, the recorded path cannot be resolved: $wt"
+    return 0
+  fi
+  case "$real" in
+    "$wtroot"/?*) ;;
+    *) report "WORKTREE $id: REFUSED, $real is not under $wtroot"; return 0 ;;
+  esac
+  if [ ! -d "$real" ]; then
+    report "WORKTREE $id: kept, the worktree path is already gone: $real"
+    return 0
+  fi
+  if [ -n "$(git -C "$real" status --porcelain 2>/dev/null)" ]; then
+    report "WORKTREE $id: kept, the worktree has uncommitted changes: $real"
+    return 0
+  fi
+  out="$(git -C "$ROOT" worktree remove "$real" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
+    report "WORKTREE $id: removed $real"
+  else
+    report "WORKTREE $id: kept, git refused: ${out%%$'\n'*}"
+  fi
+  return 0
+}
+
 unlock_merge() {
   HARNESS_NIGHT_PID="$$" "$PBIN/harness-merge" --unlock --root "$ROOT" >/dev/null 2>&1 || true
 }
@@ -535,6 +587,7 @@ card_failed() { # ID REASON
 process_card() {
   local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
   CARD_OUT=""
+  SMOKE_RAN=no
   td="$ROOT/.tasks/$id"
   st="$(state_get "$id" status)"
   pf_stage=prepare
@@ -602,6 +655,7 @@ process_card() {
   case "$class" in
     ok)
       if [ "$merged" = yes ]; then
+        remove_card_worktree "$id"
         unlock_merge
         if [ "${HARNESS_PUSH:-}" = 1 ]; then
           if "$PBIN/harness-merge" --push-only --root "$ROOT" >/dev/null 2>&1; then

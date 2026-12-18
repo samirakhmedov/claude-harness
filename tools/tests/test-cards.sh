@@ -321,6 +321,125 @@ t_assert_eq done "$(cstatus "$C1")"
 t_assert_eq yes "$([ -s "$(rundir)smoke-$C2.log" ] || [ -f "$(rundir)smoke-$C2.log" ] && echo yes || echo no)" "smoke log kept"
 t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released after the revert"
 
+# worktree removal after a green smoke run
+wtdir() { if [ -d "$P/.worktrees/$1" ]; then echo yes; else echo no; fi; }
+wtlisted() { local l; l="$(git -C "$P" worktree list)"; case "$l" in *".worktrees/$1"*) echo yes ;; *) echo no ;; esac; }
+hasbranch() { if [ -n "$(git -C "$P" branch --list "$1")" ]; then echo yes; else echo no; fi; }
+isfile() { if [ -f "$1" ]; then echo yes; else echo no; fi; }
+
+# green smoke run: the worktree is removed, the branch and the state stay
+newproj wr1
+addcard "$C1"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "green smoke run exit: $OUT"
+t_assert_eq no "$(wtdir "$C1")" "the worktree directory is removed after a green smoke run"
+t_assert_eq no "$(wtlisted "$C1")" "git worktree list no longer shows the removed worktree"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives the removal"
+t_assert_contains "$(report)" "WORKTREE $C1: removed"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "the removal does not change the card outcome"
+t_assert_eq yes "$(isfile "$P/.tasks/$C1/state.json")" "the card state file stays after the removal"
+t_assert_eq yes "$(isfile "$P/card-$C1.txt")" "the merged file is on main after the removal"
+
+# a recorded path outside .worktrees is refused and nothing is removed
+newproj wr2
+addcard "$C1" "merge wtoutside"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "outside path run exit: $OUT"
+t_assert_eq yes "$(isfile "$P/outside-$C1/marker.txt")" "the directory outside .worktrees is untouched"
+t_assert_eq yes "$(wtdir "$C1")" "the real worktree stays when the recorded path is outside"
+t_assert_eq yes "$(wtlisted "$C1")" "the real worktree is still listed when the recorded path is outside"
+t_assert_contains "$(report)" "WORKTREE $C1: REFUSED"
+t_assert_contains "$(report)" "is not under"
+t_assert_not_contains "$(report)" "WORKTREE $C1: removed"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives a refused removal"
+
+# an empty, null or unset recorded path is refused
+newproj wr3
+addcard "$C1" "merge wtempty"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "empty path run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "an empty recorded path removes nothing"
+t_assert_contains "$(report)" "WORKTREE $C1: REFUSED, state.json records no worktree path"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives an empty recorded path"
+newproj wr4
+addcard "$C1" "merge wtnull"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "null path run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "a null recorded path removes nothing"
+t_assert_contains "$(report)" "WORKTREE $C1: REFUSED, state.json records no worktree path"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives a null recorded path"
+newproj wr10
+addcard "$C1" "merge wtunset"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "unset path run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "an unset recorded path removes nothing"
+t_assert_contains "$(report)" "WORKTREE $C1: REFUSED, state.json records no worktree path"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives an unset recorded path"
+
+# a symlink inside .worktrees and a path with .. both resolve outside and are refused
+newproj wr5
+addcard "$C1" "merge wtlink"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "symlink path run exit: $OUT"
+t_assert_eq yes "$(isfile "$P/outside-$C1/marker.txt")" "the symlink target is untouched"
+t_assert_eq yes "$(wtdir "$C1")" "the real worktree stays when the recorded path is a symlink"
+t_assert_contains "$(report)" "REFUSED"
+t_assert_contains "$(report)" "is not under"
+t_assert_not_contains "$(report)" "WORKTREE $C1: removed"
+newproj wr6
+addcard "$C1" "merge wtdots"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "traversal path run exit: $OUT"
+t_assert_eq yes "$(isfile "$P/outside-$C1/marker.txt")" "the traversal target is untouched"
+t_assert_eq yes "$(wtdir "$C1")" "the real worktree stays when the recorded path has .."
+t_assert_contains "$(report)" "REFUSED"
+t_assert_contains "$(report)" "is not under"
+t_assert_not_contains "$(report)" "WORKTREE $C1: removed"
+
+# a red smoke run keeps the worktree and the branch, and writes no worktree line
+newproj wr7
+addcard "$C1" "merge bad"
+XENV=("HARNESS_SMOKE_CMD=test ! -e bad.txt")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "red smoke run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "a red smoke run keeps the worktree"
+t_assert_eq yes "$(wtlisted "$C1")" "a red smoke run keeps the worktree listed"
+t_assert_eq yes "$(hasbranch "$C1")" "a red smoke run keeps the card branch"
+t_assert_contains "$(report)" "SMOKE $C1: RED"
+t_assert_not_contains "$(report)" "WORKTREE $C1:"
+
+# a worktree with uncommitted files is kept
+newproj wr8
+addcard "$C1" "merge wtdirty"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "dirty worktree run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "a dirty worktree is kept"
+t_assert_eq yes "$(isfile "$P/.worktrees/$C1/stray-$C1.txt")" "the uncommitted file is still there"
+t_assert_eq yes "$(hasbranch "$C1")" "the card branch survives a kept dirty worktree"
+t_assert_contains "$(report)" "WORKTREE $C1: kept, the worktree has uncommitted changes"
+t_assert_not_contains "$(report)" "WORKTREE $C1: removed"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "keeping the worktree does not change the card outcome"
+
+# no smoke command configured: the worktree is kept
+newproj wr9
+addcard "$C1"
+XENV=()
+loop --max-usd 5
+t_assert_eq 0 "$RC" "skipped smoke run exit: $OUT"
+t_assert_eq yes "$(wtdir "$C1")" "a skipped smoke run keeps the worktree"
+t_assert_contains "$(report)" "SMOKE $C1: skipped"
+t_assert_contains "$(report)" "WORKTREE $C1: kept, no smoke run was configured"
+
 # two consecutive failed cards stop the lane; a success in between resets the counter
 newproj l3
 addcard "$C1" fail
