@@ -108,7 +108,7 @@ make_plugin() {
   mkdir -p "$d/bin" "$d/lib"
   cp "$ENTRY" "$d/bin/harness-retro"
   for f in portable.sh capabilities.sh retro-common.sh retro-coverage.sh retro-usage.sh retro-failures.sh \
-    retro-quality.sh retro-git.sh retro-permissions.sh retro-efficiency.sh retro-report.sh; do
+    retro-quality.sh retro-git.sh retro-permissions.sh retro-efficiency.sh retro-report.sh retro-manifest.sh; do
     cp "$PLUG_SRC/lib/$f" "$d/lib/$f"
   done
   chmod +x "$d/bin/harness-retro"

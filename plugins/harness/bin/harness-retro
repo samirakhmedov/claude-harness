@@ -5,16 +5,19 @@ set -euo pipefail
 #   harness-retro collect <collector> --out <dir>
 #   harness-retro report --fragments <dir>
 #   harness-retro run
+#   harness-retro compare <runA> <runB>
 #   harness-retro narrate
 #
 # Collectors: coverage usage failures quality git permissions efficiency.
 # Exit codes: 0 success, 1 refusal, missing module, failed module or absent tool, 2 usage or bad environment
 #
 # Module contract (one definition, shared with every module card):
-#   Modules are files lib/retro-<name>.sh next to this entry; <name> is a collector, "report" or "narrate".
+#   Modules are files lib/retro-<name>.sh next to this entry; <name> is a collector, "report", "manifest" or "narrate".
 #   A module is sourced into this shell, so it uses `local` and the retro_ prefix. It defines one function:
 #     retro_collect_<name> <out_dir>   writes <name>.json into <out_dir>
 #     retro_report <fragments_dir>     writes retro.md and retro-metrics.json into $HARNESS_RETRO_OUT
+#     retro_manifest <out_dir>         writes input-manifest.jsonl into <out_dir>
+#     retro_compare <runA> <runB>      prints a verdict for two run directories; returns 0 only when equal
 #     retro_narrate                    takes no argument
 #   A non-zero return of a module function means failure; this entry then exits 1.
 #   A missing module file exits 1 with a "not built" message before anything is written.
@@ -29,7 +32,9 @@ set -euo pipefail
 #     HARNESS_RETRO_ROOT_ANDROID  $HOME/.android
 #     HARNESS_RETRO_ROOT_XCODE    value of the input variable HARNESS_RETRO_XCODE_ROOT (empty when unset)
 #   `run` creates $HARNESS_RETRO_OUT/fragments, calls the collectors in the order listed above with that
-#   directory, then retro_report with it. `run` never calls retro_narrate. `replay` is not dispatched.
+#   directory, then retro_report with it, then retro_manifest "$HARNESS_RETRO_OUT". `run` never calls retro_narrate. `replay` is not dispatched.
+#   `compare` is read-only: it loads the manifest module and exits 0 when equal, 1 on a difference, no verdict or
+#   refusal, 2 on a usage error.
 #   Collectors read sizes and log names only under ~/.gradle, ~/.android and Xcode (enforced by the collector cards).
 
 export LC_ALL=C TZ=UTC
@@ -52,6 +57,7 @@ usage:
   harness-retro collect <collector> --out <dir>
   harness-retro report --fragments <dir>
   harness-retro run
+  harness-retro compare <runA> <runB>
   harness-retro narrate
 collectors: coverage usage failures quality git permissions efficiency
 Exit codes: 0 success, 1 refusal, missing module, failed module or absent tool, 2 usage or bad environment
@@ -77,6 +83,8 @@ cmd=""
 collector=""
 out_arg=""
 frag_arg=""
+cmp_a=""
+cmp_b=""
 if [ $# -eq 0 ]; then
   retro_bad_usage
 fi
@@ -100,6 +108,13 @@ case "$1" in
     [ -n "$3" ] || retro_bad_usage "--fragments needs a directory"
     cmd=report
     frag_arg="$3"
+    ;;
+  compare)
+    [ $# -eq 3 ] || retro_bad_usage "compare needs <runA> <runB>"
+    [ -n "$2" ] && [ -n "$3" ] || retro_bad_usage "compare needs <runA> <runB>"
+    cmd=compare
+    cmp_a="$2"
+    cmp_b="$3"
     ;;
   run | narrate)
     [ $# -eq 1 ] || retro_bad_usage "$1 takes no argument"
@@ -196,11 +211,15 @@ case "$cmd" in
   narrate)
     retro_need_module narrate
     ;;
+  compare)
+    retro_need_module manifest
+    ;;
   run)
     for c in $RETRO_COLLECTORS; do
       retro_need_module "$c"
     done
     retro_need_module report
+    retro_need_module manifest
     ;;
 esac
 
@@ -272,11 +291,19 @@ case "$cmd" in
       retro_load_module "$c" "retro_collect_$c"
     done
     retro_load_module report retro_report
+    retro_load_module manifest retro_manifest
     frag_dir="$HARNESS_RETRO_OUT/fragments"
     mkdir -p "$frag_dir"
     for c in $RETRO_COLLECTORS; do
       retro_call_module "$c" "retro_collect_$c" "$frag_dir"
     done
     retro_call_module report retro_report "$frag_dir"
+    retro_call_module manifest retro_manifest "$HARNESS_RETRO_OUT"
+    ;;
+  compare)
+    retro_load_module manifest retro_compare
+    rc=0
+    retro_compare "$cmp_a" "$cmp_b" || rc=$?
+    exit "$rc"
     ;;
 esac
