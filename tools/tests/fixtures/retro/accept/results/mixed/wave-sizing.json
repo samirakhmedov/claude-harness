@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "proposal": "wave-sizing",
+  "arms": {
+    "old": {"total_cost_usd": "20.00"},
+    "new": {"total_cost_usd": "25.00"}
+  },
+  "saving": {"measured": true, "metric": "total_cost_usd", "old": "20.00", "new": "25.00"},
+  "signals": {
+    "smoke_red_rate": {"direction": "lower", "old": "0.1000", "new": "0.1000"}
+  }
+}
