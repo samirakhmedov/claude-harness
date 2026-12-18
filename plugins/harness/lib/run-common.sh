@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Shared helpers of the unattended runners (bin/harness-run and the card loop). Sourced, never executed.
-# Requires lib/portable.sh to be sourced first. Bash 3.2 compatible; no GNU-only tools.
+# Requires lib/portable.sh to be sourced first; lib/capabilities.sh is sourced from this file's own directory.
+# Bash 3.2 compatible; no GNU-only tools.
 #
 # Globals the caller sets before using the functions that need them:
 #   UD            unattended directory of the task (execution/unattended); status, log and marker files live here
@@ -40,6 +41,27 @@
 # absent (DEFERRED line from the collect step); 4 Python failure or bad input. `none` means "no denial found"
 # and is not the class `ok`. Only structured fields are read (tool_name, tool_use_id, tool_input,
 # decision_reason_type, and id, name and input of assistant tool_use blocks), never message text.
+#
+# Launch guard: rc_launch_guard PLUGIN_ROOT PROJECT_ROOT [PLUGIN_DIR] checks the launch preconditions before a
+# claude argv is built, and rc_launch_args appends the launch flags to CMD. The guard sets the globals
+# RC_SETTINGS (the --settings JSON), RC_MODE (dontAsk) and RC_DATA_DIR (from cap_data_dir). Every refusal returns 2,
+# prints one stderr line of the form `launch refused: <cause>` and leaves the three globals empty; a pass returns 0.
+# The only claude call the guard makes is `claude --version`. The settings value is the template
+# docs/templates/unattended-settings.json plus the data directory in sandbox.filesystem.allowWrite plus, for every
+# pack under packs/ whose detect command succeeds in the project root, the pack fragment (the arrays
+# sandbox.excludedCommands and permissions.allow are concatenated without duplicates). sandbox.network.allowedDomains
+# is exactly the concatenated hosts of the detected packs' network-hosts.json, empty before an approval; that file is
+# {"schema":1,"hosts":[...]} with exact lowercase names or *.domain patterns, read from the plugin root only, and a
+# malformed one is refused. rc_launch_args appends, in this order: --settings VALUE, --add-dir DATA_DIR,
+# --permission-prompts none, --permission-mode dontAsk, and refuses when no guard has passed.
+
+# The directory of this file, used to source lib/capabilities.sh.
+RC_SELF_DIR="${BASH_SOURCE[0]%/*}"
+[ "$RC_SELF_DIR" != "${BASH_SOURCE[0]}" ] || RC_SELF_DIR=.
+RC_SELF_DIR="$(cd "$RC_SELF_DIR" && pwd -P)"
+# shellcheck source=plugins/harness/lib/capabilities.sh
+# shellcheck disable=SC1091
+. "$RC_SELF_DIR/capabilities.sh"
 
 RC_APOS=$'\xe2\x80\x99'
 
@@ -854,6 +876,281 @@ rc_load_allowlist() {
 rc_add_dir_args() {
   CMD[${#CMD[@]}]=--add-dir
   CMD[${#CMD[@]}]="$1"
+}
+
+# ---------------------------------------------------------------- launch guard
+
+# rc__guard_refuse MSG: prints `launch refused: MSG` to stderr and returns 2.
+rc__guard_refuse() {
+  printf 'launch refused: %s\n' "$1" >&2
+  return 2
+}
+
+# rc__guard_scrub: P-3, refuses when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set, even to the empty string.
+# The variable is never unset here.
+rc__guard_scrub() {
+  if [ -n "${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB+x}" ]; then
+    rc__guard_refuse "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set and is not removed; unset it before launching"
+    return $?
+  fi
+  return 0
+}
+
+# rc__guard_mode: HARNESS_RUN_PERMISSION_MODE unset or empty means dontAsk; only dontAsk is accepted. Sets RC_MODE.
+rc__guard_mode() {
+  local m="${HARNESS_RUN_PERMISSION_MODE-}"
+  [ -n "$m" ] || m=dontAsk
+  if [ "$m" != dontAsk ]; then
+    rc__guard_refuse "HARNESS_RUN_PERMISSION_MODE=$m is not allowed (only dontAsk)"
+    return $?
+  fi
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
+  RC_MODE="$m"
+  return 0
+}
+
+# rc__guard_srt: P-2, the srt sandbox runtime must be on PATH.
+rc__guard_srt() {
+  if ! h_have srt; then
+    rc__guard_refuse "srt is not on PATH (install the sandbox runtime package @anthropic-ai/sandbox-runtime)"
+    return $?
+  fi
+  return 0
+}
+
+# rc__guard_version PLUGIN_ROOT: P-1, the output of claude --version must be pinned in docs/templates/cli-pins.json.
+rc__guard_version() {
+  local plugin_root="$1" out line rc=0 list
+  list="$plugin_root/docs/templates/cli-pins.json"
+  if ! h_have claude; then
+    rc__guard_refuse "claude is not on PATH, its version cannot be checked against $list"
+    return $?
+  fi
+  out="$(h_timeout 5 claude --version 2>&1 </dev/null || true)"
+  line="${out%%$'\n'*}"
+  if [ -z "$line" ]; then
+    rc__guard_refuse "claude --version printed an empty version line, it cannot be checked against $list"
+    return $?
+  fi
+  cap_cli_pinned "$plugin_root" "$line" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) rc__guard_refuse "claude version [$line] is not pinned in $list" ;;
+    *) rc__guard_refuse "the pin list $list is missing or unusable" ;;
+  esac
+  return $?
+}
+
+# rc__guard_plugin_dir PROJECT_ROOT PLUGIN_DIR: NFR-8, a --plugin-dir under PROJECT_ROOT/.worktrees (also through
+# a symlink) is refused. An empty PLUGIN_DIR is skipped.
+rc__guard_plugin_dir() {
+  local project_root="$1" plugin_dir="${2:-}" real proj
+  [ -n "$plugin_dir" ] || return 0
+  if [ ! -d "$plugin_dir" ]; then
+    rc__guard_refuse "plugin dir is not a directory: $plugin_dir"
+    return $?
+  fi
+  real="$(h_realpath "$plugin_dir")"
+  proj="$(h_realpath "$project_root")"
+  case "$real" in
+    "$proj/.worktrees" | "$proj/.worktrees/"*)
+      rc__guard_refuse "plugin dir $plugin_dir (real path $real) is under $proj/.worktrees/"
+      return $?
+      ;;
+  esac
+  return 0
+}
+
+# rc__guard_data_dir: the data directory comes from cap_data_dir (see lib/capabilities.sh). It is neither created
+# nor canonicalised; a value that is not an absolute path is refused. Sets RC_DATA_DIR.
+rc__guard_data_dir() {
+  local d rc=0
+  d="$(cap_data_dir)" || rc=$?
+  if [ "$rc" != 0 ] || [ -z "$d" ]; then
+    rc__guard_refuse "the data directory cannot be resolved (cap_data_dir failed)"
+    return $?
+  fi
+  case "$d" in
+    /*) ;;
+    *)
+      rc__guard_refuse "the data directory is not an absolute path: $d"
+      return $?
+      ;;
+  esac
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
+  RC_DATA_DIR="$d"
+  return 0
+}
+
+# rc__guard_hosts_file FILE: validates a pack host list ({"schema":1,"hosts":[...]}) and prints its hosts as a
+# compact JSON array. Each host is an exact lowercase name or a *.domain pattern with at least two labels; a
+# scheme, port, path, whitespace, comma, uppercase letter or a bare * is refused, naming FILE.
+rc__guard_hosts_file() {
+  local f="$1"
+  if ! jq -e '
+    def dnslabel: "[a-z0-9]([a-z0-9-]*[a-z0-9])?";
+    (.schema == 1)
+    and ((.hosts | type) == "array")
+    and (.hosts | map(type == "string"
+        and (test("\\s") | not)
+        and test("^(\\*\\.)?" + dnslabel + "(\\." + dnslabel + ")+$")) | all)
+  ' "$f" >/dev/null 2>&1; then
+    rc__guard_refuse "the host list $f is malformed (need schema 1 and hosts as exact lowercase names or *.domain patterns)"
+    return $?
+  fi
+  jq -c '.hosts' "$f"
+}
+
+# rc__guard_pack_detected PACK_DIR PROJECT_ROOT: returns 0 when the pack ships pack.json and
+# unattended-settings.json and its detect command succeeds in PROJECT_ROOT. An empty detect is not detected.
+rc__guard_pack_detected() {
+  local pack="$1" project_root="$2" detect
+  [ -f "$pack/pack.json" ] && [ -f "$pack/unattended-settings.json" ] || return 1
+  detect="$(jq -r '.detect // empty' "$pack/pack.json" 2>/dev/null || true)"
+  [ -n "$detect" ] || return 1
+  ( cd "$project_root" && h_timeout 10 bash -c "$detect" </dev/null >/dev/null 2>&1 )
+}
+
+# rc__guard_detected_packs PLUGIN_ROOT PROJECT_ROOT: prints the directory of every detected pack, in glob order.
+rc__guard_detected_packs() {
+  local plugin_root="$1" project_root="$2" p
+  for p in "$plugin_root"/packs/*/; do
+    [ -d "$p" ] || continue
+    p="${p%/}"
+    if rc__guard_pack_detected "$p" "$project_root"; then
+      printf '%s\n' "$p"
+    fi
+  done
+}
+
+# rc__guard_approved_hosts PLUGIN_ROOT PROJECT_ROOT: prints the approved hosts of the detected packs as one compact
+# JSON array, in pack order and file order, without deduplication. A missing host list means no hosts.
+rc__guard_approved_hosts() {
+  local plugin_root="$1" project_root="$2" p h hosts="[]"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [ -f "$p/network-hosts.json" ] || continue
+    h="$(rc__guard_hosts_file "$p/network-hosts.json")" || return 2
+    hosts="$(jq -cn --argjson a "$hosts" --argjson b "$h" '$a + $b')"
+  done <<<"$(rc__guard_detected_packs "$plugin_root" "$project_root")"
+  printf '%s\n' "$hosts"
+}
+
+# rc__guard_build_settings PLUGIN_ROOT PROJECT_ROOT: builds the --settings value into RC_SETTINGS from the template
+# (unchanged except for the data dir in sandbox.filesystem.allowWrite), the fragment of every detected pack
+# (explicit array merge, first-seen order) and allowedDomains set to the approved hosts of the detected packs.
+rc__guard_build_settings() {
+  local plugin_root="$1" project_root="$2" tpl s p hosts
+  tpl="$plugin_root/docs/templates/unattended-settings.json"
+  if [ ! -f "$tpl" ] || ! jq -e 'type == "object"' "$tpl" >/dev/null 2>&1; then
+    rc__guard_refuse "the settings template $tpl is missing or not valid JSON"
+    return $?
+  fi
+  if ! jq -e '.sandbox.network.strictAllowlist == true' "$tpl" >/dev/null 2>&1; then
+    rc__guard_refuse "the settings template $tpl does not set sandbox.network.strictAllowlist to true"
+    return $?
+  fi
+  if ! jq -e '.sandbox.network.allowedDomains == []' "$tpl" >/dev/null 2>&1; then
+    rc__guard_refuse "the settings template $tpl ships a sandbox.network.allowedDomains that is not an empty array"
+    return $?
+  fi
+  s="$(jq -c --arg d "$RC_DATA_DIR" '
+    .sandbox.filesystem.allowWrite = ((.sandbox.filesystem.allowWrite // []) | if (map(. == $d) | any) then . else . + [$d] end)
+  ' "$tpl")" || {
+    rc__guard_refuse "the settings template $tpl cannot take the data directory in sandbox.filesystem.allowWrite"
+    return $?
+  }
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if ! jq -e 'type == "object"' "$p/unattended-settings.json" >/dev/null 2>&1; then
+      rc__guard_refuse "the pack settings fragment $p/unattended-settings.json is not valid JSON"
+      return $?
+    fi
+    s="$(jq -c --slurpfile f "$p/unattended-settings.json" '
+      def uniq: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
+      (if ($f[0].sandbox.excludedCommands // null) != null
+        then .sandbox.excludedCommands = (((.sandbox.excludedCommands // []) + $f[0].sandbox.excludedCommands) | uniq)
+        else . end)
+      | (if ($f[0].permissions.allow // null) != null
+        then .permissions.allow = (((.permissions.allow // []) + $f[0].permissions.allow) | uniq)
+        else . end)
+    ' <<<"$s")" || {
+      rc__guard_refuse "the pack settings fragment $p/unattended-settings.json cannot be merged (arrays expected)"
+      return $?
+    }
+  done <<<"$(rc__guard_detected_packs "$plugin_root" "$project_root")"
+  hosts="$(rc__guard_approved_hosts "$plugin_root" "$project_root")" || return 2
+  s="$(jq -c --argjson h "$hosts" '.sandbox.network.allowedDomains = $h' <<<"$s")"
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
+  RC_SETTINGS="$s"
+  return 0
+}
+
+# rc__guard_check_settings PLUGIN_ROOT PROJECT_ROOT: P-5 and the network answer on the built RC_SETTINGS.
+# sandbox.autoAllowBashIfSandboxed must be true, strictAllowlist must be true, and allowedDomains must equal the
+# approved hosts re-read from the detected packs (empty before any approval).
+rc__guard_check_settings() {
+  local plugin_root="$1" project_root="$2" approved
+  if ! printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.autoAllowBashIfSandboxed == true' >/dev/null 2>&1; then
+    rc__guard_refuse "sandbox.autoAllowBashIfSandboxed is not true in the settings; without it every Bash call prompts and the unattended run stalls"
+    return $?
+  fi
+  if ! printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.network.strictAllowlist == true' >/dev/null 2>&1; then
+    rc__guard_refuse "sandbox.network.strictAllowlist is not true in the settings"
+    return $?
+  fi
+  approved="$(rc__guard_approved_hosts "$plugin_root" "$project_root")" || return 2
+  if ! printf '%s' "$RC_SETTINGS" | jq -e --argjson a "$approved" '.sandbox.network.allowedDomains == $a' >/dev/null 2>&1; then
+    rc__guard_refuse "sandbox.network.allowedDomains differs from the approved host list"
+    return $?
+  fi
+  return 0
+}
+
+# rc__guard_all PLUGIN_ROOT PROJECT_ROOT PLUGIN_DIR: the checks in order; the first refusal returns 2.
+rc__guard_all() {
+  local plugin_root="$1" project_root="$2" plugin_dir="$3"
+  rc__guard_scrub || return $?
+  rc__guard_mode || return $?
+  rc__guard_srt || return $?
+  rc__guard_version "$plugin_root" || return $?
+  rc__guard_plugin_dir "$project_root" "$plugin_dir" || return $?
+  rc__guard_data_dir || return $?
+  rc__guard_build_settings "$plugin_root" "$project_root" || return $?
+  rc__guard_check_settings "$plugin_root" "$project_root" || return $?
+  return 0
+}
+
+# rc_launch_guard PLUGIN_ROOT PROJECT_ROOT [PLUGIN_DIR]: runs the launch checks in order (scrub variable, mode,
+# srt, pinned claude version, plugin dir, data dir, settings build, settings checks) and returns 0, or 2 on the
+# first refusal. On a refusal RC_SETTINGS, RC_MODE and RC_DATA_DIR are empty.
+rc_launch_guard() {
+  local plugin_root="${1:?rc_launch_guard: plugin root required}" project_root="${2:?rc_launch_guard: project root required}" plugin_dir="${3:-}" rc=0
+  # shellcheck disable=SC2034 # consumed by the script that sources this file
+  RC_SETTINGS="" RC_MODE="" RC_DATA_DIR=""
+  rc__guard_all "$plugin_root" "$project_root" "$plugin_dir" || rc=$?
+  if [ "$rc" != 0 ]; then
+    # shellcheck disable=SC2034 # consumed by the script that sources this file
+    RC_SETTINGS="" RC_MODE="" RC_DATA_DIR=""
+    return "$rc"
+  fi
+  return 0
+}
+
+# rc_launch_args: appends the launch flags to CMD after a passing rc_launch_guard: --settings with the built value,
+# --add-dir with the data directory, --permission-prompts none and --permission-mode with the guarded mode.
+rc_launch_args() {
+  if [ -z "${RC_SETTINGS:-}" ]; then
+    rc__guard_refuse "rc_launch_guard has not passed"
+    return $?
+  fi
+  CMD[${#CMD[@]}]=--settings
+  CMD[${#CMD[@]}]="$RC_SETTINGS"
+  rc_add_dir_args "$RC_DATA_DIR"
+  CMD[${#CMD[@]}]=--permission-prompts
+  CMD[${#CMD[@]}]=none
+  CMD[${#CMD[@]}]=--permission-mode
+  CMD[${#CMD[@]}]="$RC_MODE"
 }
 
 # ---------------------------------------------------------------- status, markers and exits
