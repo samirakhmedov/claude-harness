@@ -248,7 +248,7 @@ make_plugin() {
   local d="$1" stubs="$2" f
   mkdir -p "$d/bin" "$d/lib"
   cp "$PLUG_SRC/bin/harness-retro" "$d/bin/harness-retro"
-  for f in portable.sh capabilities.sh retro-common.sh; do
+  for f in portable.sh capabilities.sh retro-common.sh retro-manifest.sh; do
     cp "$PLUG_SRC/lib/$f" "$d/lib/$f"
   done
   chmod +x "$d/bin/harness-retro"
