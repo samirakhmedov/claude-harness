@@ -6,6 +6,9 @@
 # The stage readers (classification over all launches, the recomputed stage cost and every exit of its
 # embedded Python block) are covered with the fixtures of tools/tests/fixtures/launch.
 # The denial reader, its family derivation and the parkers are covered with the denial fixtures of that directory.
+# The launch guard (scrub variable, permission mode, srt, pinned claude version, plugin dir outside .worktrees, data dir,
+# settings value, pack fragments, approved host list and launch argv) is covered with PATH stubs, a scratch project root
+# and scratch copies of the docs and packs directories; the guard never starts a claude launch.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -678,6 +681,342 @@ if [ "$size2" -gt "$size1" ]; then
 else
   t_assert_eq grew "same-or-smaller" "the file is larger after the second run"
 fi
+
+# ---- launch guard: scrub variable, mode, srt, pinned version, plugin dir
+# The guard runs against the real plugin tree (read only), a scratch project root and PATH directories of
+# symlinks plus stubs, so the real claude and srt are never called. The claude stub answers --version and
+# records any other call in the launch log, which must stay empty.
+gd_tree_sum() { find "$repo_root/plugins/harness/packs" "$repo_root/plugins/harness/docs/templates" -type f | sort | while IFS= read -r f; do cksum "$f"; done; }
+gd_sum_before="$(gd_tree_sum)"
+
+gd="$work/gd"
+gd_plugin="$repo_root/plugins/harness"
+gd_proj="$gd/proj"
+mkdir -p "$gd/stubs" "$gd_proj/.worktrees/x" "$gd_proj/other"
+: >"$gd/launch.log"
+export GD_LOG="$gd/launch.log"
+export GD_VERSION=2.1.346
+cat >"$gd/stubs/claude" <<'STUB'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  printf '%s (Claude Code)\n' "$GD_VERSION"
+  exit 0
+fi
+printf '%s\n' "$*" >>"$GD_LOG"
+exit 0
+STUB
+printf '#!/bin/sh\nexit 0\n' >"$gd/stubs/srt"
+chmod 755 "$gd/stubs/claude" "$gd/stubs/srt"
+
+# gd_mkpath DIR WITH_CLAUDE WITH_SRT: a PATH directory holding only the tools the guard needs.
+gd_mkpath() {
+  local d="$1" t src
+  mkdir -p "$d"
+  for t in bash sh env cat dirname basename jq python3 timeout gtimeout; do
+    src="$(command -v "$t" 2>/dev/null || true)"
+    [ -n "$src" ] || continue
+    ln -s "$src" "$d/$t"
+  done
+  if [ "$2" = yes ]; then ln -s "$gd/stubs/claude" "$d/claude"; fi
+  if [ "$3" = yes ]; then ln -s "$gd/stubs/srt" "$d/srt"; fi
+}
+gd_ok="$gd/path-ok"
+gd_nosrt="$gd/path-nosrt"
+gd_noclaude="$gd/path-noclaude"
+gd_mkpath "$gd_ok" yes yes
+gd_mkpath "$gd_nosrt" yes no
+gd_mkpath "$gd_noclaude" no yes
+
+# gd_refuse LABEL NEEDLE PATH_DIR ARGS...: the guard must return 2, name NEEDLE and leave the launch log empty.
+gd_refuse() {
+  local label="$1" needle="$2" pdir="$3" rc=0
+  shift 3
+  GD_OUT="$(PATH="$pdir" rc_launch_guard "$@" 2>&1)" || rc=$?
+  hash -r
+  t_assert_eq 2 "$rc" "$label is refused with 2"
+  t_assert_contains "$GD_OUT" "launch refused:" "$label prints the refusal line"
+  t_assert_contains "$GD_OUT" "$needle" "$label names the cause"
+  t_assert_eq "" "$(cat "$gd/launch.log")" "$label starts no claude launch"
+}
+
+# gd_pass LABEL PATH_DIR ARGS...: the guard runs in this shell (it sets globals) and must return 0.
+gd_pass() {
+  local label="$1" pdir="$2" rc=0
+  shift 2
+  PATH="$pdir" rc_launch_guard "$@" 2>"$gd/err" || rc=$?
+  hash -r
+  t_assert_eq 0 "$rc" "$label passes ($(cat "$gd/err"))"
+}
+
+unset CLAUDE_CODE_SUBPROCESS_ENV_SCRUB HARNESS_RUN_PERMISSION_MODE || true
+
+# the scrub variable: refused when set, also when empty, and never removed
+export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
+rc=0
+PATH="$gd_ok" rc_launch_guard "$gd_plugin" "$gd_proj" 2>"$gd/err" || rc=$?
+hash -r
+t_assert_eq 2 "$rc" "a set scrub variable is refused with 2"
+t_assert_contains "$(cat "$gd/err")" "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" "the scrub refusal names the variable"
+t_assert_contains "$(cat "$gd/err")" "launch refused:" "the scrub refusal prints the refusal line"
+t_assert_eq x "${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB+x}" "scrub variable still set after the refusal"
+t_assert_eq 1 "$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" "scrub variable keeps its value after the refusal"
+export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=
+rc=0
+PATH="$gd_ok" rc_launch_guard "$gd_plugin" "$gd_proj" 2>"$gd/err" || rc=$?
+hash -r
+t_assert_eq 2 "$rc" "an empty but set scrub variable is refused with 2"
+t_assert_contains "$(cat "$gd/err")" "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" "the empty scrub refusal names the variable"
+t_assert_eq x "${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB+x}" "scrub variable still set after the empty-value refusal"
+t_assert_eq "" "$(cat "$gd/launch.log")" "the scrub refusals start no claude launch"
+unset CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+gd_pass "an unset scrub variable" "$gd_ok" "$gd_plugin" "$gd_proj"
+t_assert_eq "" "${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB+x}" "scrub variable stays unset after a passing guard"
+
+# the permission mode: unset, empty and dontAsk give dontAsk; every other value is refused with the value named
+gd_pass "an unset mode" "$gd_ok" "$gd_plugin" "$gd_proj"
+t_assert_eq dontAsk "$RC_MODE" "an unset mode gives dontAsk"
+export HARNESS_RUN_PERMISSION_MODE=
+gd_pass "an empty mode" "$gd_ok" "$gd_plugin" "$gd_proj"
+t_assert_eq dontAsk "$RC_MODE" "an empty mode gives dontAsk"
+export HARNESS_RUN_PERMISSION_MODE=dontAsk
+gd_pass "the dontAsk mode" "$gd_ok" "$gd_plugin" "$gd_proj"
+t_assert_eq dontAsk "$RC_MODE" "the dontAsk mode is kept"
+for m in auto acceptEdits plan bypassPermissions manual default; do
+  export HARNESS_RUN_PERMISSION_MODE="$m"
+  gd_refuse "mode $m" "HARNESS_RUN_PERMISSION_MODE=$m" "$gd_ok" "$gd_plugin" "$gd_proj"
+done
+unset HARNESS_RUN_PERMISSION_MODE
+
+# P-2: srt on PATH
+gd_refuse "a PATH without srt" "@anthropic-ai/sandbox-runtime" "$gd_nosrt" "$gd_plugin" "$gd_proj"
+gd_pass "a PATH with the srt stub" "$gd_ok" "$gd_plugin" "$gd_proj"
+
+# P-1: the claude version must be pinned
+GD_VERSION=2.1.337 gd_refuse "an unpinned claude version" "2.1.337" "$gd_ok" "$gd_plugin" "$gd_proj"
+t_assert_contains "$GD_OUT" "cli-pins.json" "the unpinned version refusal names the pin list"
+GD_VERSION=2.1.346 gd_pass "the pinned claude version" "$gd_ok" "$gd_plugin" "$gd_proj"
+mkdir -p "$gd/plug-nopins" "$gd/plug-badpins/docs/templates"
+printf 'not json\n' >"$gd/plug-badpins/docs/templates/cli-pins.json"
+gd_refuse "a plugin root without the pin list" "cli-pins.json" "$gd_ok" "$gd/plug-nopins" "$gd_proj"
+gd_refuse "an unusable pin list" "cli-pins.json" "$gd_ok" "$gd/plug-badpins" "$gd_proj"
+gd_refuse "a PATH without claude" "claude" "$gd_noclaude" "$gd_plugin" "$gd_proj"
+
+# NFR-8: the plugin dir is not under the project .worktrees directory, directly or through a symlink
+gd_refuse "a plugin dir under .worktrees" "$gd_proj/.worktrees/x" "$gd_ok" "$gd_plugin" "$gd_proj" "$gd_proj/.worktrees/x"
+gd_refuse "the .worktrees directory itself" "$gd_proj/.worktrees" "$gd_ok" "$gd_plugin" "$gd_proj" "$gd_proj/.worktrees"
+ln -s "$gd_proj/.worktrees/x" "$gd/link-to-worktree"
+gd_refuse "a symlinked plugin dir" "$gd/link-to-worktree" "$gd_ok" "$gd_plugin" "$gd_proj" "$gd/link-to-worktree"
+t_assert_contains "$GD_OUT" "$gd/link-to-worktree" "plugin dir refused through a symlink"
+t_assert_contains "$GD_OUT" ".worktrees" "the symlink refusal names the real path"
+gd_refuse "a plugin dir that is not a directory" "$gd/missing-dir" "$gd_ok" "$gd_plugin" "$gd_proj" "$gd/missing-dir"
+gd_pass "a plugin dir outside .worktrees" "$gd_ok" "$gd_plugin" "$gd_proj" "$gd_proj/other"
+gd_pass "an empty plugin dir argument" "$gd_ok" "$gd_plugin" "$gd_proj" ""
+# ---- settings value, data dir, packs, host list and launch argv
+# Violations are planted only in scratch copies of the docs and packs directories; the real plugin tree is read only.
+gd_plug="$gd/plug"
+mkdir -p "$gd_plug"
+cp -R "$gd_plugin/docs" "$gd_plugin/packs" "$gd_plug/"
+gd_tpl="$gd_plug/docs/templates/unattended-settings.json"
+gd_hosts_file="$gd_plug/packs/android/network-hosts.json"
+gd_proj_gradlew="$gd/proj-gradlew"
+gd_proj_gradle="$gd/proj-gradle"
+gd_proj_empty="$gd/proj-empty"
+mkdir -p "$gd_proj_gradlew" "$gd_proj_gradle" "$gd_proj_empty"
+: >"$gd_proj_gradlew/gradlew"
+: >"$gd_proj_gradle/build.gradle"
+: >"$gd_proj_gradle/settings.gradle.kts"
+# the detect command of a pack lists files, so its PATH directory needs ls
+for gd_pdir in "$gd_ok" "$gd_nosrt" "$gd_noclaude"; do
+  gd_ls="$(command -v ls)"
+  ln -s "$gd_ls" "$gd_pdir/ls"
+done
+gd_reset_tpl() { cp "$gd_plugin/docs/templates/unattended-settings.json" "$gd_tpl"; }
+gd_reset_hosts() { cp "$gd_plugin/packs/android/network-hosts.json" "$gd_hosts_file"; }
+
+# gd_check_argv LABEL: CMD holds the four launch groups of the guarded values and no other permission mode.
+gd_check_argv() {
+  local label="$1" i n e m set_v="" dir_v="" pp_v="" pm_v=""
+  n=${#CMD[@]}
+  for ((i = 0; i < n; i++)); do
+    case "${CMD[$i]}" in
+      --settings) set_v="${CMD[$((i + 1))]:-}" ;;
+      --add-dir) dir_v="${CMD[$((i + 1))]:-}" ;;
+      --permission-prompts) pp_v="${CMD[$((i + 1))]:-}" ;;
+      --permission-mode) pm_v="${CMD[$((i + 1))]:-}" ;;
+    esac
+  done
+  t_assert_eq "$RC_SETTINGS" "$set_v" "$label: --settings is followed by the built value"
+  t_assert_eq "$RC_DATA_DIR" "$dir_v" "$label: --add-dir is followed by the data directory"
+  t_assert_eq none "$pp_v" "$label: --permission-prompts is followed by none"
+  t_assert_eq dontAsk "$pm_v" "$label: --permission-mode is followed by dontAsk"
+  for e in "${CMD[@]}"; do
+    for m in auto acceptEdits plan bypassPermissions; do
+      if [ "$e" = "$m" ]; then t_assert_eq "no $m element" "element $m" "$label: CMD holds the permission mode $m"; fi
+    done
+  done
+}
+
+# gd_pass_modes LABEL PLUGIN PROJECT: the guard passes with the mode unset, empty and dontAsk; the argv is checked each time.
+gd_pass_modes() {
+  local label="$1" mode_case rc
+  for mode_case in unset empty dontAsk; do
+    case "$mode_case" in
+      unset) unset HARNESS_RUN_PERMISSION_MODE ;;
+      empty) export HARNESS_RUN_PERMISSION_MODE= ;;
+      dontAsk) export HARNESS_RUN_PERMISSION_MODE=dontAsk ;;
+    esac
+    rc=0
+    PATH="$gd_ok" rc_launch_guard "$2" "$3" 2>"$gd/err" || rc=$?
+    hash -r
+    t_assert_eq 0 "$rc" "$label with the mode $mode_case passes ($(cat "$gd/err"))"
+    CMD=()
+    rc_launch_args
+    gd_check_argv "$label with the mode $mode_case"
+  done
+  unset HARNESS_RUN_PERMISSION_MODE
+}
+
+# rc_launch_args before any passing guard
+RC_SETTINGS=""
+CMD=()
+rc=0
+GD_OUT="$(rc_launch_args 2>&1)" || rc=$?
+t_assert_eq 2 "$rc" "rc_launch_args without a passing guard returns 2"
+t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc_launch_args names the missing guard"
+rc_launch_args 2>/dev/null || true
+t_assert_eq 0 "${#CMD[@]}" "rc_launch_args without a passing guard appends nothing"
+
+# the built value before any approval: auto-allow on, strict allowlist, no approved host
+gd_pass "the real plugin tree and an empty project" "$gd_ok" "$gd_plugin" "$gd_proj_empty"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.autoAllowBashIfSandboxed == true' >/dev/null && echo 0 || echo 1)" "the built value sets sandbox.autoAllowBashIfSandboxed"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' >/dev/null && echo 0 || echo 1)" "the built value has a strict empty allowlist before approval"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.excludedCommands == null' >/dev/null && echo 0 || echo 1)" "an undetected project gets no pack fragment"
+gd_pass_modes "an empty project" "$gd_plugin" "$gd_proj_empty"
+
+# pack fragment: detected by gradlew, and by build.gradle together with settings.gradle.kts; not by an empty root
+gd_pass "a project with gradlew" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '(.sandbox.excludedCommands | index("./gradlew *")) != null and (.sandbox.excludedCommands | index("adb *")) != null' >/dev/null && echo 0 || echo 1)" "the gradlew project gets the excluded commands of the pack"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '(.permissions.allow | index("Bash(./gradlew:*)")) != null and (.permissions.allow | index("Bash(adb:*)")) != null' >/dev/null && echo 0 || echo 1)" "the gradlew project gets the allow rules of the pack"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '(.permissions.allow | index("Read")) != null and (.permissions.allow | index("TodoWrite")) != null' >/dev/null && echo 0 || echo 1)" "the allow rules of the template survive the pack merge"
+t_assert_eq "$(jq -c '.permissions.deny' "$gd_plugin/docs/templates/unattended-settings.json")" "$(printf '%s' "$RC_SETTINGS" | jq -c '.permissions.deny')" "the deny rules of the template are unchanged"
+gd_pass "a project with build.gradle and settings.gradle.kts" "$gd_ok" "$gd_plug" "$gd_proj_gradle"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '(.sandbox.excludedCommands | index("./gradlew *")) != null' >/dev/null && echo 0 || echo 1)" "the two-file gradle project gets the pack fragment"
+gd_pass "an empty project root with the scratch plugin" "$gd_ok" "$gd_plug" "$gd_proj_empty"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.excludedCommands == null and (.permissions.allow | index("Bash(adb:*)")) == null' >/dev/null && echo 0 || echo 1)" "an empty project root gets no pack fragment"
+rm -rf "$gd/plug2"
+mkdir -p "$gd/plug2"
+cp -R "$gd_plugin/docs" "$gd_plugin/packs" "$gd/plug2/"
+rm -f "$gd/plug2/packs/android/unattended-settings.json"
+gd_pass "a pack without its fragment" "$gd_ok" "$gd/plug2" "$gd_proj_gradlew"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.excludedCommands == null' >/dev/null && echo 0 || echo 1)" "a pack without its fragment contributes nothing"
+gd_pass_modes "a gradlew project" "$gd_plug" "$gd_proj_gradlew"
+
+# P-5: sandbox.autoAllowBashIfSandboxed must be true
+jq 'del(.sandbox.autoAllowBashIfSandboxed)' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+t_assert_exit 1 jq -e '.sandbox.autoAllowBashIfSandboxed == true' "$gd_tpl"
+gd_refuse "a template without autoAllowBashIfSandboxed" "sandbox.autoAllowBashIfSandboxed" "$gd_ok" "$gd_plug" "$gd_proj"
+rc=0
+PATH="$gd_ok" rc_launch_guard "$gd_plug" "$gd_proj" 2>/dev/null || rc=$?
+hash -r
+t_assert_eq 2 "$rc" "the refusal in the current shell returns 2"
+t_assert_eq "" "$RC_SETTINGS" "a refused guard leaves RC_SETTINGS empty"
+t_assert_eq "" "$RC_DATA_DIR" "a refused guard leaves RC_DATA_DIR empty"
+t_assert_eq "" "$RC_MODE" "a refused guard leaves RC_MODE empty"
+jq '.sandbox.autoAllowBashIfSandboxed = false' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+t_assert_exit 1 jq -e '.sandbox.autoAllowBashIfSandboxed == true' "$gd_tpl"
+gd_refuse "a template with autoAllowBashIfSandboxed false" "sandbox.autoAllowBashIfSandboxed" "$gd_ok" "$gd_plug" "$gd_proj"
+
+# Q-SR8 before approval: strictAllowlist true and allowedDomains empty, never overridden by the guard
+jq '.sandbox.network.allowedDomains = ["example.test"]' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+t_assert_exit 1 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$gd_tpl"
+gd_refuse "a template with a non-empty allowedDomains" "sandbox.network.allowedDomains" "$gd_ok" "$gd_plug" "$gd_proj"
+jq '.sandbox.network.strictAllowlist = false' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+t_assert_exit 1 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$gd_tpl"
+gd_refuse "a template with strictAllowlist false" "sandbox.network.strictAllowlist" "$gd_ok" "$gd_plug" "$gd_proj"
+jq 'del(.sandbox.network.strictAllowlist)' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+t_assert_exit 1 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$gd_tpl"
+gd_refuse "a template without strictAllowlist" "sandbox.network.strictAllowlist" "$gd_ok" "$gd_plug" "$gd_proj"
+printf 'not json\n' >"$gd_tpl"
+gd_refuse "a template that is not JSON" "unattended-settings.json" "$gd_ok" "$gd_plug" "$gd_proj"
+rm -f "$gd_tpl"
+gd_refuse "a plugin root without the template" "unattended-settings.json" "$gd_ok" "$gd_plug" "$gd_proj"
+gd_reset_tpl
+
+# Q-SR8 after approval: allowedDomains equals the approved list exactly, read only for a detected pack
+printf '%s\n' '{"schema":1,"hosts":["api.example.test","cdn.example.test","*.pkg.example.test"]}' >"$gd_hosts_file"
+gd_pass "an approved list and a gradlew project" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq '["api.example.test","cdn.example.test","*.pkg.example.test"]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "allowedDomains equals the approved list"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.network.strictAllowlist == true' >/dev/null && echo 0 || echo 1)" "strictAllowlist stays true after approval"
+gd_pass "an approved list and an empty project" "$gd_ok" "$gd_plug" "$gd_proj_empty"
+t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "an undetected pack contributes no approved host"
+gd_pass "an approved list and an empty hosts array" "$gd_ok" "$gd_plugin" "$gd_proj_gradlew"
+t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "an empty host list gives an empty allowedDomains"
+rm -f "$gd_hosts_file"
+gd_pass "a pack without a host list" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "a missing host list means no approved host"
+# malformed host lists are refused naming the file
+gd_bad_hosts() {
+  printf '%s\n' "$2" >"$gd_hosts_file"
+  gd_refuse "the host list with $1" "$gd_hosts_file" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+}
+gd_bad_hosts "schema 2" '{"schema":2,"hosts":["api.example.test"]}'
+gd_bad_hosts "a scheme" '{"schema":1,"hosts":["https://api.example.test"]}'
+gd_bad_hosts "a port" '{"schema":1,"hosts":["api.example.test:443"]}'
+gd_bad_hosts "a path" '{"schema":1,"hosts":["api.example.test/v1"]}'
+gd_bad_hosts "an uppercase letter" '{"schema":1,"hosts":["API.example.test"]}'
+gd_bad_hosts "a bare star" '{"schema":1,"hosts":["*"]}'
+gd_bad_hosts "a star without a dotted domain" '{"schema":1,"hosts":["*.test"]}'
+gd_bad_hosts "a comma" '{"schema":1,"hosts":["a.example.test,b.example.test"]}'
+gd_bad_hosts "a space" '{"schema":1,"hosts":["api example.test"]}'
+gd_bad_hosts "a non-string entry" '{"schema":1,"hosts":[7]}'
+gd_bad_hosts "hosts that are not an array" '{"schema":1,"hosts":"api.example.test"}'
+gd_bad_hosts "a missing schema" '{"hosts":["api.example.test"]}'
+printf 'not json\n' >"$gd_hosts_file"
+gd_refuse "a host list that is not JSON" "$gd_hosts_file" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+gd_reset_hosts
+
+# data dir: HARNESS_HOME, the default under a scratch HOME, and a relative value
+gd_save_home="$HOME"
+gd_save_hh="$HARNESS_HOME"
+export HARNESS_HOME="$gd/data"
+gd_pass "HARNESS_HOME outside the project" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq "$gd/data" "$RC_DATA_DIR" "RC_DATA_DIR is HARNESS_HOME"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e --arg d "$gd/data" '.sandbox.filesystem.allowWrite | index($d) != null' >/dev/null && echo 0 || echo 1)" "allowWrite lists the HARNESS_HOME directory"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.filesystem.allowWrite | index("./") != null' >/dev/null && echo 0 || echo 1)" "allowWrite keeps the entry of the template"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e --arg d "$gd/data" '[.sandbox.filesystem.allowWrite[] | select(. == $d)] | length == 1' >/dev/null && echo 0 || echo 1)" "the data directory is listed once"
+t_assert_eq 0 "$([ ! -e "$gd/data" ] && echo 0 || echo 1)" "the guard does not create the data directory"
+CMD=()
+rc_launch_args
+gd_check_argv "HARNESS_HOME"
+unset HARNESS_HOME
+mkdir -p "$gd/home2"
+export HOME="$gd/home2"
+gd_pass "the default data directory under a scratch HOME" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq "$HOME/.local/state/harness" "$RC_DATA_DIR" "the default data directory is under HOME/.local/state/harness"
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e --arg d "$HOME/.local/state/harness" '.sandbox.filesystem.allowWrite | index($d) != null' >/dev/null && echo 0 || echo 1)" "allowWrite lists the default data directory"
+t_assert_not_contains "$RC_SETTINGS" "$HOME/.claude" "the settings value holds no path under HOME/.claude"
+CMD=()
+rc_launch_args
+gd_check_argv "the default data directory"
+for gd_e in "${CMD[@]}"; do
+  case "$gd_e" in
+    "$HOME/.claude"*) t_assert_eq "no .claude element" "element $gd_e" "a CMD element starts with HOME/.claude" ;;
+  esac
+done
+t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e --arg h "$HOME/.claude" '[.sandbox.filesystem.allowWrite[] | select(startswith($h))] | length == 0' >/dev/null && echo 0 || echo 1)" "no allowWrite entry starts with HOME/.claude"
+export HARNESS_HOME="relative/data"
+gd_refuse "a relative HARNESS_HOME" "not an absolute path" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+rc=0
+PATH="$gd_ok" rc_launch_guard "$gd_plug" "$gd_proj_gradlew" 2>/dev/null || rc=$?
+hash -r
+t_assert_eq 2 "$rc" "a relative HARNESS_HOME is refused with 2 in the current shell"
+t_assert_eq "" "$RC_DATA_DIR" "a refused data directory leaves RC_DATA_DIR empty"
+t_assert_eq "" "$RC_SETTINGS" "a refused data directory leaves RC_SETTINGS empty"
+export HOME="$gd_save_home" HARNESS_HOME="$gd_save_hh"
+
+t_assert_eq "" "$(cat "$gd/launch.log")" "no guard case started a claude launch"
+
+t_assert_eq "$gd_sum_before" "$(gd_tree_sum)" "launch guard tests left the real packs and templates byte-identical"
 
 # every embedded Python block is under test
 blocks="$(grep -oE "RC_[A-Z_]+_PY <<'PY'" "$repo_root/plugins/harness/lib/run-common.sh" | sed "s/ <<'PY'//" | sort | tr '\n' ' ')"
