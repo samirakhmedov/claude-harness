@@ -1,0 +1,8 @@
+2026-12-12T01:00:00Z launch card card-a1
+2026-12-12T01:00:20Z BLOCKED card-p1: preflight refused stage plan (exit 10): the capability file is missing
+2026-12-12T01:00:40Z BLOCKED card-p2: preflight refused stage build (exit 10): the capability file is stale
+2026-12-12T01:01:00Z BLOCKED card-p3: preflight refused stage build (exit 12): an earlier stage step is not recorded
+2026-12-12T01:05:00Z card card-a1 ended: exit 1, class failed, reason stuck
+2026-12-12T01:06:00Z FAILED card-a1: the card ended without closing the task or recording a merge
+2026-12-12T01:07:00Z STOPPED card-a2: a STOP file ended the card
+2026-12-12T01:08:00Z BLOCKED card-q1: a blocking question went to the inbox; the run continues

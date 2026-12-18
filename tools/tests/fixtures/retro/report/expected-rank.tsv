@@ -1,0 +1,8 @@
+# rank, class id, score (6 places), count; order: score descending, count descending, class id ascending
+1	stuck-kill	0.700000	2
+2	card-failed	0.633333	4
+3	park-reason	0.500000	3
+4	preflight-exit-10	0.500000	3
+5	plan-defect	0.500000	2
+6	critic-cap-reached	0.166667	1
+7	network-host-block	0.000000	1
