@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake claude for the retro replay test. It contacts nothing: it replays a stream file.
+# Environment: STUB_LOG (append file, required) and STUB_STREAMS (stream directory, required).
+log="${STUB_LOG:?}"
+streams="${STUB_STREAMS:?}"
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$a" = --bare ]; then
+    echo "stub claude: unexpected flag $a" >&2
+    exit 99
+  fi
+  if [ "$prev" = -p ]; then prompt="$a"; fi
+  prev="$a"
+done
+if [ -z "$prompt" ]; then
+  echo "stub claude: no -p prompt" >&2
+  exit 99
+fi
+arm="${PWD##*/}"
+arm="${arm#proj-}"
+case "$arm" in
+  old | new) ;;
+  *)
+    echo "stub claude: unexpected arm $arm" >&2
+    exit 99
+    ;;
+esac
+id="${prompt#Replay task }"
+id="${id%%.*}"
+variant="$(sed -n 's/.*"REPLAY_VARIANT" *: *"\([a-z]*\)".*/\1/p' .claude/settings.json 2>/dev/null | head -n 1 || true)"
+f="$streams/$arm-$id.jsonl"
+if [ ! -f "$f" ]; then f="$streams/default-$arm.jsonl"; fi
+if [ ! -f "$f" ]; then
+  echo "stub claude: no stream for $arm $id" >&2
+  exit 99
+fi
+printf 'request arm=%s task=%s variant=%s\n' "$arm" "$id" "$variant" >>"$log"
+cat "$f"
