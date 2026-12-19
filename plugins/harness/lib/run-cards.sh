@@ -25,6 +25,7 @@ set -euo pipefail
 # the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
 # After a green smoke run and an ok card, the worktree that state.json records is removed with git worktree remove
 # (no force flag) when it lies under <project root>/.worktrees; refusals and keeps are `WORKTREE <id>:` lines in report.md and never change the card outcome.
+# After the worktree removal the same step prunes the card's execution/scratch with `harness-state prune --scratch <task dir> --apply` (all sizes) and reports a `SCRATCH <id>:` line; a red or skipped smoke run keeps the scratch.
 # A card that failed is moved to `blocked` with the cause, so it is not retried by the next run on its own.
 # Stops: window over (--until), no ready cards while no other lane has a card in flight (an idle lane waits
 # HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready), USD cap
@@ -597,6 +598,25 @@ remove_card_worktree() {
   return 0
 }
 
+# clean_card_scratch ID: after a green smoke run of a merged card, prune the files of its execution/scratch with harness-state prune (all sizes); every outcome is a SCRATCH report line and the function always returns 0
+clean_card_scratch() {
+  local id="$1" out="" rc=0 n total
+  if [ "${SMOKE_RAN:-no}" != yes ]; then
+    report "SCRATCH $id: kept, no smoke run was configured"
+    return 0
+  fi
+  out="$("$PBIN/harness-state" prune --scratch "$ROOT/.tasks/$id" --apply --min-bytes -1 2>&1)" || rc=$?
+  printf '%s\n' "$out" >"$RUN_DIR/scratch-$id.log" 2>/dev/null || true
+  if [ "$rc" = 0 ]; then
+    n="$(printf '%s\n' "$out" | grep -c '^removed ' || true)"
+    total="$(printf '%s\n' "$out" | awk '$1 == "total" { print $2; exit }')"
+    report "SCRATCH $id: pruned $n file(s), ${total:-0} bytes, listing in scratch-$id.log"
+  else
+    report "SCRATCH $id: kept, harness-state prune exited $rc: ${out%%$'\n'*}"
+  fi
+  return 0
+}
+
 unlock_merge() {
   HARNESS_NIGHT_PID="$$" "$PBIN/harness-merge" --unlock --root "$ROOT" >/dev/null 2>&1 || true
 }
@@ -713,6 +733,7 @@ process_card() {
     ok)
       if [ "$merged" = yes ]; then
         remove_card_worktree "$id"
+        clean_card_scratch "$id"
         unlock_merge
         if [ "${HARNESS_PUSH:-}" = 1 ]; then
           if "$PBIN/harness-merge" --push-only --root "$ROOT" >/dev/null 2>&1; then

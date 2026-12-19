@@ -26,6 +26,14 @@ set -euo pipefail
 # null), wtunset (the state key worktree is deleted), wtlink (create the symlink <root>/.worktrees/link-<ID> to
 # <root>/outside-<ID> and point the state key at the symlink), wtdots (point the state key at
 # <root>/.worktrees/../outside-<ID>).
+# Scratch words (act only together with merge, after the merge and after the last update of state.json):
+# scratch (create under <task dir>/execution/scratch/ the files a.bin (two bytes), empty.dat (empty) and
+# sub/deep/b.log (nested), write the sorted list of those relative paths to <root>/scratch-made-<ID>.txt,
+# create the artefacts <task dir>/critique/note.md, <task dir>/handoff/note.md and
+# <task dir>/execution/unattended/extra.md (never the parked marker file), and as the very last write store a
+# cksum snapshot of state.json, critique, handoff and execution/unattended in <root>/snap-<ID>.txt) and
+# scratchlink (make <task dir>/execution/scratch a symlink to the directory <root>/scratchout-<ID>, created
+# with the file keep.txt, so the scratch prune refuses; it does not combine with scratch and writes no snapshot).
 # A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
 # (an empty placeholder) still gets its worktree and state. Every launch logs a second line
 # `HARNESS_BOARD_DIR=<value or unset>` after the launch line and a third line
@@ -120,6 +128,7 @@ hang=no child=no detach=no trapterm=no lateadvance=0
 wtdirty=no wtoutside=no wtempty=no wtnull=no wtunset=no wtlink=no wtdots=no
 denycurl=no denywrite=no badutf8=no unpin=no
 denysys=no denyres=no denyclass=no denyunchecked=no transcript=no
+scratch=no scratchlink=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -153,6 +162,8 @@ for w in $words; do
     denyclass) denyclass=yes ;;
     denyunchecked) denyunchecked=yes ;;
     transcript) transcript=yes ;;
+    scratch) scratch=yes ;;
+    scratchlink) scratchlink=yes ;;
   esac
 done
 
@@ -320,6 +331,22 @@ if [ "$merge" = yes ]; then
     if [ "$wtdots" = yes ]; then
       jq --arg w "$root/.worktrees/../outside-$id" '.worktree = $w' "$td/state.json" >"$td/state.json.tmp"
       mv "$td/state.json.tmp" "$td/state.json"
+    fi
+    if [ "$scratch" = yes ]; then
+      mkdir -p "$td/execution/scratch/sub/deep" "$td/critique" "$td/handoff" "$td/execution/unattended"
+      printf 'ab' >"$td/execution/scratch/a.bin"
+      : >"$td/execution/scratch/empty.dat"
+      printf 'nested\n' >"$td/execution/scratch/sub/deep/b.log"
+      ( cd "$td/execution/scratch" && find . -type f | LC_ALL=C sort ) >"$root/scratch-made-$id.txt"
+      printf 'critique note\n' >"$td/critique/note.md"
+      printf 'handoff note\n' >"$td/handoff/note.md"
+      printf 'extra artefact\n' >"$td/execution/unattended/extra.md"
+      ( cd "$td" && find state.json critique handoff execution/unattended -type f | LC_ALL=C sort | while read -r f; do cksum "$f"; done ) >"$root/snap-$id.txt"
+    fi
+    if [ "$scratchlink" = yes ]; then
+      mkdir -p "$root/scratchout-$id" "$td/execution"
+      printf 'outside\n' >"$root/scratchout-$id/keep.txt"
+      ln -s "$root/scratchout-$id" "$td/execution/scratch"
     fi
   else
     emit_result error_during_execution true "merge exit $mrc"
