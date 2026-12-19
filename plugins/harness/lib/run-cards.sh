@@ -31,8 +31,13 @@ set -euo pipefail
 # (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over every lane), usage limit, authentication expiry,
 # 2 consecutive failed cards per lane, smoke red, max cards, a STOP file. Fail closed: a real run needs a cap
 # or --allow-unbudgeted.
-# Card sessions run with --permission-prompts none, so nobody can approve a prompt; the permission mode is
-# HARNESS_RUN_PERMISSION_MODE, default auto (an empty value passes no mode and the owner's settings decide).
+# Every card launch carries the output of the shared launch check of lib/run-common.sh: --settings with the
+# built settings value, --add-dir with the data directory, --permission-prompts none (nobody can approve a
+# prompt) and --permission-mode dontAsk. HARNESS_RUN_PERMISSION_MODE unset or empty means dontAsk; any other
+# value is refused with exit 2. The launch check (pinned claude version, srt on PATH, the scrub variable, the
+# template auto-allow, a plugin dir outside .worktrees) runs before the first launch and again before every
+# launch; a refusal starts no card. A permission denial recorded in a card stream parks the card: one
+# PARKED.md entry per distinct tool and family, the card is blocked and the run continues.
 # Every card runs as leader of its own session and process group (h_exec_session), so $! is the group id; a
 # stop (STOP file, init failure, result linger, stuck, card timeout) sends TERM to the group, waits
 # HARNESS_RUN_KILL_GRACE_S seconds, then KILL (h_stop_group); a process still alive afterwards, including one
@@ -45,7 +50,8 @@ set -euo pipefail
 # means the smoke run is skipped and the report says so), HARNESS_SMOKE_TIMEOUT_S (1800), HARNESS_PUSH=1 (push
 # main after a green smoke run; never otherwise), HARNESS_CARD_TIMEOUT_S (21600, 0 = none), HARNESS_RUN_POLL_S,
 # HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE
-# (auto), HARNESS_RUN_WAIT_S (30), HARNESS_RUN_CLOCK_FILE (test clock), HARNESS_MAX_USD_PER_RUN.
+# (dontAsk; any other value is refused), HARNESS_RUN_WAIT_S (30), HARNESS_RUN_CLOCK_FILE (test clock),
+# HARNESS_MAX_USD_PER_RUN.
 
 CARDS_SELF="${BASH_SOURCE[0]}"
 CARDS_HERE="${CARDS_SELF%/*}"
@@ -151,9 +157,9 @@ cards_parse() {
   done
   [ "$POLL_S" -gt 0 ] || cards_die "HARNESS_RUN_POLL_S must be positive"
   [ "$WAIT_S" -gt 0 ] || cards_die "HARNESS_RUN_WAIT_S must be positive"
-  # unset means auto; set but empty means no --permission-mode at all (the owner's settings decide)
-  PERM_MODE="${HARNESS_RUN_PERMISSION_MODE-auto}"
-  case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) cards_die "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
+  # unset or empty means dontAsk; any other value is refused (the guard prints `launch refused: ...`), also in the dry run
+  rc__guard_mode || exit 2
+  PERM_MODE="$RC_MODE"
   BOARD=("$PBIN/harness-board")
   BOARD_ABS=""
   if [ -n "$OPT_BOARD_DIR" ]; then
@@ -281,11 +287,8 @@ cards_dry_run() {
   echo "PLAN rollback tag: night-start-$(printf '%s' "$day" | tr -d -) (created at the start of a real run when absent)"
   echo "PLAN smoke: ${HARNESS_SMOKE_CMD:-none (the report will say the smoke run was skipped)}"
   if [ "${HARNESS_PUSH:-}" = 1 ]; then echo "PLAN push: main is pushed after a green smoke run"; else echo "PLAN push: never (set HARNESS_PUSH=1 to allow it)"; fi
-  if [ -n "$PERM_MODE" ]; then
-    echo "PLAN permission mode: $PERM_MODE"
-  else
-    echo "PLAN permission mode: none passed (the settings of the owner decide)"
-  fi
+  echo "PLAN permission mode: $PERM_MODE (every launch carries --permission-prompts none --permission-mode $PERM_MODE)"
+  echo "PLAN launch check: the launch check and the --settings and --add-dir values are produced at launch time and are not run now"
   echo "PLAN stops: window over, no ready cards and none in flight (idle lanes wait ${WAIT_S}s between picks), USD cap, usage limit, authentication expiry, 2 consecutive failed cards per lane, smoke red, max cards, STOP file"
   limit="${OPT_MAX_CARDS:-5}"
   shown=0
@@ -301,7 +304,7 @@ cards_dry_run() {
     stage=prepare
     if [ "$st" = planned ]; then stage=build; fi
     echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT"
-    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL${PERM_MODE:+ --permission-mode $PERM_MODE}"
+    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL --settings <built at launch> --add-dir <data dir> --permission-prompts none --permission-mode $PERM_MODE"
   done <<EOF
 $(list_candidates)
 EOF
@@ -378,16 +381,38 @@ EOF
 
 # launch_card ID: runs claude and watches it, the stream goes to CARD_OUT (named by process_card); sets CARD_RC, END_REASON, INIT_FAIL.
 launch_card() {
-  local id="$1" out err pid now start last hb=0 stopping=0 res_seen=0 res_polls=0 ic cause sid
+  local id="$1" out err pid now start last hb=0 stopping=0 res_seen=0 res_polls=0 ic cause sid gerr="" grc=0
   out="$CARD_OUT"
   err="$RUN_DIR/card-$id.stderr.txt"
+  LAUNCH_REFUSED=""
+  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$OPT_PLUGIN_DIR" 2>"$RUN_DIR/guard-$id.err" || grc=$?
+  if [ "$grc" != 0 ]; then
+    gerr="$(head -n 1 "$RUN_DIR/guard-$id.err" 2>/dev/null || true)"
+    LAUNCH_REFUSED="${gerr:-launch refused: the launch check failed (exit $grc)}"
+    END_REASON=""
+    INIT_FAIL=""
+    CARD_RC=0
+    INIT_OK=0
+    CARD_SID=""
+    rc_log "launch refused for card $id"
+    return 0
+  fi
   CMD=(claude -p "/harness:run-card $id --unattended")
   if [ -n "$OPT_PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$OPT_PLUGIN_DIR"; fi
   CMD[${#CMD[@]}]=--model
   CMD[${#CMD[@]}]="$OPT_MODEL"
-  CMD[${#CMD[@]}]=--permission-prompts
-  CMD[${#CMD[@]}]=none
-  if [ -n "$PERM_MODE" ]; then CMD[${#CMD[@]}]=--permission-mode; CMD[${#CMD[@]}]="$PERM_MODE"; fi
+  rc_launch_args 2>"$RUN_DIR/guard-$id.err" || grc=$?
+  if [ "$grc" != 0 ]; then
+    gerr="$(head -n 1 "$RUN_DIR/guard-$id.err" 2>/dev/null || true)"
+    LAUNCH_REFUSED="${gerr:-launch refused: the launch check failed (exit $grc)}"
+    END_REASON=""
+    INIT_FAIL=""
+    CARD_RC=0
+    INIT_OK=0
+    CARD_SID=""
+    rc_log "launch refused for card $id"
+    return 0
+  fi
   CMD[${#CMD[@]}]=--output-format
   CMD[${#CMD[@]}]=stream-json
   CMD[${#CMD[@]}]=--verbose
@@ -583,6 +608,27 @@ card_failed() { # ID REASON
   rc_notify failed
 }
 
+# park_card_denials ID TASK_DIR: parks the permission denials recorded in the stream CARD_OUT of the card into
+# the PARKED.md of the card (one entry per distinct tool and family) and reports them. Never fails the card loop.
+park_card_denials() {
+  local id="$1" td="$2" recs="" rrc=0 n=0
+  recs="$(rc_denials "$CARD_OUT" 2>/dev/null)" || rrc=$?
+  if [ "$rrc" != 0 ]; then
+    report "NOTE $id: the permission denials of the stream could not be read (code $rrc); nothing was parked"
+    return 0
+  fi
+  if [ -z "$recs" ]; then return 0; fi
+  n="$(printf '%s\n' "$recs" | grep -c . || true)"
+  mkdir -p "$td/execution/unattended"
+  # the subshell keeps the card loop's own UD (the run directory) intact: rc_park_append writes $UD/PARKED.md
+  ( UD="$td/execution/unattended"; rc_park_denials run-card "$CARD_OUT" >/dev/null ) || {
+    report "NOTE $id: the permission denials could not be parked (code $?)"
+    return 0
+  }
+  report "DENIED $id: $n permission denial(s) parked in $td/execution/unattended/PARKED.md"
+  return 0
+}
+
 # process_card ID: sets STOP_NOW (empty or a reason) and STOP_RC.
 process_card() {
   local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
@@ -613,7 +659,17 @@ process_card() {
   fi
   CARD_OUT="$lf"
   launch_card "$id"
+  if [ -n "$LAUNCH_REFUSED" ]; then
+    # the cause is the host, not the card: the card stays ready and every lane stops
+    unlock_merge
+    report "STOPPED $id: $LAUNCH_REFUSED; the card stays ready on the board"
+    STOP_NOW="$LAUNCH_REFUSED"
+    STOP_RC=2
+    STOP_GLOBAL=yes
+    return 0
+  fi
   account_card "$id"
+  park_card_denials "$id" "$td"
   size_after="$(rc_fsize "$td/execution/unattended/PARKED.md")"
   grew=no
   if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
@@ -725,7 +781,7 @@ lane_stop() { # REASON RC GLOBAL
 run_lane() {
   local id n total prc waiting=no
   CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
-  STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD=""
+  STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD="" LAUNCH_REFUSED=""
   trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; unlock_merge' EXIT
   report "LANE $LANE_NO started"
   while true; do
@@ -803,6 +859,8 @@ cards_main() {
   h_have claude || cards_die "claude is not on PATH"
   h_have jq || cards_die "jq is required"
   h_have python3 || cards_die "python3 is required"
+  # every lane is a separate bash process and runs this line itself; a refusal creates no run directory and starts no card
+  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$OPT_PLUGIN_DIR" || exit 2
 
   if [ -n "${HARNESS_CARDS_LANE:-}" ]; then
     # a lane process started by the main run below
