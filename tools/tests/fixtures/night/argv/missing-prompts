@@ -1,0 +1,6 @@
+-p
+do the work
+--permission-mode
+dontAsk
+--output-format
+stream-json

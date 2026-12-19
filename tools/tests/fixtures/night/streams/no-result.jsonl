@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"sess-night-1","model":"sonnet"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working."}]},"session_id":"sess-night-1"}

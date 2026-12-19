@@ -1548,6 +1548,190 @@ txt="$(
 )"
 t_assert_contains "$txt" '"type":"result"' "the plain stream is readable without zstd"
 
+# ---- A40 night: card loop (clean night, two launches, transcripts deleted, nothing removed)
+
+# The night checker reads the evidence of a fixture night by structure. The refusal of the modes auto, acceptEdits,
+# plan, bypassPermissions, manual and default before launch is asserted once by the existing loop over those modes in
+# the launch flag cases above; this block adds no duplicate and only shows that every launch carries the flags.
+NIGHT="$here/fixtures/night"
+CHK="$NIGHT/check-night"
+N_RC=0
+N_OUT=""
+night() {
+  N_RC=0
+  N_OUT="$(bash "$CHK" "$@" 2>&1)" || N_RC=$?
+}
+night_green() {
+  night "$@"
+  t_assert_eq 0 "$N_RC" "checker passes: $*"
+  t_assert_contains "$N_OUT" "NIGHT-PASS" "checker prints NIGHT-PASS"
+}
+night_red() {
+  night "${@:2}"
+  t_assert_eq 1 "$N_RC" "$1: exit 1"
+  t_assert_contains "$N_OUT" "NIGHT-FAIL $1" "$1: named finding"
+}
+
+# fake transcripts of the stub live under the scratch home; the stub writes stub-<ID>.jsonl there
+NT="$HOME/.claude/projects/-scratch-night"
+mkdir -p "$NT"
+
+# a clean night of two cards: streams and argv pass, every launch carries the flags
+newproj night-clean
+XENV=(STUB_TRANSCRIPT_DIR="$NT")
+addcard "$C1" "merge transcript"
+addcard "$C2" "merge transcript"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "clean night exit: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "night card 1 is done"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C2")" "night card 2 is done"
+t_assert_eq 2 "$(launches)" "the clean night launched two cards"
+t_assert_eq yes "$([ -s "$NT/stub-$C1.jsonl" ] && [ -s "$NT/stub-$C2.jsonl" ] && echo yes || echo no)" "the stub wrote its fake transcripts"
+night_green streams "$(rundir)"
+night_green argv "$P"/argv/*
+t_assert_eq "$(launches)" "$(find "$P/argv" -type f | wc -l | tr -d ' ')" "every launch left an argv record"
+t_assert_eq "$(launches)" "$(grep -c '^PERMISSION_MODE=dontAsk$' "$P/stub.log" || true)" "every launch ran with --permission-mode dontAsk"
+t_assert_eq "$(launches)" "$(grep -c '^PERMISSION_PROMPTS=none$' "$P/stub.log" || true)" "every launch ran with --permission-prompts none"
+t_assert_eq 0 "$(grep -c '^SETTINGS=unset$' "$P/stub.log" || true)" "no launch ran without --settings"
+for f in "$P"/argv/*; do
+  t_assert_exit 0 grep -qx -- --settings "$f"
+done
+
+# one card launched twice: two sealed streams, nothing removed or changed by the second launcher step
+addcard "$C3" "nodone transcript cost=0.25"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "first launch of the repeated card: $OUT"
+t_assert_eq blocked "$(cstatus "$C3")" "the repeated card is blocked after its first launch"
+if have_zstd; then
+  night kept snapshot "$(rundir)" "$work/night-cards.snap"
+  t_assert_eq 0 "$N_RC" "the stream snapshot is written: $N_OUT"
+fi
+t_assert_exit 0 env HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" move "$C3" new
+printf '%s\n' 'nodone transcript cost=0.5' >"$P/scen/$C3"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "second launch of the repeated card: $OUT"
+t_assert_eq 4 "$(launches)" "the repeated card was launched twice"
+if have_zstd; then
+  t_assert_eq "card-$C3.001.stdout.jsonl.zst${NL}card-$C3.002.stdout.jsonl.zst" "$(streams "$C3")" "two sealed launch files of the repeated card"
+  t_assert_exit 0 zstd -t "$(rundir)card-$C3.001.stdout.jsonl.zst"
+  t_assert_exit 0 zstd -t "$(rundir)card-$C3.002.stdout.jsonl.zst"
+  night_green kept verify "$(rundir)" "$work/night-cards.snap"
+else
+  defer_zstd
+fi
+night_green streams "$(rundir)"
+night_green argv "$P"/argv/*
+
+# the sealed streams stay readable and unchanged after the scratch transcripts are deleted
+if have_zstd; then
+  case "$HOME" in
+    "$work"/*) rm -r -- "$HOME/.claude/projects" ;;
+    *) t_assert_eq scratch-home "$HOME" "HOME is the scratch home" ;;
+  esac
+  t_assert_eq no "$([ -d "$HOME/.claude/projects" ] && echo yes || echo no)" "the night transcripts are gone"
+  night_green streams "$(rundir)"
+  night_green kept verify "$(rundir)" "$work/night-cards.snap"
+  for f in "$(rundir)"card-*.stdout.jsonl.zst; do
+    t_assert_contains "$(zstd -dc -- "$f")" '"type":"result"' "${f##*/} still holds its result"
+  done
+else
+  defer_zstd
+fi
+
+# planted negatives at launcher level: each stub word turns the checker red on that card's stream only
+newproj night-planted
+addcard "$C1" "denysys"
+addcard "$C2" "denyres"
+addcard "$C3" "denyclass"
+addcard "$C4" "denyunchecked"
+loop --max-usd 5
+# measured on the shipped loop: a recorded denial parks the card and the run still exits 0
+t_assert_eq 0 "$RC" "planted night exit: $OUT"
+t_assert_eq 4 "$(launches)" "the planted night launched four cards"
+for c in "$C1" "$C2" "$C3" "$C4"; do
+  t_assert_eq blocked "$(cstatus "$c")" "the planted card $c is blocked"
+done
+s_sys="$(rundir)$(streams "$C1" | head -n 1)"
+s_res="$(rundir)$(streams "$C2" | head -n 1)"
+s_cls="$(rundir)$(streams "$C3" | head -n 1)"
+s_unc="$(rundir)$(streams "$C4" | head -n 1)"
+night_red streams/system-denied streams "$s_sys"
+night_red streams/result-denied streams "$s_res"
+t_assert_not_contains "$N_OUT" "streams/system-denied" "a result-only denial is not a system denial"
+night_red streams/classifier streams "$s_cls"
+night_red streams/unchecked streams "$s_unc"
+night_green argv "$P"/argv/*
+XENV=()
+
+# ---- A40 night: card stops (STOP file, window end, stuck kill) through the checker
+
+# A card is named by its id in the SURVIVOR lines of report.md and driver.log. The window end of a running card is
+# the card timeout driven by the fake clock; the between-cards window check stays covered by the case above.
+cprocs() { night procs "$1" "$P/pids/$1" "$(rundir)report.md" "$(rundir)driver.log"; }
+# alive_word <pid>: yes while the pid is a live process, else no (an empty pid is never alive)
+alive_word() { if pid_live "$1"; then echo yes; else echo no; fi; }
+
+# STOP leg: the group is gone, the detached grandchild is reported as a survivor
+newproj night-stop
+addcard "$C1" "hang child detach"
+loop_bg --max-usd 5
+gstart "$C1"
+: >"$(rundir)STOP"
+loop_wait
+cprocs "$C1"
+t_assert_eq 0 "$N_RC" "STOP leg: the checker passes: $N_OUT"
+t_assert_contains "$N_OUT" "NIGHT-PASS procs" "STOP leg: the group is gone and the detached pid is reported"
+# the leg can fail: the same pid files against a log without the SURVIVOR line are red
+cp "$P/pids/$C1.leader" "$work/prefix-copy.leader"
+cp "$P/pids/$C1.detached" "$work/prefix-copy.detached"
+: >"$work/empty.log"
+night_red procs/unreported procs "$C1" "$work/prefix-copy" "$work/empty.log"
+night_green argv "$P"/argv/*
+reap_pid "$G_DET"
+reap_group "$G_PID" "$G_PGID" "$G_CHILD"
+t_assert_eq no "$(alive_word "$G_DET")" "STOP leg: the detached pid is gone after the reap"
+t_assert_eq no "$(alive_word "$G_CHILD")" "STOP leg: the in-group child is gone"
+t_assert_eq no "$(alive_word "$G_PID")" "STOP leg: the card leader is gone"
+
+# window-end leg: the card timeout on the fake clock ends the running card and its group
+newproj night-window
+addcard "$C1" "hang child lateadvance=120"
+date +%s >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock" HARNESS_CARD_TIMEOUT_S=60)
+loop_bg --max-usd 5
+gstart "$C1"
+loop_wait
+XENV=()
+cprocs "$C1"
+t_assert_eq 0 "$N_RC" "window leg: the checker passes: $N_OUT"
+t_assert_contains "$N_OUT" "NIGHT-PASS procs" "window leg: the group is gone and no survivor is reported"
+t_assert_contains "$(report)" "(card-timeout)" "window leg: the card ended through the card timeout"
+night_green argv "$P"/argv/*
+reap_group "$G_PID" "$G_PGID" "$G_CHILD"
+t_assert_eq no "$(alive_word "$G_CHILD")" "window leg: the in-group child is gone"
+t_assert_eq no "$(alive_word "$G_PID")" "window leg: the card leader is gone"
+
+# stuck leg: a stuck card is killed with its whole group
+newproj night-stuck
+addcard "$C1" "hang child lateadvance=120"
+date +%s >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock" HARNESS_RUN_STUCK_MIN=1)
+loop_bg --max-usd 5
+gstart "$C1"
+loop_wait
+XENV=()
+cprocs "$C1"
+t_assert_eq 0 "$N_RC" "stuck leg: the checker passes: $N_OUT"
+t_assert_contains "$N_OUT" "NIGHT-PASS procs" "stuck leg: the group is gone and no survivor is reported"
+t_assert_contains "$(report)" "(stuck)" "stuck leg: the card ended through the stuck kill"
+night_green argv "$P"/argv/*
+reap_group "$G_PID" "$G_PGID" "$G_CHILD"
+t_assert_eq no "$(alive_word "$G_CHILD")" "stuck leg: the in-group child is gone"
+t_assert_eq no "$(alive_word "$G_PID")" "stuck leg: the card leader is gone"
+XENV=()
+
 # ---------------------------------------------------------------- the command file and the sources
 
 has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }

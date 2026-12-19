@@ -1,0 +1,8 @@
+-p
+do the work
+--permission-mode
+acceptEdits
+--permission-prompts
+none
+--output-format
+stream-json
