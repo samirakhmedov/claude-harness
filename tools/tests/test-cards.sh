@@ -1003,9 +1003,16 @@ loop --max-usd 5
 t_assert_eq 0 "$RC" "launch with an empty mode: $OUT"
 t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "an empty mode gives dontAsk"
 
-# before the host-list approval: strict allowlist, no allowed domain, the pack fragment merged
+# before the host-list approval: strict allowlist, no allowed domain, the pack fragment merged. The shipped pack list
+# now holds the hosts the owner approved after the real retro pass (owner answer Q-P3, decision
+# own-retro-real-pass, D-32), so this before-approval case (Q-SR8 option 1: strict allowlist, no allowed domain)
+# runs on a scratch plugin whose list is empty.
+mkplug plug-before
+printf '{"schema":1,"hosts":[]}\n' >"$PLUGX/packs/android/network-hosts.json"
+PLUGROOT_FX="$PLUGX"
 gradle_proj g-before
 loop --max-usd 5
+PLUGROOT_FX="$FX/plugin"
 t_assert_eq 0 "$RC" "launch before the approval: $OUT"
 settings_of >"$work/before.json"
 t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/before.json"
@@ -1028,7 +1035,14 @@ t_assert_eq "$flags_all" "$(stubline 8)" "the launch flags after the approval"
 # the before-approval predicate must reject a list planted before the approval, and accept the real before value
 t_assert_exit 1 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/after.json"
 t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/before.json"
-t_assert_exit 0 jq -e '.hosts == []' "$PLUG/packs/android/network-hosts.json"
+# the real pack list holds exactly the approved hosts, once each
+approved_hosts='["repo.maven.apache.org","repo1.maven.org","dl.google.com","services.gradle.org"]'
+# shellcheck disable=SC2016 # $a is a jq variable, the single quotes keep the filter literal
+real_hosts_ok='.schema==1 and ((.hosts|sort)==($a|sort)) and ((.hosts|length)==(.hosts|unique|length))'
+t_assert_exit 0 jq -e --argjson a "$approved_hosts" "$real_hosts_ok" "$PLUG/packs/android/network-hosts.json"
+# a planted extra host must be rejected
+jq '.hosts += ["example.org"]' "$PLUG/packs/android/network-hosts.json" >"$work/planted-real-hosts.json"
+t_assert_exit 1 jq -e --argjson a "$approved_hosts" "$real_hosts_ok" "$work/planted-real-hosts.json"
 
 # forbidden modes are refused before any launch, in a real run and in a dry run
 newproj g-modes
