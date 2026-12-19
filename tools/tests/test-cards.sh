@@ -443,6 +443,83 @@ t_assert_eq yes "$(wtdir "$C1")" "a skipped smoke run keeps the worktree"
 t_assert_contains "$(report)" "SMOKE $C1: skipped"
 t_assert_contains "$(report)" "WORKTREE $C1: kept, no smoke run was configured"
 
+# task scratch prune after a green smoke run
+artsnap() { ( cd "$P/.tasks/$1" && find state.json critique handoff execution/unattended -type f | LC_ALL=C sort | while read -r f; do cksum "$f"; done ); }
+scratchfiles() { find "$P/.tasks/$1/execution/scratch" -type f 2>/dev/null | wc -l | tr -d ' '; }
+
+# green smoke run: the scratch files are pruned, the artefacts stay byte-identical
+newproj sc1
+addcard "$C1" "merge scratch"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "scratch green run exit: $OUT"
+t_assert_eq 3 "$(wc -l <"$P/scratch-made-$C1.txt" | tr -d ' ')" "the card made three scratch files"
+t_assert_eq 0 "$(scratchfiles "$C1")" "no regular file is left under the card scratch"
+t_assert_eq yes "$([ "$(wc -l <"$P/snap-$C1.txt" | tr -d ' ')" -ge 4 ] && echo yes || echo no)" "the artefact snapshot lists state.json and the three notes"
+t_assert_eq "$(cat "$P/snap-$C1.txt")" "$(artsnap "$C1")" "the artefacts are byte-identical after the prune"
+t_assert_eq yes "$(isfile "$P/.tasks/$C1/critique/note.md")" "the critique note stays"
+t_assert_eq yes "$(isfile "$P/.tasks/$C1/handoff/note.md")" "the handoff note stays"
+t_assert_eq yes "$(isfile "$P/.tasks/$C1/execution/unattended/extra.md")" "the unattended note stays"
+t_assert_contains "$(report)" "WORKTREE $C1: removed"
+t_assert_contains "$(report)" "SCRATCH $C1: pruned 3 file(s)"
+t_assert_eq yes "$(isfile "$(rundir)scratch-$C1.log")" "the prune listing is stored in the run directory"
+t_assert_contains "$(cat "$(rundir)scratch-$C1.log")" "big "
+t_assert_contains "$(cat "$(rundir)scratch-$C1.log")" "removed "
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "the scratch prune does not change the card outcome"
+t_assert_eq no "$(wtdir "$C1")" "the worktree directory is gone after the green run"
+wl="$(report | grep -n -F "WORKTREE $C1:" | head -n 1 | cut -d: -f1)"
+sl="$(report | grep -n -F "SCRATCH $C1:" | head -n 1 | cut -d: -f1)"
+dl="$(report | grep -n -F "DONE $C1:" | head -n 1 | cut -d: -f1)"
+t_assert_eq "$((wl + 1))" "$sl" "the scratch line follows the worktree line"
+t_assert_eq yes "$([ -n "$dl" ] && [ "$dl" -gt "$sl" ] && echo yes || echo no)" "the done line comes after the scratch line"
+
+# a red smoke run keeps the scratch and the worktree
+newproj sc2
+addcard "$C1" "merge bad scratch"
+XENV=("HARNESS_SMOKE_CMD=test ! -e bad.txt")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "scratch red run exit: $OUT"
+t_assert_eq 3 "$(wc -l <"$P/scratch-made-$C1.txt" | tr -d ' ')" "the red card made three scratch files"
+t_assert_eq 3 "$(scratchfiles "$C1")" "a red smoke run keeps the scratch files"
+t_assert_eq yes "$(wtdir "$C1")" "a red smoke run keeps the worktree directory"
+t_assert_eq yes "$(wtlisted "$C1")" "a red smoke run keeps the worktree listed"
+t_assert_contains "$(report)" "SMOKE $C1: RED"
+t_assert_not_contains "$(report)" "SCRATCH $C1:"
+
+# a skipped smoke run keeps the scratch
+newproj sc3
+addcard "$C1" "merge scratch"
+XENV=()
+loop --max-usd 5
+t_assert_eq 0 "$RC" "scratch skipped run exit: $OUT"
+t_assert_eq 3 "$(scratchfiles "$C1")" "a skipped smoke run keeps the scratch files"
+t_assert_contains "$(report)" "SMOKE $C1: skipped"
+t_assert_contains "$(report)" "SCRATCH $C1: kept, no smoke run was configured"
+
+# a refused prune changes neither the card outcome nor the worktree line
+newproj sc4
+addcard "$C1" "merge scratchlink"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "scratch refused run exit: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "a refused prune does not change the card outcome"
+t_assert_contains "$(report)" "SCRATCH $C1: kept, harness-state prune exited 4"
+t_assert_eq yes "$(isfile "$P/scratchout-$C1/keep.txt")" "the directory behind the scratch link is untouched"
+t_assert_contains "$(report)" "WORKTREE $C1: removed"
+
+# a kept worktree does not stop the scratch prune
+newproj sc5
+addcard "$C1" "merge wtdirty scratch"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "scratch with dirty worktree run exit: $OUT"
+t_assert_contains "$(report)" "WORKTREE $C1: kept, the worktree has uncommitted changes"
+t_assert_contains "$(report)" "SCRATCH $C1: pruned 3 file(s)"
+t_assert_eq 0 "$(scratchfiles "$C1")" "the scratch is pruned although the worktree is kept"
+t_assert_eq yes "$(wtdir "$C1")" "the dirty worktree directory stays"
+
 # two consecutive failed cards stop the lane; a success in between resets the counter
 newproj l3
 addcard "$C1" fail
