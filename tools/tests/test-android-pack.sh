@@ -135,10 +135,24 @@ allow_in_excluded='(.sandbox.excludedCommands | map(split(" ")[0])) as $ex | all
 t_assert_exit 0 jq -e "$allow_in_excluded" "$frag"
 t_assert_exit 1 jq -e "$allow_in_excluded" "$work/planted-allow.json"
 
-hosts_empty='.schema==1 and (.hosts|type=="array") and (.hosts|length==0)'
-t_assert_exit 0 jq -e "$hosts_empty" "$hostlist"
+# The pack host list holds exactly the hosts the owner approved after the real
+# retro pass (owner answer Q-P3, decision own-retro-real-pass, D-32). The list
+# below is that record; any host not on it must make this test fail.
+approved='["repo.maven.apache.org","repo1.maven.org","dl.google.com","services.gradle.org"]'
+# shellcheck disable=SC2016 # $a is a jq variable, not a shell expansion
+hosts_match='.schema==1 and (.hosts|type=="array") and ((.hosts|sort)==($a|sort)) and ((.hosts|length)==(.hosts|unique|length))'
+t_assert_exit 0 jq -e --argjson a "$approved" "$hosts_match" "$hostlist"
 jq '.hosts += ["example.org"]' "$hostlist" >"$work/planted-hosts.json"
-t_assert_exit 1 jq -e "$hosts_empty" "$work/planted-hosts.json"
+t_assert_exit 1 jq -e --argjson a "$approved" "$hosts_match" "$work/planted-hosts.json"
+jq '.hosts |= .[1:]' "$hostlist" >"$work/missing-host.json"
+t_assert_exit 1 jq -e --argjson a "$approved" "$hosts_match" "$work/missing-host.json"
+jq '.hosts += [.hosts[0]]' "$hostlist" >"$work/dup-host.json"
+t_assert_exit 1 jq -e --argjson a "$approved" "$hosts_match" "$work/dup-host.json"
+
+hosts_fmt='all(.hosts[]; test("^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"))'
+t_assert_exit 0 jq -e "$hosts_fmt" "$hostlist"
+jq '.hosts += ["Example.org"]' "$hostlist" >"$work/bad-case-host.json"
+t_assert_exit 1 jq -e "$hosts_fmt" "$work/bad-case-host.json"
 
 readme="$(cat "$PACK/README.md")"
 t_assert_contains "$readme" "unattended-settings.json" "readme names the fragment"

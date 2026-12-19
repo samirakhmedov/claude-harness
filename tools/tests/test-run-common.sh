@@ -949,11 +949,20 @@ t_assert_eq '["api.example.test","cdn.example.test","*.pkg.example.test"]' "$(pr
 t_assert_eq 0 "$(printf '%s' "$RC_SETTINGS" | jq -e '.sandbox.network.strictAllowlist == true' >/dev/null && echo 0 || echo 1)" "strictAllowlist stays true after approval"
 gd_pass "an approved list and an empty project" "$gd_ok" "$gd_plug" "$gd_proj_empty"
 t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "an undetected pack contributes no approved host"
-gd_pass "an approved list and an empty hosts array" "$gd_ok" "$gd_plugin" "$gd_proj_gradlew"
+# Basis (owner answer Q-P3, decision own-retro-real-pass, D-32): the shipped pack list now holds the
+# hosts the owner approved after the real retro pass, so the empty-list case runs on the scratch pack
+# copy with an explicit empty list, and the real list is asserted against the approved hosts below.
+printf '%s\n' '{"schema":1,"hosts":[]}' >"$gd_hosts_file"
+gd_pass "an approved list and an empty hosts array" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
 t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "an empty host list gives an empty allowedDomains"
 rm -f "$gd_hosts_file"
 gd_pass "a pack without a host list" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
 t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "a missing host list means no approved host"
+# the real plugin tree carries the approved hosts in file order, read only for a detected pack
+gd_pass "the real pack list and a gradlew project" "$gd_ok" "$gd_plugin" "$gd_proj_gradlew"
+t_assert_eq '["repo.maven.apache.org","repo1.maven.org","dl.google.com","services.gradle.org"]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "the real android pack list gives the approved allowedDomains"
+gd_pass "the real pack list and an empty project" "$gd_ok" "$gd_plugin" "$gd_proj_empty"
+t_assert_eq '[]' "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.network.allowedDomains')" "an undetected project gets no host from the real pack list"
 # malformed host lists are refused naming the file
 gd_bad_hosts() {
   printf '%s\n' "$2" >"$gd_hosts_file"

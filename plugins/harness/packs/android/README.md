@@ -30,7 +30,7 @@ The pack never starts, boots, kills or installs into an emulator or device, neve
 - `sbx/adb-connect.sh`: connects the VM-local adb server to the host emulator; success is decided only by `get-state`.
 - `sbx/net-preflight.sh`: measures which hosts answer over HTTPS so the owner can open the rest with the sbx policy; hosts come only from arguments or a hosts file.
 - `unattended-settings.json`: the settings fragment for unattended runs (`sandbox.excludedCommands` and the matching allow rules for `./gradlew` and `adb`).
-- `network-hosts.json`: the owner-approved network host list for this pack (D-32); empty until the owner approves hosts.
+- `network-hosts.json`: the owner-approved network host list for this pack (D-32); it holds the four owner-approved hosts `repo.maven.apache.org`, `repo1.maven.org`, `dl.google.com` and `services.gradle.org`.
 
 ## Unattended settings and host list
 
