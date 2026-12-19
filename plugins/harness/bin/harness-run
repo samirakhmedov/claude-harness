@@ -31,7 +31,8 @@ set -euo pipefail
 # a missing or malformed template is exit 2 and nothing is launched. Every launch also passes --add-dir with the
 # plugin root, so the nested session reads the plugin's documents and tools without an approval prompt.
 # Every stage launch passes --settings (the unattended template built by the shared guard, strict network
-# allowlist, approved hosts only), --permission-mode dontAsk and --permission-prompts none; a refusal prints
+# allowlist, approved hosts only), --permission-mode dontAsk and --permission-prompts none; research stage
+# launches also carry the two web allow rules WebSearch and WebFetch in that value; a refusal prints
 # `launch refused: <cause>`, exits 2 and starts nothing; a recorded permission denial parks the stage (PARKED.md
 # entry, STATE: PARKED, exit 20).
 # The stage prompt is `/harness:task --task <TASK_ID> --unattended` for the task stage and
@@ -309,7 +310,7 @@ build_cmd() {
   CMD[${#CMD[@]}]="$RC_ALLOWED"
   CMD[${#CMD[@]}]=--disallowedTools
   CMD[${#CMD[@]}]="$RC_DENIED"
-  rc_launch_args || exit $?
+  rc_launch_args "$stage" || exit $?
   RESUME_APPLIES=no
   if [ "$RESUME" = yes ] && [ "$RESUME_USED" = no ] && [ "$RESUME_STAGE" = "$stage" ]; then
     RESUME_APPLIES=yes

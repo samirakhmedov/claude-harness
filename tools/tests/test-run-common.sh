@@ -1023,6 +1023,87 @@ t_assert_eq "" "$RC_DATA_DIR" "a refused data directory leaves RC_DATA_DIR empty
 t_assert_eq "" "$RC_SETTINGS" "a refused data directory leaves RC_SETTINGS empty"
 export HOME="$gd_save_home" HARNESS_HOME="$gd_save_hh"
 
+# web allow rules: rc_launch_args KIND adds WebSearch and WebFetch for the research stages and for a card launch only
+# gd_cmd_settings prints the value that follows --settings in CMD.
+gd_cmd_settings() {
+  local i n=${#CMD[@]}
+  for ((i = 0; i < n; i++)); do
+    if [ "${CMD[$i]}" = --settings ]; then
+      printf '%s' "${CMD[$((i + 1))]:-}"
+      return 0
+    fi
+  done
+  return 1
+}
+# gd_web_call [KIND]: runs rc_launch_args in this shell into a fresh CMD and keeps the --settings value in GD_VAL.
+gd_web_call() {
+  CMD=()
+  rc_launch_args "$@"
+  GD_VAL="$(gd_cmd_settings)"
+}
+# gd_web_rule_count VALUE NAME: how many times NAME is in the allow list of VALUE.
+gd_web_rule_count() { printf '%s' "$1" | jq -r --arg n "$2" '[(.permissions.allow // [])[] | select(. == $n)] | length'; }
+
+gd_pass "a gradlew project for the web allow rules" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+gd_base_allow="$(printf '%s' "$RC_SETTINGS" | jq -c '.permissions.allow')"
+gd_base_settings="$RC_SETTINGS"
+t_assert_eq 0 "$(gd_web_rule_count "$RC_SETTINGS" WebSearch)" "the guarded value holds no WebSearch rule"
+t_assert_eq 0 "$(gd_web_rule_count "$RC_SETTINGS" WebFetch)" "the guarded value holds no WebFetch rule"
+# the loop checks the same contract for rc_launch_args task and for rc_launch_args card
+for gd_kind in task card; do
+  gd_web_call "$gd_kind"
+  t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e '.permissions.allow | index("WebSearch") != null and index("WebFetch") != null' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind allows WebSearch and WebFetch"
+  t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow == ($a + ["WebSearch", "WebFetch"])' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind allows the guard list plus the two web names"
+  t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow[:-2] == $a and .permissions.allow[-2:] == ["WebSearch", "WebFetch"]' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the existing rules first, then WebSearch, then WebFetch"
+  t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e '(.permissions.allow | index("Bash(./gradlew:*)")) != null and (.permissions.allow | index("Bash(adb:*)")) != null and (.permissions.allow | index("Read")) != null' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the pack and template allow rules"
+  t_assert_eq "$(printf '%s' "$RC_SETTINGS" | jq -S -c 'del(.permissions.allow)')" "$(printf '%s' "$GD_VAL" | jq -S -c 'del(.permissions.allow)')" "rc_launch_args $gd_kind leaves deny, sandbox and every other key unchanged"
+  t_assert_eq "$gd_base_settings" "$RC_SETTINGS" "rc_launch_args $gd_kind leaves RC_SETTINGS byte-identical"
+  t_assert_not_contains "$GD_VAL" "WebFetch(" "rc_launch_args $gd_kind adds no domain-scoped WebFetch rule"
+  t_assert_eq "$RC_DATA_DIR" "$(printf '%s\n' "${CMD[@]}" | awk 'p { print; exit } $0 == "--add-dir" { p = 1 }')" "rc_launch_args $gd_kind keeps the data directory argument"
+done
+
+# kinds without web access, and no kind at all, get the guarded value byte for byte
+for gd_kind in build release project_unknown_word tasks; do
+  gd_web_call "$gd_kind"
+  t_assert_eq "$RC_SETTINGS" "$GD_VAL" "rc_launch_args $gd_kind passes RC_SETTINGS unchanged"
+  t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebSearch)" "rc_launch_args $gd_kind holds no WebSearch rule"
+  t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebFetch)" "rc_launch_args $gd_kind holds no WebFetch rule"
+done
+gd_web_call
+t_assert_eq "$RC_SETTINGS" "$GD_VAL" "rc_launch_args without a kind passes RC_SETTINGS unchanged"
+t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebSearch)" "rc_launch_args without a kind holds no WebSearch rule"
+t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebFetch)" "rc_launch_args without a kind holds no WebFetch rule"
+
+# no leak: a web call does not change RC_SETTINGS and the next call of another kind has no web rule
+gd_web_call task
+t_assert_eq "$gd_base_settings" "$RC_SETTINGS" "RC_SETTINGS is byte-identical after a web call"
+gd_web_call build
+t_assert_eq "$gd_base_settings" "$GD_VAL" "a build call right after a task call carries the guarded value"
+t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebSearch)" "a build call right after a task call has no WebSearch rule"
+t_assert_eq 0 "$(gd_web_rule_count "$GD_VAL" WebFetch)" "a build call right after a task call has no WebFetch rule"
+
+# a template that already allows WebSearch: the rule stays in the value exactly once
+jq '.permissions.allow += ["WebSearch"]' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+gd_pass "a scratch template that already allows WebSearch" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+t_assert_eq 1 "$(gd_web_rule_count "$RC_SETTINGS" WebSearch)" "the planted WebSearch rule reaches the guarded value once"
+for gd_kind in task card; do
+  gd_web_call "$gd_kind"
+  t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e '[.permissions.allow[] | select(. == "WebSearch")] | length == 1' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind holds WebSearch exactly once when it is already allowed"
+  t_assert_eq 1 "$(gd_web_rule_count "$GD_VAL" WebFetch)" "rc_launch_args $gd_kind holds WebFetch once when WebSearch is already allowed"
+done
+gd_reset_tpl
+gd_reset_hosts
+
+# no passing guard: the web launch is refused like any other
+RC_SETTINGS=""
+CMD=()
+rc=0
+GD_OUT="$(rc_launch_args task 2>&1)" || rc=$?
+t_assert_eq 2 "$rc" "rc_launch_args task without a passing guard returns 2"
+t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc_launch_args task names the missing guard"
+rc_launch_args task 2>/dev/null || true
+t_assert_eq 0 "${#CMD[@]}" "rc_launch_args task without a passing guard appends nothing"
+
 t_assert_eq "" "$(cat "$gd/launch.log")" "no guard case started a claude launch"
 
 t_assert_eq "$gd_sum_before" "$(gd_tree_sum)" "launch guard tests left the real packs and templates byte-identical"

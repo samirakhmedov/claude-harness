@@ -40,6 +40,8 @@ cp "$root/plugins/harness/docs/templates/unattended-settings.json" "$PL/docs/tem
 cp "$root/plugins/harness/docs/templates/cli-pins.json" "$PL/docs/templates/"
 mkdir -p "$PL/packs/android"
 cp "$root/plugins/harness/packs/android/pack.json" "$root/plugins/harness/packs/android/unattended-settings.json" "$root/plugins/harness/packs/android/network-hosts.json" "$PL/packs/android/"
+# the plugin copy models a host before any approval, whatever the real pack list holds
+printf '{"schema":1,"hosts":[]}\n' >"$PL/packs/android/network-hosts.json"
 cp "$STUBS/harness-preflight" "$PL/bin/harness-preflight"
 RUN="$PL/bin/harness-run"
 
@@ -297,6 +299,12 @@ t_assert_eq sess-fixture-1 "$(jq -r '.session_id' "$UD/session.json")" "session 
 t_assert_eq 4 "$(wc -l <"$P/.harness/usage.tsv" | tr -d ' ')" "usage.tsv has a header and three lines"
 t_assert_contains "$(cat "$P/.harness/usage.tsv")" "$TID	build	sess-fixture-1	0.25" "usage line"
 t_assert_eq 1 "$(wc -l <"$P/stub.log.auth" | tr -d ' ')" "one login check"
+# the research stage launch holds the web allow rules; the build and release launches hold neither
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$P/stub.log.settings/1"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") == null and index("WebFetch") == null))' "$P/stub.log.settings/2"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") == null and index("WebFetch") == null))' "$P/stub.log.settings/3"
+# the same project: the task and build values differ only in the allow list
+t_assert_eq "$(jq -S 'del(.permissions.allow)' "$P/stub.log.settings/2")" "$(jq -S 'del(.permissions.allow)' "$P/stub.log.settings/1")" "the task and build launch values differ only in the allow list"
 # a second run finds everything done and launches nothing
 drive --max-usd 5
 t_assert_eq 0 "$RC" "rerun of a done task exits 0"
@@ -914,6 +922,8 @@ t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true' "$BEFORE_SETTIN
 t_assert_exit 0 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$BEFORE_SETTINGS"
 t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebFetch(domain:*)")) == null' "$BEFORE_SETTINGS"
 t_assert_eq no "$(argv_has_yn 1 --plugin-dir)" "a run without --plugin-dir passes no --plugin-dir"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebSearch")) == null' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebFetch")) == null' "$BEFORE_SETTINGS"
 
 # after approval: the approved hosts of the detected pack, strict allowlist still on
 RUN="$PLA/bin/harness-run"
@@ -930,6 +940,8 @@ t_assert_exit 0 jq -e --argjson h '["fixture.example","*.fixture.test"]' '.sandb
 t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true' "$AFTER_SETTINGS"
 # negative control: the emptiness check of the before-approval case fails when the approved list is planted
 t_assert_exit 1 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$AFTER_SETTINGS"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebSearch")) == null' "$AFTER_SETTINGS"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebFetch")) == null' "$AFTER_SETTINGS"
 # a project the pack does not detect keeps an empty list even under the approving plugin copy
 RUN="$PLA/bin/harness-run"
 mkproj launch-undetected
@@ -938,6 +950,16 @@ drive --max-usd 5 --stages build
 RUN="$PL/bin/harness-run"
 t_assert_eq 0 "$RC" "launch without a detected pack exits 0"
 t_assert_exit 0 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$(settings_file 1)"
+
+# a research stage alone: the launch holds the web allow rules, and the sandbox guard values stay the same
+mkgrad launch-task
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages task
+t_assert_eq 0 "$RC" "a research stage launch exits 0"
+t_assert_eq 1 "$(launches)" "a research stage starts one launch"
+check_launch_argv 1
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$(settings_file 1)"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and .sandbox.enabled == true' "$(settings_file 1)"
 
 # the permission mode: dontAsk, empty and unset all launch with dontAsk
 for mv in dontAsk ""; do

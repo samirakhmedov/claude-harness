@@ -52,8 +52,11 @@
 # sandbox.excludedCommands and permissions.allow are concatenated without duplicates). sandbox.network.allowedDomains
 # is exactly the concatenated hosts of the detected packs' network-hosts.json, empty before an approval; that file is
 # {"schema":1,"hosts":[...]} with exact lowercase names or *.domain patterns, read from the plugin root only, and a
-# malformed one is refused. rc_launch_args appends, in this order: --settings VALUE, --add-dir DATA_DIR,
-# --permission-prompts none, --permission-mode dontAsk, and refuses when no guard has passed.
+# malformed one is refused. rc_launch_args [KIND] appends, in this order: --settings VALUE, --add-dir DATA_DIR,
+# --permission-prompts none, --permission-mode dontAsk, and refuses when no guard has passed. KIND is optional: a
+# research stage word of RC_WEB_STAGES or `card` adds the allow rules WebSearch and WebFetch (bare names) to
+# permissions.allow of the --settings value only; no KIND (or an unknown word) adds no web rule, and RC_SETTINGS
+# itself never carries one.
 
 # The directory of this file, used to source lib/capabilities.sh.
 RC_SELF_DIR="${BASH_SOURCE[0]%/*}"
@@ -64,6 +67,11 @@ RC_SELF_DIR="$(cd "$RC_SELF_DIR" && pwd -P)"
 . "$RC_SELF_DIR/capabilities.sh"
 
 RC_APOS=$'\xe2\x80\x99'
+
+# The one list of harness-run stage words that run research; the word `card` is accepted separately because every
+# card may run its own research step. `project` is listed although harness-run cannot launch it. The web allow
+# rules are the bare tool names WebSearch and WebFetch; a rule scoped to a domain is never added.
+RC_WEB_STAGES="task project"
 
 # rc_now: epoch seconds, honouring HARNESS_RUN_CLOCK_FILE.
 rc_now() {
@@ -1137,15 +1145,39 @@ rc_launch_guard() {
   return 0
 }
 
-# rc_launch_args: appends the launch flags to CMD after a passing rc_launch_guard: --settings with the built value,
-# --add-dir with the data directory, --permission-prompts none and --permission-mode with the guarded mode.
+# rc__web_launch KIND: returns 0 when KIND is `card` or a whole word of RC_WEB_STAGES, 1 for an empty or unknown word.
+rc__web_launch() {
+  local kind="${1:-}"
+  [ -n "$kind" ] || return 1
+  [ "$kind" != card ] || return 0
+  case " $RC_WEB_STAGES " in
+    *" $kind "*) return 0 ;;
+  esac
+  return 1
+}
+
+# rc_launch_args [KIND]: appends the launch flags to CMD after a passing rc_launch_guard: --settings with the built
+# value, --add-dir with the data directory, --permission-prompts none and --permission-mode with the guarded mode.
+# With a KIND that rc__web_launch accepts (a research stage word or `card`) the --settings value also carries the
+# allow rules WebSearch and WebFetch; without a KIND the value equals RC_SETTINGS, which is never changed.
 rc_launch_args() {
+  local kind="${1:-}" settings
   if [ -z "${RC_SETTINGS:-}" ]; then
     rc__guard_refuse "rc_launch_guard has not passed"
     return $?
   fi
+  settings="$RC_SETTINGS"
+  if rc__web_launch "$kind"; then
+    settings="$(printf '%s' "$RC_SETTINGS" | jq -c '
+      def uniq: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
+      .permissions.allow = (((.permissions.allow // []) + ["WebSearch", "WebFetch"]) | uniq)
+    ')" || {
+      rc__guard_refuse "the settings value cannot take the web allow rules"
+      return $?
+    }
+  fi
   CMD[${#CMD[@]}]=--settings
-  CMD[${#CMD[@]}]="$RC_SETTINGS"
+  CMD[${#CMD[@]}]="$settings"
   rc_add_dir_args "$RC_DATA_DIR"
   CMD[${#CMD[@]}]=--permission-prompts
   CMD[${#CMD[@]}]=none

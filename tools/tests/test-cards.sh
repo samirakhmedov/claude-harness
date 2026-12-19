@@ -950,6 +950,8 @@ EOF
 stubline() { sed -n "${1}p" "$P/stub.log"; }
 # settings_of: the first SETTINGS= value of the stub log; every launch-reading group uses its own new project
 settings_of() { sed -n 's/^SETTINGS=//p' "$P/stub.log" | head -n 1; }
+# all_settings: every SETTINGS= value of the stub log, one per launch
+all_settings() { sed -n 's/^SETTINGS=//p' "$P/stub.log"; }
 # mkplug NAME: a scratch plugin root made from the real docs and packs (never through the fixture links), sets PLUGX
 PLUGX=""
 mkplug() {
@@ -990,18 +992,23 @@ settings_of >"$work/unset.json"
 t_assert_exit 0 jq -e '.sandbox.autoAllowBashIfSandboxed == true and .sandbox.enabled == true' "$work/unset.json"
 t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' "$work/unset.json")" "the settings value keeps the deny list of the template"
 t_assert_not_contains "$(cat "$P/stub.log")" "PERMISSION_MODE=auto" "auto mode never appears"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$work/unset.json"
 newproj g-explicit
 addcard "$C1"
 XENV=(HARNESS_RUN_PERMISSION_MODE=dontAsk)
 loop --max-usd 5
 t_assert_eq 0 "$RC" "launch with dontAsk set: $OUT"
 t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "an explicit dontAsk is passed"
+settings_of >"$work/explicit.json"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$work/explicit.json"
 newproj g-empty
 addcard "$C1"
 XENV=(HARNESS_RUN_PERMISSION_MODE=)
 loop --max-usd 5
 t_assert_eq 0 "$RC" "launch with an empty mode: $OUT"
 t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "an empty mode gives dontAsk"
+settings_of >"$work/empty.json"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$work/empty.json"
 
 # before the host-list approval: strict allowlist, no allowed domain, the pack fragment merged. The shipped pack list
 # now holds the hosts the owner approved after the real retro pass (owner answer Q-P3, decision
@@ -1017,6 +1024,7 @@ t_assert_eq 0 "$RC" "launch before the approval: $OUT"
 settings_of >"$work/before.json"
 t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/before.json"
 t_assert_exit 0 jq -e '.sandbox.excludedCommands | index("./gradlew *") != null' "$work/before.json"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$work/before.json"
 
 # after the approval: the settings value carries exactly the approved list
 mkplug plug-after
@@ -1043,6 +1051,26 @@ t_assert_exit 0 jq -e --argjson a "$approved_hosts" "$real_hosts_ok" "$PLUG/pack
 # a planted extra host must be rejected
 jq '.hosts += ["example.org"]' "$PLUG/packs/android/network-hosts.json" >"$work/planted-real-hosts.json"
 t_assert_exit 1 jq -e --argjson a "$approved_hosts" "$real_hosts_ok" "$work/planted-real-hosts.json"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' "$work/after.json"
+
+# every card launch of a multi-card run carries the web rules, the deny list and the sandbox of the template
+newproj g-web
+addcard "$C1"
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "two cards for the web rules: $OUT"
+t_assert_eq 2 "$(launches)" "two card launches"
+t_assert_eq "$(launches)" "$(all_settings | wc -l | tr -d ' ')" "one SETTINGS line per card launch"
+n=0
+while IFS= read -r v; do
+  n=$((n + 1))
+  t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' <<<"$v"
+  t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' <<<"$v")" "launch $n keeps the deny list of the template"
+  t_assert_eq "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' <<<"$v")" "launch $n keeps the sandbox of the template apart from the write list"
+  # shellcheck disable=SC2016 # $d is a jq variable, the single quotes keep the filter literal
+  t_assert_exit 0 jq -e --arg d "$HARNESS_HOME" '.sandbox.filesystem.allowWrite | index($d) != null' <<<"$v"
+done < <(all_settings)
+t_assert_eq 2 "$n" "every card value was checked"
 
 # forbidden modes are refused before any launch, in a real run and in a dry run
 newproj g-modes
