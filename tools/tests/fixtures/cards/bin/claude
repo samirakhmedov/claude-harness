@@ -29,7 +29,20 @@ set -euo pipefail
 # A card without a scenario file behaves as `merge`. A card whose task directory exists without a state.json
 # (an empty placeholder) still gets its worktree and state. Every launch logs a second line
 # `HARNESS_BOARD_DIR=<value or unset>` after the launch line and a third line
-# `PERMISSION_MODE=<value of --permission-mode or unset>`.
+# `PERMISSION_MODE=<value of --permission-mode or unset>`. Log lines 4 to 8 follow, in this order:
+# `PERMISSION_PROMPTS=<value or unset>`, `SETTINGS=<value or unset>`, `PLUGIN_DIR=<value or unset>`,
+# `ADD_DIR=<value or unset>` and `FLAGS=<every argument that starts with --, in argv order, space separated>`.
+# The eight lines are appended with one write, so the lines of concurrent lanes do not interleave.
+# `claude --version` prints `<version> (Claude Code)` and exits 0 without a log line. The version is the
+# content of `$STUB_SCEN/.version` when that file exists, else `$STUB_VERSION`, else 2.1.346.
+# Words that replay a recorded permission denial (the stream carries tool_use blocks, `permission_denied`
+# system lines and a final result whose permission_denials lists every denial, then exit 0): denycurl (two
+# Bash denials of `curl` in one command family), denywrite (one Write denial); the two combine and do not merge.
+# Fidelity: the denial words replay a recorded denial; a real sandboxed `curl` to an unlisted host may fail as
+# a network refusal that is not recorded in permission_denials.
+# More words: badutf8 (after the final result print two invalid UTF-8 bytes and a newline, so the plain stream
+# makes the reader fail) and unpin (right after the init line write 2.1.337 to `$STUB_SCEN/.version`, so the
+# next `--version` answer is an unpinned version). Both combine with any other word.
 log="${STUB_LOG:?}"
 
 if [ "${1:-}" = auth ]; then
@@ -37,21 +50,51 @@ if [ "${1:-}" = auth ]; then
   exit 0
 fi
 
+if [ "${1:-}" = --version ]; then
+  if [ -n "${STUB_SCEN:-}" ] && [ -f "${STUB_SCEN:-}/.version" ]; then
+    ver="$(cat "$STUB_SCEN/.version")"
+  else
+    ver="${STUB_VERSION:-2.1.346}"
+  fi
+  printf '%s (Claude Code)\n' "$ver"
+  exit 0
+fi
+
 prompt=""
 perm="unset"
+pprompts="unset"
+settings="unset"
+plugdir="unset"
+adddir="unset"
+flags=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = -p ]; then prompt="$a"; fi
   if [ "$prev" = --permission-mode ]; then perm="$a"; fi
+  if [ "$prev" = --permission-prompts ]; then pprompts="$a"; fi
+  if [ "$prev" = --settings ]; then settings="$a"; fi
+  if [ "$prev" = --plugin-dir ]; then plugdir="$a"; fi
+  if [ "$prev" = --add-dir ]; then adddir="$a"; fi
+  case "$a" in
+    --*) flags="${flags:+$flags }$a" ;;
+  esac
   prev="$a"
 done
 id="${prompt#/harness:run-card }"
 id="${id%% *}"
-{
+block="$(
   printf 'launch %s night=%s pid=%s\n' "$id" "${NIGHT_RUN:-}" "${HARNESS_NIGHT_PID:-}"
   printf 'HARNESS_BOARD_DIR=%s\n' "${HARNESS_BOARD_DIR-unset}"
   printf 'PERMISSION_MODE=%s\n' "$perm"
-} >>"$log"
+  printf 'PERMISSION_PROMPTS=%s\n' "$pprompts"
+  printf 'SETTINGS=%s\n' "$settings"
+  printf 'PLUGIN_DIR=%s\n' "$plugdir"
+  printf 'ADD_DIR=%s\n' "$adddir"
+  printf 'FLAGS=%s\n' "$flags"
+)"
+block="$block
+"
+printf '%s' "$block" >>"$log"
 
 words="merge"
 if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
@@ -59,6 +102,7 @@ cost=0.25
 merge=no bad=no fail=no parked=no limit=no auth=no advance=0 holdwait=no
 hang=no child=no detach=no trapterm=no lateadvance=0
 wtdirty=no wtoutside=no wtempty=no wtnull=no wtunset=no wtlink=no wtdots=no
+denycurl=no denywrite=no badutf8=no unpin=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -83,6 +127,10 @@ for w in $words; do
     wtunset) wtunset=yes ;;
     wtlink) wtlink=yes ;;
     wtdots) wtdots=yes ;;
+    denycurl) denycurl=yes ;;
+    denywrite) denywrite=yes ;;
+    badutf8) badutf8=yes ;;
+    unpin) unpin=yes ;;
   esac
 done
 
@@ -95,6 +143,7 @@ if [ "$advance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
 fi
 
 echo "$init"
+if [ "$unpin" = yes ]; then printf '2.1.337' >"${STUB_SCEN:?}/.version"; fi
 root="${STUB_ROOT:?}"
 td="$root/.tasks/$id"
 
@@ -147,6 +196,25 @@ fi
 if [ "$fail" = yes ]; then
   emit_result error_during_execution true "The card stopped for a reason nobody classified"
   exit 1
+fi
+if [ "$denycurl" = yes ] || [ "$denywrite" = yes ]; then
+  denials='[]'
+  dn=0
+  add_denial() { # tool name, tool input as compact JSON
+    dn=$((dn + 1))
+    denials="$(jq -nc --argjson d "$denials" --arg n "$1" --arg id "toolu_cards_$dn" --argjson i "$2" '$d + [{name: $n, id: $id, input: $i}]')"
+  }
+  if [ "$denycurl" = yes ]; then
+    add_denial Bash '{"command":"curl https://example.test/a"}'
+    add_denial Bash '{"command":"curl https://example.test/b"}'
+  fi
+  if [ "$denywrite" = yes ]; then
+    add_denial Write "$(jq -nc --arg p "$root/denied-note.txt" '{file_path: $p, content: "hello\n"}')"
+  fi
+  jq -nc --argjson d "$denials" '{type: "assistant", message: {role: "assistant", content: [$d[] | {type: "tool_use", id: .id, name: .name, input: .input}]}}'
+  jq -nc --argjson d "$denials" '$d[] | {type: "system", subtype: "permission_denied", tool_name: .name, tool_use_id: .id, decision_reason_type: "mode"}'
+  jq -nc --argjson d "$denials" --argjson cost "$cost" '{type: "result", subtype: "success", is_error: false, result: "card finished with denials", total_cost_usd: $cost, session_id: "sess-cards-1", permission_denials: [$d[] | {tool_name: .name, tool_use_id: .id, tool_input: .input}]}'
+  exit 0
 fi
 if [ "$parked" = yes ]; then
   mkdir -p "$td/execution/unattended"
@@ -212,4 +280,5 @@ if [ "$merge" = yes ]; then
   fi
 fi
 emit_result success false "card finished"
+if [ "$badutf8" = yes ]; then printf '\377\376\n'; fi
 exit 0

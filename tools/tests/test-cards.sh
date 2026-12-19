@@ -25,6 +25,7 @@ work="$(t_tmpdir)"
 unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNESS_FAKE_NOW HARNESS_SMOKE_CMD HARNESS_PUSH || true
 unset HARNESS_CARDS_LANE HARNESS_NIGHT_PID NIGHT_RUN HARNESS_MERGE_INNER HARNESS_PRE_VERIFY_CMD HARNESS_MAIN_BRANCH HARNESS_BOARD_DIR || true
 unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH || true
+unset HARNESS_RUN_PERMISSION_MODE CLAUDE_CODE_SUBPROCESS_ENV_SCRUB STUB_VERSION || true
 export HOME="$work/home"
 export HARNESS_HOME="$work/hh"
 mkdir -p "$HOME" "$HARNESS_HOME"
@@ -205,6 +206,8 @@ wait "$npid" 2>/dev/null || true
 
 # ---------------------------------------------------------------- the card loop
 
+# The fixture plugin root links the real docs/ and packs/, so the loop's launch check reads the shipped template;
+# violations are only ever planted in copies made from the real tree, never through the links.
 PLUGROOT_FX="$FX/plugin"
 RC=0
 OUT=""
@@ -534,7 +537,14 @@ t_assert_eq 4 "$(git -C "$P" log --merges --format=%s | grep -c "^Merge branch")
 t_assert_contains "$(report)" "LANE 1 started"
 t_assert_contains "$(report)" "LANE 2 started"
 t_assert_eq no "$([ -d "$P/.git/harness/locks/merge.lock" ] && echo yes || echo no)" "merge lock released"
-t_assert_eq "PERMISSION_MODE=auto" "$(sed -n 3p "$P/stub.log")" "cards run in auto permission mode by default"
+# The card loop launches with the unattended settings value, --permission-prompts none and
+# --permission-mode dontAsk, and refuses every other mode before a launch. The assertions of this block that
+# expected an auto default, an empty value that passes no mode, and a pass-through of acceptEdits changed on
+# purpose. Basis: owner answers Q-T1 (no classifier: dontAsk or Manual with --permission-prompts none) and O-4
+# (dontAsk; both launchers refuse auto, acceptEdits, plan and bypassPermissions), Q-SR8 option 1 (sandbox on with
+# an empty strict allowlist, so the earlier expectation is not kept) and hard rule 9 (an existing assertion
+# changes only with a recorded decision).
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(sed -n 3p "$P/stub.log")" "cards run in dontAsk permission mode by default"
 
 # an idle lane waits while a card in flight may still make its dependants ready, instead of stopping
 newproj l9w
@@ -560,19 +570,26 @@ t_assert_eq 1 "$(launches)" "only the failing card ran"
 t_assert_contains "$(report)" "WAIT lane"
 t_assert_eq 2 "$(report | grep -c "^STOP lane [0-9]*: no ready cards")" "both lanes stop after the failed card left flight"
 
-# an empty HARNESS_RUN_PERMISSION_MODE passes no mode, so the owner's settings decide
+# an empty HARNESS_RUN_PERMISSION_MODE gives dontAsk, never a missing mode
 newproj l9p
 addcard "$C1"
 XENV=(HARNESS_RUN_PERMISSION_MODE=)
 loop --max-usd 5
-t_assert_eq "PERMISSION_MODE=unset" "$(sed -n 3p "$P/stub.log")" "no --permission-mode with an empty setting"
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(sed -n 3p "$P/stub.log")" "an empty setting gives dontAsk"
 addcard "$C2"
+before="$(launches)"
 XENV=(HARNESS_RUN_PERMISSION_MODE=acceptEdits)
 loop --max-usd 5 --dry-run
-t_assert_contains "$OUT" "--permission-mode acceptEdits"
+t_assert_eq 2 "$RC" "acceptEdits is refused in a dry run"
+t_assert_contains "$OUT" "launch refused:"
+t_assert_contains "$OUT" "acceptEdits"
+t_assert_not_contains "$OUT" "PLAN card-loop"
+t_assert_eq "$before" "$(launches)" "a refused mode starts no launch"
 XENV=()
 loop --max-usd 5 --dry-run
-t_assert_contains "$OUT" "PLAN permission mode: auto"
+t_assert_contains "$OUT" "PLAN permission mode: dontAsk"
+t_assert_contains "$OUT" "--permission-prompts none --permission-mode dontAsk"
+t_assert_not_contains "$OUT" "--permission-mode auto"
 XENV=(HARNESS_RUN_WAIT_S=0)
 loop --max-usd 5
 t_assert_eq 2 "$RC" "a zero wait is refused"
@@ -890,6 +907,286 @@ t_assert_not_contains "$(cat "$P/stub.log")" "SHOULD"
 t_assert_eq no "$([ -e "$P/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "no file created in the project"
 t_assert_eq no "$([ -e "$P/.night/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "no file created in the run dir"
 t_assert_eq yes "$(launched "$C1")" "the valid card still ran"
+
+# ---------------------------------------------------------------- launch flags, refusals, settings and denial parking
+
+# This section proves, with the stub claude and the stub srt, that every launch carries --settings, --add-dir,
+# --permission-prompts none and --permission-mode dontAsk, that a forbidden mode or a failed precondition is refused
+# before any launch with exit 2 and a `launch refused:` line naming the cause, that the settings value has a strict
+# empty allowlist before the host lists are approved and exactly the approved list afterwards, and that a recorded
+# permission denial parks the card while independent cards go on. Fidelity limit: the denial words replay a recorded
+# denial; a real sandboxed `curl` to an unlisted host may fail as a network refusal that is not recorded in
+# permission_denials, so the fixture proves the parking path for a recorded denial only. Violations are planted only
+# in copies made from the real tree under $work, never in the real tree (checked by the checksum at the end).
+
+# real_tree_sum: one checksum over every file of the real template directory and the real packs
+real_tree_sum() { find "$PLUG/docs/templates" "$PLUG/packs" -type f -exec cksum {} + | LC_ALL=C sort | cksum; }
+real_sum_before="$(real_tree_sum)"
+
+# reduced_path_dir DIR PATHSTR NAME...: DIR gets a symlink to every executable file found in the directories of
+# PATHSTR (first hit wins), except the listed names
+reduced_path_dir() {
+  local dir="$1" pathstr="$2" d e n skip x
+  shift 2
+  mkdir -p "$dir"
+  while IFS= read -r d; do
+    [ -d "$d" ] || continue
+    for e in "$d"/*; do
+      [ -f "$e" ] || continue
+      [ -x "$e" ] || continue
+      n="${e##*/}"
+      skip=no
+      for x in "$@"; do
+        if [ "$n" = "$x" ]; then skip=yes; fi
+      done
+      [ "$skip" = no ] || continue
+      [ -e "$dir/$n" ] || ln -s "$e" "$dir/$n"
+    done
+  done <<EOF
+$(printf '%s\n' "$pathstr" | tr ':' '\n')
+EOF
+}
+# stubline N: line N of the stub log of project $P
+stubline() { sed -n "${1}p" "$P/stub.log"; }
+# settings_of: the first SETTINGS= value of the stub log; every launch-reading group uses its own new project
+settings_of() { sed -n 's/^SETTINGS=//p' "$P/stub.log" | head -n 1; }
+# mkplug NAME: a scratch plugin root made from the real docs and packs (never through the fixture links), sets PLUGX
+PLUGX=""
+mkplug() {
+  PLUGX="$work/$1"
+  mkdir -p "$PLUGX/bin"
+  cp -R "$PLUG/docs" "$PLUGX/docs"
+  cp -R "$PLUG/packs" "$PLUGX/packs"
+  cp "$FX/plugin/bin/harness-preflight" "$PLUGX/bin/harness-preflight"
+}
+# refused LABEL NEEDLE: the last loop run was refused before any launch and names NEEDLE; nothing was created
+refused() {
+  t_assert_eq 2 "$RC" "$1 is refused with exit 2: $OUT"
+  t_assert_contains "$OUT" "launch refused:" "$1 prints the refusal prefix"
+  t_assert_contains "$OUT" "$2" "$1 names its cause"
+  t_assert_eq 0 "$(launches)" "$1 starts no launch"
+  t_assert_eq no "$([ -e "$P/.night" ] && echo yes || echo no)" "$1 creates no run directory"
+}
+# gradle_proj NAME: a project with a gradlew file (the android pack is detected), kept out of the merge by the exclude list
+gradle_proj() {
+  newproj "$1"
+  addcard "$C1"
+  : >"$P/gradlew"
+  printf 'gradlew\n' >>"$P/.git/info/exclude"
+}
+flags_all="FLAGS=--model --settings --add-dir --permission-prompts --permission-mode --output-format --verbose"
+
+# the mode unset, set to dontAsk and set but empty: the same launch flags in the same order
+newproj g-unset
+addcard "$C1"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "launch with the mode unset: $OUT"
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "the mode unset gives dontAsk"
+t_assert_eq "PERMISSION_PROMPTS=none" "$(stubline 4)" "the launch passes --permission-prompts none"
+t_assert_eq "ADD_DIR=$HARNESS_HOME" "$(stubline 7)" "the launch passes the data directory with --add-dir"
+t_assert_eq "$flags_all" "$(stubline 8)" "the launch flags come in order without a duplicate"
+t_assert_eq "PLUGIN_DIR=unset" "$(stubline 6)" "no plugin dir is passed by default"
+settings_of >"$work/unset.json"
+t_assert_exit 0 jq -e '.sandbox.autoAllowBashIfSandboxed == true and .sandbox.enabled == true' "$work/unset.json"
+t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' "$work/unset.json")" "the settings value keeps the deny list of the template"
+t_assert_not_contains "$(cat "$P/stub.log")" "PERMISSION_MODE=auto" "auto mode never appears"
+newproj g-explicit
+addcard "$C1"
+XENV=(HARNESS_RUN_PERMISSION_MODE=dontAsk)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "launch with dontAsk set: $OUT"
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "an explicit dontAsk is passed"
+newproj g-empty
+addcard "$C1"
+XENV=(HARNESS_RUN_PERMISSION_MODE=)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "launch with an empty mode: $OUT"
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "an empty mode gives dontAsk"
+
+# before the host-list approval: strict allowlist, no allowed domain, the pack fragment merged
+gradle_proj g-before
+loop --max-usd 5
+t_assert_eq 0 "$RC" "launch before the approval: $OUT"
+settings_of >"$work/before.json"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/before.json"
+t_assert_exit 0 jq -e '.sandbox.excludedCommands | index("./gradlew *") != null' "$work/before.json"
+
+# after the approval: the settings value carries exactly the approved list
+mkplug plug-after
+printf '{"schema":1,"hosts":["example.test","*.example.org"]}\n' >"$PLUGX/packs/android/network-hosts.json"
+PLUGROOT_FX="$PLUGX"
+gradle_proj g-after
+loop --max-usd 5
+PLUGROOT_FX="$FX/plugin"
+t_assert_eq 0 "$RC" "launch after the approval: $OUT"
+settings_of >"$work/after.json"
+# shellcheck disable=SC2016 # $h is a jq variable, the single quotes keep the filter literal
+t_assert_exit 0 jq -e --argjson h '["example.test","*.example.org"]' '.sandbox.network.allowedDomains == $h and .sandbox.network.strictAllowlist == true' "$work/after.json"
+t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "the launch after the approval passes dontAsk"
+t_assert_eq "PERMISSION_PROMPTS=none" "$(stubline 4)" "the launch after the approval passes --permission-prompts none"
+t_assert_eq "$flags_all" "$(stubline 8)" "the launch flags after the approval"
+# the before-approval predicate must reject a list planted before the approval, and accept the real before value
+t_assert_exit 1 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/after.json"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$work/before.json"
+t_assert_exit 0 jq -e '.hosts == []' "$PLUG/packs/android/network-hosts.json"
+
+# forbidden modes are refused before any launch, in a real run and in a dry run
+newproj g-modes
+addcard "$C1"
+st_modes="$(cstatus "$C1")"
+for m in auto acceptEdits plan bypassPermissions manual default; do
+  XENV=("HARNESS_RUN_PERMISSION_MODE=$m")
+  loop --max-usd 5
+  refused "mode $m" "HARNESS_RUN_PERMISSION_MODE=$m"
+  t_assert_eq "$st_modes" "$(cstatus "$C1")" "mode $m leaves the card status alone"
+done
+for m in auto acceptEdits; do
+  XENV=("HARNESS_RUN_PERMISSION_MODE=$m")
+  loop --max-usd 5 --dry-run
+  refused "dry run mode $m" "HARNESS_RUN_PERMISSION_MODE=$m"
+done
+
+# P-1: a version that is not pinned is refused; the pinned one launches
+newproj g-pin
+addcard "$C1"
+XENV=(STUB_VERSION=2.1.337)
+loop --max-usd 5
+refused "an unpinned version" "2.1.337"
+t_assert_contains "$OUT" "cli-pins.json"
+loop --max-usd 5 --dry-run
+t_assert_eq 0 "$RC" "a dry run with an unpinned version still plans: $OUT"
+t_assert_eq 0 "$(launches)" "the dry run called no claude"
+XENV=(STUB_VERSION=2.1.346)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "the pinned version launches: $OUT"
+t_assert_eq 1 "$(launches)" "the pinned version starts one launch"
+
+# P-2: no srt on PATH
+newproj g-srt
+addcard "$C1"
+NOSRT="$work/nosrt"
+reduced_path_dir "$NOSRT" "$FX/bin:$PATH" srt
+hash -r
+t_assert_eq "" "$(PATH="$NOSRT" command -v srt || true)" "srt is not found on the reduced PATH"
+XENV=(PATH="$NOSRT")
+loop --max-usd 5
+refused "no srt on PATH" "@anthropic-ai/sandbox-runtime"
+
+# P-3: the scrub variable, set to a value and set but empty
+newproj g-scrub
+addcard "$C1"
+XENV=(CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1)
+loop --max-usd 5
+refused "the scrub variable set to 1" "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+XENV=(CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=)
+loop --max-usd 5
+refused "the scrub variable set but empty" "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+
+# P-5: the template without a true sandbox.autoAllowBashIfSandboxed
+newproj g-p5
+addcard "$C1"
+mkplug plug-p5-false
+jq '.sandbox.autoAllowBashIfSandboxed = false' "$PLUGX/docs/templates/unattended-settings.json" >"$PLUGX/tpl.tmp"
+mv "$PLUGX/tpl.tmp" "$PLUGX/docs/templates/unattended-settings.json"
+PLUGROOT_FX="$PLUGX"
+loop --max-usd 5
+PLUGROOT_FX="$FX/plugin"
+refused "auto-allow set to false" "sandbox.autoAllowBashIfSandboxed"
+mkplug plug-p5-missing
+jq 'del(.sandbox.autoAllowBashIfSandboxed)' "$PLUGX/docs/templates/unattended-settings.json" >"$PLUGX/tpl.tmp"
+mv "$PLUGX/tpl.tmp" "$PLUGX/docs/templates/unattended-settings.json"
+PLUGROOT_FX="$PLUGX"
+loop --max-usd 5
+PLUGROOT_FX="$FX/plugin"
+refused "auto-allow missing" "sandbox.autoAllowBashIfSandboxed"
+
+# NFR-8: a plugin dir under .worktrees is refused, also through a symlink; a plain dir outside the project launches
+newproj g-nfr8
+addcard "$C1"
+mkdir -p "$P/.worktrees/plugx"
+loop --max-usd 5 --plugin-dir "$P/.worktrees/plugx"
+refused "a plugin dir under .worktrees" "$P/.worktrees/plugx"
+ln -s "$P/.worktrees/plugx" "$work/lnk"
+loop --max-usd 5 --plugin-dir "$work/lnk"
+refused "a link to a plugin dir under .worktrees" "$work/lnk"
+t_assert_contains "$OUT" ".worktrees" "the link refusal names the real location"
+mkdir -p "$work/plugdir-ok"
+loop --max-usd 5 --plugin-dir "$work/plugdir-ok"
+t_assert_eq 0 "$RC" "a plugin dir outside the project launches: $OUT"
+t_assert_eq "PLUGIN_DIR=$work/plugdir-ok" "$(stubline 6)" "the plugin dir is passed through"
+case "$(stubline 8)" in "FLAGS=--plugin-dir --model"*) pd_flags=yes ;; *) pd_flags=no ;; esac
+t_assert_eq yes "$pd_flags" "--plugin-dir comes before --model"
+
+# the guard runs again before every launch: the version changes during the first card, the second card is not launched.
+# A lane stopped by a launch refusal exits 2, and the aggregation of cards_main (the lane exit case of run-cards.sh
+# in cards_main, `*) worst=1`) reports a failed lane as run exit 1.
+newproj g-late
+addcard "$C1" "merge unpin"
+addcard "$C2"
+st_late="$(cstatus "$C2")"
+loop --max-usd 5
+t_assert_eq 1 "$RC" "a late refusal stops the run with exit 1: $OUT"
+t_assert_eq 1 "$(launches)" "only the first card was launched"
+t_assert_eq no "$(launched "$C2")" "the second card was not launched"
+t_assert_eq "$st_late" "$(cstatus "$C2")" "the second card keeps its board status"
+t_assert_contains "$(report)" "STOPPED $C2:"
+t_assert_contains "$(report)" "launch refused:"
+t_assert_contains "$(report)" "2.1.337"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "an environment problem blocks no card"
+# the main process guards before it starts the lanes
+newproj g-lanes
+addcard "$C1"
+XENV=(STUB_VERSION=2.1.337)
+loop --max-usd 5 --lanes 2
+refused "an unpinned version with two lanes" "2.1.337"
+
+# a recorded permission denial parks the card, independent cards continue
+newproj g-deny
+addcard "$C1" denycurl
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "a denial does not fail the run: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "a denied card is blocked"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C2")" "the independent card is done"
+t_assert_eq yes "$(launched "$C2")" "the independent card was launched"
+pk="$P/.tasks/$C1/execution/unattended/PARKED.md"
+t_assert_eq 1 "$(grep -c '^PERMISSION-DENIED: tool=Bash ' "$pk" 2>/dev/null || true)" "a denial parks the card"
+t_assert_contains "$(cat "$pk" 2>/dev/null || true)" "proposed allow rule:"
+rep="$(report)"
+den_line="$(printf '%s\n' "$rep" | grep -n "^DENIED $C1:" | head -n 1 | cut -d: -f1 || true)"
+blk_line="$(printf '%s\n' "$rep" | grep -n "^BLOCKED $C1" | head -n 1 | cut -d: -f1 || true)"
+t_assert_eq yes "$([ -n "$den_line" ] && [ -n "$blk_line" ] && [ "$den_line" -lt "$blk_line" ] && echo yes || echo no)" "DENIED comes before BLOCKED in the report"
+t_assert_eq no "$([ -e "$P/.tasks/$C2/execution/unattended/PARKED.md" ] && echo yes || echo no)" "the independent card parks nothing"
+newproj g-deny2
+addcard "$C1" denywrite
+loop --max-usd 5
+t_assert_eq 0 "$RC" "a write denial does not fail the run: $OUT"
+t_assert_eq blocked "$(cstatus "$C1")" "a card with a denied write is blocked"
+t_assert_eq 1 "$(grep -c '^PERMISSION-DENIED: tool=Write ' "$P/.tasks/$C1/execution/unattended/PARKED.md" 2>/dev/null || true)" "a denied write is parked"
+# negative: a card that ends without closing and without a denial parks nothing
+newproj g-nodeny
+addcard "$C1" nodone
+loop --max-usd 5
+t_assert_eq 0 "$RC" "a card without a denial: $OUT"
+t_assert_eq no "$([ -e "$P/.tasks/$C1/execution/unattended/PARKED.md" ] && echo yes || echo no)" "no denial, no PARKED.md"
+t_assert_not_contains "$(report)" "DENIED $C1:"
+
+# fail closed on a stream the reader cannot decode: a note, nothing parked, the next card still runs
+newproj g-badutf8
+addcard "$C1" badutf8
+addcard "$C2"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "an unreadable stream does not fail the run: $OUT"
+t_assert_contains "$(report)" "NOTE $C1: the permission denials of the stream could not be read (code 4); nothing was parked"
+t_assert_eq no "$([ -e "$P/.tasks/$C1/execution/unattended/PARKED.md" ] && echo yes || echo no)" "an unreadable stream parks nothing"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C2")" "the next card still ran"
+
+# the real template directory and the packs were not written by any of the above
+t_assert_eq "$real_sum_before" "$(real_tree_sum)" "the real plugin tree is unchanged"
+XENV=()
 
 # ---------------------------------------------------------------- dry run: prints a plan, creates nothing
 
