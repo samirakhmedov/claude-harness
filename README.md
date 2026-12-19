@@ -95,6 +95,49 @@ The same logic is available as plain scripts under each plugin's `bin/` (for exa
 
 `/harness:run <TASK_ID> --max-usd N` runs the stages in the background and writes `execution/unattended/STATUS.md` in the task folder (first line `STATE: ...`). When a run cannot decide something it parks the question in the task inbox and stops with a `NEEDS-OWNER` marker; a desktop notification tells you. Answer with `/harness:inbox <TASK_ID>`, then restart the run. Without a spending cap a run refuses to start unless you pass `--allow-unbudgeted`. An empty file named `STOP` in `execution/unattended/` ends a run at the next check. `harness-board` keeps an optional file-based board of cards (one markdown file per card) for the card loop. `/harness:project` prepares such a board from one large brief and prints the `harness-run --cards` line to start it by hand; the stages, the readiness block and the estimate rules are in `plugins/harness/docs/project-flow.md`.
 
+## Retrospective: harness-retro
+
+`plugins/harness/bin/harness-retro` scans the history of your own work (projects, Claude sessions, build caches) and writes a report of what it found: coverage, usage, failures, quality, git activity, permissions and efficiency. It only reads the history it scans, makes no network call and makes no model call except in `narrate`, and it skips secret paths (`.env*`, `id_rsa*`, `secrets`, `.keys`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.config/gh`, `*.pem`, `*.key`, `*.jks`). It needs `python3` and `git`; when one is absent it prints a DEFERRED line and exits 1. Sealed `.zst` streams also need `zstd`; without it the affected input is reported as `DEFERRED (tool-absent:zstd)`.
+
+| Subcommand | What it does |
+|---|---|
+| `harness-retro collect <collector> --out <dir>` | Runs one collector and writes its fragment into `--out`, creating the directory with `mkdir -p`. Collectors: `coverage usage failures quality git permissions efficiency`. |
+| `harness-retro report --fragments <dir>` | Builds the report from a fragments directory, which must already exist (else exit 1). Writes `retro.md` and `retro-metrics.json`. |
+| `harness-retro run` | Runs the seven collectors in the order above, then the report, then writes the input manifest. It never calls `narrate`. |
+| `harness-retro compare <runA> <runB>` | Read-only comparison of two run directories: exit 0 when equal, exit 1 on a difference. |
+| `harness-retro narrate` | Adds the model-written narrative to the report. Takes no argument. |
+
+Exit codes: 0 success, 1 refusal, missing module, failed module or absent tool, 2 usage or bad environment.
+
+The roots it reads are `$HOME/Projects`, `$HOME/.claude/projects`, `$HOME/.gradle`, `$HOME/.android` and the Xcode root given by `HARNESS_RETRO_XCODE_ROOT` (an absolute path; unset means no Xcode root); the harness data directory is also read under its own label. Gradle, Android and Xcode are read for sizes and log names only, and coverage lists names and sizes and never reads project file content.
+
+The output directory is `$HARNESS_HOME/retro/<date>/`, where the date is UTC and an unset `HARNESS_HOME` falls back to `${XDG_STATE_HOME:-$HOME/.local/state}/harness`. It holds `retro.md` (findings, coverage, ranked problems, cost breakdown, recommendations and the narrative) and `retro-metrics.json` (the machine-readable baseline); `run` also writes `fragments/` and `input-manifest.jsonl`. `report`, `run` and `narrate` refuse with exit 1 and write nothing when the output tree is inside a git work tree or inside a scanned root. `collect` is not covered by that check and writes wherever `--out` points, and `compare` writes nothing. The tool's own `$HARNESS_HOME/retro` tree is excluded from every walk and from the manifest. Optionally `HARNESS_RETRO_PRICES` names a price file; when it is absent or invalid, costs stay null with a reason and are never zero.
+
+`narrate` is the only step that calls a model. It needs `run` to have written `retro.md` and `retro-metrics.json` first, and `HARNESS_RETRO_TASK_DIR` naming a task directory that holds `execution/live-budget.json`. Each call is metered with the `p45` key, and the narrative is capped at 3 USD per project, API-equivalent, counted cumulatively across runs.
+
+To check that a run is reproducible, run `harness-retro run` twice and compare. A second run on the same UTC date overwrites the first output directory, so copy the first one aside in between:
+
+```bash
+harness-retro run
+cp -R "$HARNESS_HOME/retro/<date>" "$HARNESS_HOME/retro/<date>-run1"
+harness-retro run
+harness-retro compare "$HARNESS_HOME/retro/<date>-run1" "$HARNESS_HOME/retro/<date>"
+```
+
+`compare` has three outcomes. Equal: exit 0. The manifests are identical but `retro-metrics.json` differs: exit 1 with `differs: retro-metrics.json`. The manifests differ: exit 1, the changed or only-in paths are listed, there is no verdict and the metrics are not compared. `input-manifest.jsonl` holds one `[label, relative_path, size, mtime_ns]` row per input file, plus the price file and `fragments/replay-verdicts.json` when they exist. The global git config is a known unlisted input, so an equal manifest means equal listed inputs and not a proof of a byte-identical world. The check is a manual two-step, not automatic.
+
+Replay is not a `harness-retro` subcommand. It is the separate script `tools/e2e/retro-replay.sh`, which you run live. It replays exactly 5 distinct task ids under an old and a new settings file and writes one results file:
+
+```bash
+TASK_DIR=<task dir> bash tools/e2e/retro-replay.sh --proposal <id> --old-settings <file> --new-settings <file> --set-dir <dir> [--out <dir>] <id1> <id2> <id3> <id4> <id5>
+```
+
+`--set-dir` holds one brief `<id>.md` per task id. Preconditions: the tools `claude`, `jq`, `python3` and `git`; `$TASK_DIR/execution/live-budget.json`; a `LIVE-CLAUDE-CALLS:` line with `p46=<n>`, n above 0, in `research/answers.md` under `$TASK_DIR`; and a results file that does not exist yet, because a replay is never repeated. One budget take with the `p46` key precedes each model call. The runner caps spending at 50 USD for both arms together and 5 USD per call.
+
+The runner never runs the accept step. The results file it writes is read by the acceptance step in `plugins/harness/lib/retro-accept.sh`, which accepts a signal when the new value stays within a relative 10 percent margin of the old one (higher-is-better: new at least 0.9 times old; lower-is-better: new at most 1.1 times old; the boundaries are accepted) for every signal present, and when old plus new `total_cost_usd` is at most 50 USD for both arms (exactly 50 is accepted). It writes `replay-verdicts.json`, which maps each proposal id to `accepted` or `unverified`, into the fragments directory. `report` marks a recommendation accepted only on the exact string `accepted`; every other recommendation stays unverified.
+
+Owner steps for the first real pass: run `harness-retro` from the main working tree of the repository, outside the card loop (this is your procedure, no code enforces it), read the first report, pick the 5 replay tasks from it and record the five ids in the project answers, then run `tools/e2e/retro-replay.sh` live with `execution/live-budget.json` present in `$TASK_DIR`.
+
 ## Testing plugin: pool and drivers
 
 The pool hands out devices through drivers and knows nothing about any platform. Bundled drivers:
