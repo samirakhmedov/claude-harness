@@ -1,0 +1,3 @@
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_dn01","name":"Bash","input":{"command":"curl https://fixture.example/","description":"Fetch a page"}}]},"session_id":"sess-fixture-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_dn01","content":"CONNECT tunnel failed, response 403","is_error":true}]},"session_id":"sess-fixture-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"sess-fixture-1","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_dn01","tool_input":{"command":"curl https://fixture.example/","description":"Fetch a page"}}]}

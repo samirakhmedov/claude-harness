@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake srt: only has to exist on PATH so the sandbox runtime check passes.
+exit 0

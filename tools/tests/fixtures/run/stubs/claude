@@ -14,6 +14,15 @@ set -euo pipefail
 # first in each of them, before any emitted line, so the pid files and the ready file exist before the driver reads
 # a line that makes it stop the group. trapterm only matters for the scenarios that end in exec (stop, ok-linger,
 # noplugin, pluginerr); the linger trap of hang, wave and slow replaces it. Every grandchild lasts at most 60 s.
+# STUB_CLAUDE_VERSION is the version that --version prints (default 2.1.346); --version needs no other variable and
+# writes no file. Every launch also records its arguments one per line in "$STUB_LOG.argv/<n>" and the value that
+# follows --settings in "$STUB_LOG.settings/<n>". Scenario denied emits a stream with one structured permission
+# denial and leaves the phase not done.
+if [ "${1:-}" = --version ]; then
+  printf '%s (Claude Code)\n' "${STUB_CLAUDE_VERSION:-2.1.346}"
+  exit 0
+fi
+
 fx="${STUB_FIXTURES:?}"
 log="${STUB_LOG:?}"
 
@@ -55,6 +64,13 @@ for w in ${STUB_SEQ:-ok}; do
   if [ "$i" -ge "$n" ]; then break; fi
 done
 printf 'launch n=%s scenario=%s meter=%s args=%s\n' "$n" "$scenario" "$meter" "$*" >>"$log"
+mkdir -p "$log.argv" "$log.settings"
+for a in "$@"; do printf '%s\n' "$a"; done >"$log.argv/$n"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = --settings ]; then printf '%s\n' "$a" >"$log.settings/$n"; fi
+  prev="$a"
+done
 
 base="${scenario%%+*}"
 words=""
@@ -146,6 +162,11 @@ case "$base" in
   ok-nodone)
     emit init-ok.jsonl
     emit result-ok.jsonl
+    exit 0
+    ;;
+  denied)
+    emit init-ok.jsonl
+    emit denied-curl.jsonl
     exit 0
     ;;
   parked)

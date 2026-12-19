@@ -23,13 +23,17 @@ set -euo pipefail
 # Environment: HARNESS_PROJECT_ROOT (project root), HARNESS_RUN_RETRIES (3), HARNESS_RUN_STUCK_MIN (90),
 # HARNESS_RUN_STAGE_TIMEOUT_S (build: none, other stages 43200), HARNESS_RUN_POLL_S (5),
 # HARNESS_RUN_KILL_GRACE_S (60, the single TERM-to-KILL grace of a stage group stop), HARNESS_RUN_RESULT_GRACE_S
-# (20), HARNESS_RUN_PERMISSION_MODE (unset: the
-# owner's settings decide), HARNESS_RUN_NO_GATE_SHELL (1: drop the gates tier of the allowlist),
+# (20), HARNESS_RUN_PERMISSION_MODE (unset or empty
+# means dontAsk; any other value is refused by the launch guard), HARNESS_RUN_NO_GATE_SHELL (1: drop the gates tier of the allowlist),
 # HARNESS_RUN_ALLOWED_TOOLS (comma separated replacement of the whole allowed list).
 # Permissions: every stage launch passes --allowedTools and --disallowedTools read from
 # docs/templates/unattended-allowlist.json under the plugin root (tiers core and gates, and a deny list);
 # a missing or malformed template is exit 2 and nothing is launched. Every launch also passes --add-dir with the
 # plugin root, so the nested session reads the plugin's documents and tools without an approval prompt.
+# Every stage launch passes --settings (the unattended template built by the shared guard, strict network
+# allowlist, approved hosts only), --permission-mode dontAsk and --permission-prompts none; a refusal prints
+# `launch refused: <cause>`, exits 2 and starts nothing; a recorded permission denial parks the stage (PARKED.md
+# entry, STATE: PARKED, exit 20).
 # The stage prompt is `/harness:task --task <TASK_ID> --unattended` for the task stage and
 # `/harness:<stage> <TASK_ID> --unattended` for build and release, plus fixed flags.
 # A failed task is never resumed here: resuming is an explicit owner action recorded as a decision.
@@ -163,9 +167,6 @@ if [ -n "$B_DIR$B_KEY$B_FILE" ]; then
   METER=yes
 fi
 
-PERM_MODE="${HARNESS_RUN_PERMISSION_MODE:-}"
-case "$PERM_MODE" in "" | acceptEdits | auto | bypassPermissions | manual | dontAsk | plan) ;; *) die2 "bad HARNESS_RUN_PERMISSION_MODE" ;; esac
-
 RETRY_BUDGET="${HARNESS_RUN_RETRIES:-3}"
 STUCK_MINUTES="${HARNESS_RUN_STUCK_MIN:-90}"
 POLL_S="${HARNESS_RUN_POLL_S:-5}"
@@ -202,6 +203,14 @@ RC_BIN_DIR="$PBIN"
 rc_load_allowlist "$PLUGIN_ROOT/docs/templates/unattended-allowlist.json" || die2 "$RC_ALLOWLIST_ERR"
 
 ROOT="$("$PBIN/harness-root" --cwd "$PWD")" || die2 "no usable project root"
+
+# the guard refuses with `launch refused: <cause>` on stderr and exit 2 before any argv is built, for real and
+# dry runs; the simulations never launch and skip it
+if [ -z "$SIM" ]; then
+  grc=0
+  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$PLUGIN_DIR" || grc=$?
+  [ "$grc" = 0 ] || exit "$grc"
+fi
 TASKS_ROOT="$ROOT/.tasks"
 TASK_DIR="$TASKS_ROOT/$TASK_ID"
 UD="$TASK_DIR/execution/unattended"
@@ -296,13 +305,11 @@ build_cmd() {
   CMD[${#CMD[@]}]=--model
   CMD[${#CMD[@]}]="$(stage_model "$stage")"
   rc_add_dir_args "$PLUGIN_ROOT"
-  CMD[${#CMD[@]}]=--permission-prompts
-  CMD[${#CMD[@]}]=none
   CMD[${#CMD[@]}]=--allowedTools
   CMD[${#CMD[@]}]="$RC_ALLOWED"
   CMD[${#CMD[@]}]=--disallowedTools
   CMD[${#CMD[@]}]="$RC_DENIED"
-  if [ -n "$PERM_MODE" ]; then CMD[${#CMD[@]}]=--permission-mode; CMD[${#CMD[@]}]="$PERM_MODE"; fi
+  rc_launch_args || exit $?
   RESUME_APPLIES=no
   if [ "$RESUME" = yes ] && [ "$RESUME_USED" = no ] && [ "$RESUME_STAGE" = "$stage" ]; then
     RESUME_APPLIES=yes
@@ -725,6 +732,11 @@ for stage in "${STAGE_LIST[@]}"; do
     launch_stage "$stage"
     lf="$LAUNCH_FILE"
     account_cost "$stage" "$lf"
+    # the plain launch file is read before seal_launch; one call per launch file, so a retry or a relaunch parks
+    # only its own denials; a reader failure is logged and does not change the class
+    dnl=0
+    dres="$(rc_park_denials "$stage" "$lf")" || dnl=$?
+    rc_log "stage $stage denials: ${dres:-unreadable (code $dnl)}"
     size_after="$(rc_fsize "$UD/PARKED.md")"
     grew=no
     if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi

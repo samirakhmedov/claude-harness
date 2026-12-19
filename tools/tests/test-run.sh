@@ -15,6 +15,7 @@ root="$(cd "$here/../.." && pwd -P)"
 
 FX="$here/fixtures/run"
 STUBS="$FX/stubs"
+SRTBIN="$FX/srtbin"
 work="$(t_tmpdir)"
 TID=ABC-001-fixture-task
 
@@ -35,6 +36,10 @@ cp -R "$root/plugins/harness/ladder" "$PL/ladder"
 rm -f "$PL/lib/run-cards.sh"
 mkdir -p "$PL/docs/templates"
 cp "$root/plugins/harness/docs/templates/unattended-allowlist.json" "$PL/docs/templates/unattended-allowlist.json"
+cp "$root/plugins/harness/docs/templates/unattended-settings.json" "$PL/docs/templates/"
+cp "$root/plugins/harness/docs/templates/cli-pins.json" "$PL/docs/templates/"
+mkdir -p "$PL/packs/android"
+cp "$root/plugins/harness/packs/android/pack.json" "$root/plugins/harness/packs/android/unattended-settings.json" "$root/plugins/harness/packs/android/network-hosts.json" "$PL/packs/android/"
 cp "$STUBS/harness-preflight" "$PL/bin/harness-preflight"
 RUN="$PL/bin/harness-run"
 
@@ -56,7 +61,7 @@ mkproj() {
 # drive <args>: runs the driver in the current scratch project with the stubs on PATH
 drive() {
   RC=0
-  OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" STUB_FIXTURES="$FX" STUB_LOG="$P/stub.log" \
+  OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$SRTBIN:$PATH" STUB_FIXTURES="$FX" STUB_LOG="$P/stub.log" \
     STUB_TASK_DIR="$TD" STUB_UD="$UD" STUB_PREFLIGHT_LOG="$P/preflight.log" STUB_NOTIFY_LOG="$P/notify.log" \
     HARNESS_RUN_KILL_GRACE_S=2 HARNESS_RUN_RESULT_GRACE_S=1 \
     ${XENV[@]+"${XENV[@]}"} "$RUN" --task "$TID" "$@" 2>&1)" || RC=$?
@@ -197,7 +202,7 @@ $work/board
 06:00" "$(cat "$CARDS_ARGV")" "driver options before --cards are passed on unchanged"
 mkproj cards-normal
 RC=0
-OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$PATH" STUB_CARDS_ARGV="$CARDS_ARGV" "$PL2/bin/harness-run" --task "$TID" --dry-run --stages build 2>&1)" || RC=$?
+OUT="$(env HARNESS_PROJECT_ROOT="$P" PATH="$STUBS:$SRTBIN:$PATH" STUB_CARDS_ARGV="$CARDS_ARGV" "$PL2/bin/harness-run" --task "$TID" --dry-run --stages build 2>&1)" || RC=$?
 t_assert_eq 0 "$RC" "a single-task dry run is unaffected by an installed card loop"
 t_assert_contains "$OUT" "PLAN task=$TID" "single-task dry run prints its plan"
 
@@ -818,6 +823,251 @@ t_assert_eq 2 "$RC" "a missing template exits 2"
 t_assert_contains "$OUT" "allowlist template is missing" "missing template message"
 t_assert_eq 0 "$(launches)" "a missing template launches nothing"
 
+# ---- launch template, mode and preconditions
+# The stub records every launch argument on its own line in $P/stub.log.argv/<n> and the value after --settings in
+# $P/stub.log.settings/<n>. Assertions compare whole tokens, never substrings: the settings value itself holds
+# autoAllowBashIfSandboxed, which a substring test for the mode auto would match.
+argv_file() { printf '%s\n' "$P/stub.log.argv/$1"; }
+settings_file() { printf '%s\n' "$P/stub.log.settings/$1"; }
+ARGV=()
+# argv_load <n>: the tokens of launch <n> in ARGV; fails when the launch left no argument file
+argv_load() {
+  local f l
+  ARGV=()
+  f="$(argv_file "$1")"
+  [ -f "$f" ] || return 1
+  while IFS= read -r l; do
+    ARGV[${#ARGV[@]}]="$l"
+  done <"$f"
+  return 0
+}
+# argv_pair <n> <flag> <value>: succeeds when <value> is the token right after any occurrence of <flag>
+argv_pair() {
+  local i=0
+  argv_load "$1" || return 1
+  while [ "$i" -lt $((${#ARGV[@]} - 1)) ]; do
+    if [ "${ARGV[$i]}" = "$2" ] && [ "${ARGV[$((i + 1))]}" = "$3" ]; then return 0; fi
+    i=$((i + 1))
+  done
+  return 1
+}
+# argv_has <n> <token>: succeeds when a token equals <token> exactly
+argv_has() {
+  local t
+  argv_load "$1" || return 1
+  for t in ${ARGV[@]+"${ARGV[@]}"}; do
+    if [ "$t" = "$2" ]; then return 0; fi
+  done
+  return 1
+}
+# argv_after <n> <flag>: prints the token after the first occurrence of <flag>
+argv_after() {
+  local i=0
+  argv_load "$1" || return 1
+  while [ "$i" -lt $((${#ARGV[@]} - 1)) ]; do
+    if [ "${ARGV[$i]}" = "$2" ]; then
+      printf '%s\n' "${ARGV[$((i + 1))]}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+# argv_has_yn <n> <token>: prints yes or no, so a negative result can go through t_assert_eq
+argv_has_yn() { if argv_has "$@"; then echo yes; else echo no; fi; }
+# mkgrad <name>: a scratch project that the android pack detects (a gradlew file)
+mkgrad() {
+  mkproj "$1"
+  : >"$P/gradlew"
+}
+# check_launch_argv <n>: the mode, prompt, settings and data-dir tokens of launch <n>, and no other mode token
+check_launch_argv() {
+  local m
+  t_assert_exit 0 argv_pair "$1" --permission-mode dontAsk
+  t_assert_exit 0 argv_pair "$1" --permission-prompts none
+  t_assert_exit 0 argv_has "$1" --settings
+  t_assert_exit 0 argv_pair "$1" --add-dir "$HARNESS_HOME"
+  for m in auto acceptEdits plan bypassPermissions manual; do
+    t_assert_exit 1 argv_has "$1" "$m"
+  done
+  t_assert_eq "$(cat "$(settings_file "$1")")" "$(argv_after "$1" --settings)" "launch $1: the --settings token is the recorded settings value"
+}
+
+# approval fixture: a plugin copy whose android pack approves two hosts
+PLA="$work/plugin-approved"
+cp -R "$PL" "$PLA"
+printf '{"schema":1,"hosts":["fixture.example","*.fixture.test"]}\n' >"$PLA/packs/android/network-hosts.json"
+
+# before any approval: strict allowlist, empty domain list, no broad web rule
+mkgrad launch-before
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "launch before approval exits 0"
+t_assert_eq 1 "$(launches)" "launch before approval starts one launch"
+check_launch_argv 1
+BEFORE_SETTINGS="$(settings_file 1)"
+t_assert_exit 0 jq -e '.sandbox.autoAllowBashIfSandboxed == true' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '.sandbox.enabled == true' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '.sandbox.failIfUnavailable == true' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '.sandbox.allowUnsandboxedCommands == false' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$BEFORE_SETTINGS"
+t_assert_exit 0 jq -e '((.permissions.allow // []) | index("WebFetch(domain:*)")) == null' "$BEFORE_SETTINGS"
+t_assert_eq no "$(argv_has_yn 1 --plugin-dir)" "a run without --plugin-dir passes no --plugin-dir"
+
+# after approval: the approved hosts of the detected pack, strict allowlist still on
+RUN="$PLA/bin/harness-run"
+mkgrad launch-after
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+RUN="$PL/bin/harness-run"
+t_assert_eq 0 "$RC" "launch after approval exits 0"
+t_assert_eq 1 "$(launches)" "launch after approval starts one launch"
+check_launch_argv 1
+AFTER_SETTINGS="$(settings_file 1)"
+# shellcheck disable=SC2016 # jq variables, not shell expansions
+t_assert_exit 0 jq -e --argjson h '["fixture.example","*.fixture.test"]' '.sandbox.network.allowedDomains == $h' "$AFTER_SETTINGS"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true' "$AFTER_SETTINGS"
+# negative control: the emptiness check of the before-approval case fails when the approved list is planted
+t_assert_exit 1 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$AFTER_SETTINGS"
+# a project the pack does not detect keeps an empty list even under the approving plugin copy
+RUN="$PLA/bin/harness-run"
+mkproj launch-undetected
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+RUN="$PL/bin/harness-run"
+t_assert_eq 0 "$RC" "launch without a detected pack exits 0"
+t_assert_exit 0 jq -e '(.sandbox.network.allowedDomains | length) == 0' "$(settings_file 1)"
+
+# the permission mode: dontAsk, empty and unset all launch with dontAsk
+for mv in dontAsk ""; do
+  mkgrad "launch-mode-${mv:-empty}"
+  XENV=(HARNESS_RUN_PERMISSION_MODE="$mv")
+  drive --dry-run --allow-unbudgeted --stages build
+  t_assert_eq 0 "$RC" "mode [${mv:-empty}] dry run exits 0"
+  t_assert_contains "$OUT" "--permission-mode dontAsk" "mode [${mv:-empty}] plans --permission-mode dontAsk"
+done
+mkgrad launch-mode-unset
+drive --dry-run --allow-unbudgeted --stages build
+t_assert_eq 0 "$RC" "an unset mode dry run exits 0"
+t_assert_contains "$OUT" "--permission-mode dontAsk" "an unset mode plans --permission-mode dontAsk"
+
+# refused <label> <needle>...: exit 2, nothing launched, the guard's own refusal line and every needle
+refused() {
+  local label="$1" n
+  shift
+  t_assert_eq 2 "$RC" "$label: exit 2"
+  t_assert_eq 0 "$(launches)" "$label: nothing launched"
+  t_assert_contains "$OUT" "launch refused:" "$label: refusal line"
+  for n in "$@"; do
+    t_assert_contains "$OUT" "$n" "$label: names $n"
+  done
+}
+# P-1: the claude version must be pinned
+mkgrad refuse-version
+XENV=(STUB_SEQ="ok" STUB_CLAUDE_VERSION=9.9.9)
+drive --max-usd 5 --stages build
+refused "unpinned claude version" 9.9.9 cli-pins.json
+t_assert_not_contains "$OUT" "unknown argument" "the version refusal is the guard's own wording"
+mkgrad refuse-version-dry
+XENV=(STUB_CLAUDE_VERSION=9.9.9)
+drive --dry-run --allow-unbudgeted
+refused "unpinned claude version on a dry run" 9.9.9 cli-pins.json
+t_assert_not_contains "$OUT" "PLAN build:" "a refused dry run prints no plan line"
+# P-2: srt must be on PATH
+mkdir -p "$work/nosrt"
+IFS=: read -r -a nosrt_dirs <<<"$PATH"
+for d in "${nosrt_dirs[@]}"; do
+  if [ -d "$d" ]; then ln -s "$d"/* "$work/nosrt"/ 2>/dev/null || true; fi
+done
+rm -f "$work/nosrt/srt"
+hash -r
+s="$(PATH="$work/nosrt" command -v srt 2>/dev/null || true)"
+hash -r
+if [ -n "$s" ]; then
+  echo "DEFERRED (tool-present-in-path:srt): bash tools/tests/test-run.sh  # absent-srt case"
+else
+  mkgrad refuse-srt
+  XENV=(STUB_SEQ="ok" PATH="$STUBS:$work/nosrt")
+  drive --max-usd 5 --stages build
+  hash -r
+  refused "absent srt" @anthropic-ai/sandbox-runtime
+fi
+# P-3: CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is refused, set or empty
+mkgrad refuse-scrub-one
+XENV=(STUB_SEQ="ok" CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1)
+drive --max-usd 5 --stages build
+refused "scrub variable set" CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+mkgrad refuse-scrub-empty
+XENV=(STUB_SEQ="ok" CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=)
+drive --max-usd 5 --stages build
+refused "scrub variable empty" CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+# P-4: every mode other than dontAsk is refused
+for mv in auto acceptEdits plan bypassPermissions manual; do
+  mkgrad "refuse-mode-$mv"
+  XENV=(STUB_SEQ="ok" HARNESS_RUN_PERMISSION_MODE="$mv")
+  drive --max-usd 5 --stages build
+  refused "mode $mv" "HARNESS_RUN_PERMISSION_MODE=$mv"
+done
+# P-5: autoAllowBashIfSandboxed must be true in the template
+PLB="$work/plugin-auto-false"
+cp -R "$PL" "$PLB"
+jq '.sandbox.autoAllowBashIfSandboxed = false' "$PL/docs/templates/unattended-settings.json" >"$PLB/docs/templates/unattended-settings.json"
+RUN="$PLB/bin/harness-run"
+mkgrad refuse-auto-false
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+RUN="$PL/bin/harness-run"
+refused "autoAllowBashIfSandboxed false" autoAllowBashIfSandboxed
+PLC="$work/plugin-auto-missing"
+cp -R "$PL" "$PLC"
+jq 'del(.sandbox.autoAllowBashIfSandboxed)' "$PL/docs/templates/unattended-settings.json" >"$PLC/docs/templates/unattended-settings.json"
+RUN="$PLC/bin/harness-run"
+mkgrad refuse-auto-missing
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+RUN="$PL/bin/harness-run"
+refused "autoAllowBashIfSandboxed missing" autoAllowBashIfSandboxed
+
+# NFR-8: a plugin dir under the project's .worktrees is refused, also through a symlink; one outside is passed on
+mkgrad refuse-worktree-dir
+mkdir -p "$P/.worktrees/pd"
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build --plugin-dir "$P/.worktrees/pd"
+refused "plugin dir under .worktrees" .worktrees
+ln -s "$P/.worktrees/pd" "$work/pd-link"
+drive --max-usd 5 --stages build --plugin-dir "$work/pd-link"
+refused "plugin dir symlinked into .worktrees" .worktrees
+mkgrad launch-plugin-dir
+mkdir -p "$work/pd-ok"
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build --plugin-dir "$work/pd-ok"
+t_assert_eq 0 "$RC" "a plugin dir outside the project launches"
+t_assert_exit 0 argv_pair 1 --plugin-dir "$work/pd-ok"
+
+# a recorded permission denial parks the stage with the denied tool and a proposed rule
+mkgrad denial
+XENV=(STUB_SEQ="denied")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "a permission denial parks: exit 20"
+t_assert_eq "STATE: PARKED" "$(status1)" "a permission denial parks: status"
+if [ -e "$UD/NEEDS-OWNER" ]; then t_assert_eq ok ok "a permission denial leaves NEEDS-OWNER"; else t_assert_eq present absent "a permission denial leaves NEEDS-OWNER"; fi
+t_assert_contains "$(cat "$UD/PARKED.md" 2>/dev/null || true)" "PERMISSION-DENIED: tool=Bash" "the parked entry names the denied tool"
+t_assert_contains "$(cat "$UD/PARKED.md" 2>/dev/null || true)" "proposed allow rule:" "the parked entry proposes an allow rule"
+t_assert_eq 1 "$(grep -c 'PERMISSION-DENIED:' "$UD/PARKED.md" 2>/dev/null || true)" "one denial writes exactly one entry"
+t_assert_eq 1 "$(launches)" "a permission denial is not retried"
+t_assert_contains "$(dlog)" "denials: parked" "the driver log records the parked denial"
+t_assert_exit 0 jq -e '.sandbox.network.strictAllowlist == true and (.sandbox.network.allowedDomains | length) == 0' "$(settings_file 1)"
+# control: a run without a denial writes no denial entry
+mkgrad no-denial
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "a run without a denial exits 0"
+t_assert_not_contains "$(cat "$UD/PARKED.md" 2>/dev/null || true)" "PERMISSION-DENIED" "a run without a denial parks nothing"
+
+# the driver keeps no second mode validator
+t_assert_eq 0 "$(grep -c 'bad HARNESS_RUN_PERMISSION_MODE' "$root/plugins/harness/bin/harness-run" || true)" "the driver has no second mode validator"
+
 # ---- live-budget metering: every launch is metered first
 mkbudget() { # <dir> <cap>
   mkdir -p "$1/research" "$1/execution"
@@ -1026,7 +1276,7 @@ if [ -n "$z" ]; then
   echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # absent-zstd case"
 else
   mkproj seal-nozstd
-  XENV=(STUB_SEQ="ok" PATH="$STUBS:$work/nozstd")
+  XENV=(STUB_SEQ="ok" PATH="$STUBS:$SRTBIN:$work/nozstd")
   drive --max-usd 5 --stages build
   hash -r
   t_assert_eq 0 "$RC" "a run without zstd is not failed by the storage tool"
