@@ -40,6 +40,8 @@ cp "$root/plugins/harness/docs/templates/unattended-settings.json" "$PL/docs/tem
 cp "$root/plugins/harness/docs/templates/cli-pins.json" "$PL/docs/templates/"
 mkdir -p "$PL/packs/android"
 cp "$root/plugins/harness/packs/android/pack.json" "$root/plugins/harness/packs/android/unattended-settings.json" "$root/plugins/harness/packs/android/network-hosts.json" "$PL/packs/android/"
+# the plugin copy models a host before any approval, whatever the real pack list holds
+printf '{"schema":1,"hosts":[]}\n' >"$PL/packs/android/network-hosts.json"
 cp "$STUBS/harness-preflight" "$PL/bin/harness-preflight"
 RUN="$PL/bin/harness-run"
 
