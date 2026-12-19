@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# check-night: the night checker. It reads the evidence a fixture night leaves
+# behind (stream files, argv records, stream snapshots, pid files, driver logs)
+# and decides pass or fail by structure, never by text search. It is independent
+# of the code under test: it calls no launcher helper and shares no parsing code
+# with any launcher. The live-leg script reuses this very file with the same
+# interface.
+#
+# Interface:
+#
+#   check-night streams <path>...                 path = stream file (*.stdout.jsonl or *.stdout.jsonl.zst) or a directory (non-recursive glob of both patterns); a path that does not exist is ignored; zero paths, or no stream found, is exit 1 with streams/none (never exit 2)
+#   check-night argv <argv-file>...               token-per-line argv files; a path that does not exist or cannot be read is ignored; zero files left is exit 1 with argv/none (never exit 2)
+#   check-night kept snapshot <dir> <snapshot>    write one "<name-without-.zst> <cksum crc> <size>" line per stream of <dir> (content taken after decompression)
+#   check-night kept verify <dir> <snapshot>      every snapshot entry still exists (plain or .zst) with the same content
+#   check-night procs <name> <pid-prefix> <log>...   <pid-prefix>.leader / .child / .detached are the stub pid files; <name> is the stage or card name used in SURVIVOR lines
+#   exit 0 pass (last line "NIGHT-PASS <check>: ..."), 1 red (one "NIGHT-FAIL <check>/<signal>: <detail>" line per finding), 2 usage (only: an unknown sub-check; `kept` without `snapshot|verify <dir> <snapshot>`; `procs` with fewer than 3 arguments; first line "usage: ..."),
+#   3 DEFERRED (line "DEFERRED (tool-absent:<tool>): check-night <args>"; only when jq is absent, or zstd is absent and a .zst file must be read)
+#   signals: streams/system-denied streams/result-denied streams/classifier streams/unchecked streams/bad-line streams/unreadable streams/none
+#            argv/mode argv/prompts argv/none   kept/missing kept/changed kept/none
+#            procs/pids procs/group-alive procs/child-alive procs/unreported procs/unexpected
+#   warning (exit stays 0): "NIGHT-WARN streams: <file>: no result event"
+#   env: NIGHT_POLL_TRIES (default 25; the poll waits 0.2 s per try with /bin/sleep, never the PATH sleep)
+#
+# All output goes to stdout. Tools: bash 3.2, jq, zstd (only for .zst files),
+# ps, awk, cksum, sort, grep.
+set -euo pipefail
+
+all_args="$*"
+
+usage() {
+  printf 'usage: check-night streams <path>... | argv <argv-file>... | kept snapshot|verify <dir> <snapshot> | procs <name> <pid-prefix> <log>...\n'
+  exit 2
+}
+
+deferred() {
+  printf 'DEFERRED (tool-absent:%s): check-night %s\n' "$1" "$all_args"
+  exit 3
+}
+
+if ! command -v jq >/dev/null 2>&1; then deferred jq; fi
+
+fails=0
+fail() {
+  printf 'NIGHT-FAIL %s\n' "$*"
+  fails=$((fails + 1))
+}
+
+tmpd=""
+tmpf=""
+cleanup() {
+  if [ -n "$tmpf" ]; then rm -f "$tmpf"; fi
+  if [ -n "$tmpd" ]; then rmdir "$tmpd" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+# need_tmp: create the scratch file used for decompressed content.
+need_tmp() {
+  if [ -z "$tmpd" ]; then
+    tmpd="$(mktemp -d "${TMPDIR:-/tmp}/check-night.XXXXXX")"
+    tmpf="$tmpd/content"
+  fi
+}
+
+# collect_streams <path>...: fills the array "found" with stream files.
+found=()
+collect_streams() {
+  local p f list=""
+  found=()
+  for p in "$@"; do
+    if [ -d "$p" ]; then
+      for f in "$p"/*.stdout.jsonl "$p"/*.stdout.jsonl.zst; do
+        if [ -e "$f" ]; then list="$list$f"$'\n'; fi
+      done
+    elif [ -e "$p" ]; then
+      list="$list$p"$'\n'
+    fi
+  done
+  if [ -n "$list" ]; then
+    while IFS= read -r f; do
+      found[${#found[@]}]="$f"
+    done <<EOF
+$(printf '%s' "$list" | LC_ALL=C sort)
+EOF
+  fi
+}
+
+# materialize <file>: sets "src" to a readable plain copy of the content.
+# Returns 1 when the file cannot be read or decompressed.
+src=""
+materialize() {
+  case "$1" in
+    *.zst)
+      need_tmp
+      if ! zstd -dc -- "$1" >"$tmpf" 2>/dev/null; then return 1; fi
+      src="$tmpf"
+      ;;
+    *)
+      if [ ! -f "$1" ] || [ ! -r "$1" ]; then return 1; fi
+      src="$1"
+      ;;
+  esac
+}
+
+# any_sealed <file>...: succeeds when one of the files is a .zst file.
+any_sealed() {
+  local f
+  for f in "$@"; do
+    case "$f" in *.zst) return 0 ;; esac
+  done
+  return 1
+}
+
+# jq program over raw lines: prints one token per signal per line.
+# shellcheck disable=SC2016
+stream_prog='
+foreach inputs as $l (0; . + 1; . as $n | $l | (
+  if test("^[[:space:]]*$") then empty else
+    (try {v: fromjson} catch null) as $p
+    | if $p == null then "bad-line \($n)"
+      else $p.v as $o
+      | (if ($o | type) == "object" and $o.type == "system" and $o.subtype == "permission_denied" then "system-denied" else empty end),
+        (if ($o | type) == "object" and $o.type == "result" and ($o.permission_denials | type) == "array" and ($o.permission_denials | length) > 0 then "result-denied" else empty end),
+        (if any($o | ..; type == "object" and .decision_reason_type == "classifier") then "classifier" else empty end),
+        (if any($o | ..; type == "object" and has("auto_mode_unchecked") and (.auto_mode_unchecked | . != null and . != false and . != "" and . != [] and . != {})) then "unchecked" else empty end),
+        (if ($o | type) == "object" and $o.type == "result" then "has-result" else empty end)
+      end
+  end))'
+
+check_streams() {
+  local f out tok n=0 seen
+  collect_streams "$@"
+  if [ "${#found[@]}" -eq 0 ]; then
+    printf 'NIGHT-FAIL streams/none: %s\n' "$*"
+    exit 1
+  fi
+  if any_sealed "${found[@]}" && ! command -v zstd >/dev/null 2>&1; then deferred zstd; fi
+  for f in "${found[@]}"; do
+    n=$((n + 1))
+    if ! materialize "$f"; then
+      fail "streams/unreadable: $f"
+      continue
+    fi
+    if ! out="$(jq -nRr "$stream_prog" "$src" 2>/dev/null)"; then
+      fail "streams/unreadable: $f"
+      continue
+    fi
+    seen=""
+    while IFS= read -r tok; do
+      case "$tok" in
+        "") ;;
+        bad-line\ *) fail "streams/bad-line: $f: line ${tok#bad-line }" ;;
+        has-result) ;;
+        *)
+          case "$seen" in
+            *" $tok "*) ;;
+            *)
+              seen="$seen $tok "
+              fail "streams/$tok: $f"
+              ;;
+          esac
+          ;;
+      esac
+    done <<EOF
+$out
+EOF
+    case $'\n'"$out"$'\n' in
+      *$'\nhas-result\n'*) ;;
+      *) printf 'NIGHT-WARN streams: %s: no result event\n' "$f" ;;
+    esac
+  done
+  if [ "$fails" -ne 0 ]; then exit 1; fi
+  printf 'NIGHT-PASS streams: %s file(s) clean\n' "$n"
+}
+
+check_argv() {
+  local f stats mt mb pt pb n=0
+  for f in "$@"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then continue; fi
+    n=$((n + 1))
+    stats="$(awk '
+      pend != "" {
+        if (pend == "m") { mt++; if ($0 != "dontAsk") mb++ } else { pt++; if ($0 != "none") pb++ }
+        pend = ""; next
+      }
+      $0 == "--permission-mode" { pend = "m"; next }
+      $0 == "--permission-prompts" { pend = "p"; next }
+      END {
+        if (pend == "m") { mt++; mb++ }
+        if (pend == "p") { pt++; pb++ }
+        printf "%d %d %d %d\n", mt, mb, pt, pb
+      }' "$f")"
+    read -r mt mb pt pb <<EOF
+$stats
+EOF
+    if [ "$mt" -eq 0 ]; then fail "argv/mode: $f: no --permission-mode token"; fi
+    if [ "$mb" -gt 0 ]; then fail "argv/mode: $f: --permission-mode not followed by dontAsk"; fi
+    if [ "$pt" -eq 0 ]; then fail "argv/prompts: $f: no --permission-prompts token"; fi
+    if [ "$pb" -gt 0 ]; then fail "argv/prompts: $f: --permission-prompts not followed by none"; fi
+  done
+  if [ "$n" -eq 0 ]; then
+    printf 'NIGHT-FAIL argv/none: %s\n' "$*"
+    exit 1
+  fi
+  if [ "$fails" -ne 0 ]; then exit 1; fi
+  printf 'NIGHT-PASS argv: %s launch(es) use dontAsk and prompts none\n' "$n"
+}
+
+# summary <file>: prints "<crc> <size>" of the decompressed content.
+summary() {
+  materialize "$1" || return 1
+  cksum <"$src"
+}
+
+# stream_key <file>: base name with a trailing .zst removed.
+stream_key() {
+  local b
+  b="${1##*/}"
+  printf '%s\n' "${b%.zst}"
+}
+
+check_kept() {
+  local mode="$1" dir="$2" snap="$3"
+  local f key sum line crc size rest cand ok seen="" n=0
+  case "$mode" in
+    snapshot)
+      collect_streams "$dir"
+      if [ "${#found[@]}" -eq 0 ]; then
+        printf 'NIGHT-FAIL kept/none: %s\n' "$dir"
+        exit 1
+      fi
+      if any_sealed "${found[@]}" && ! command -v zstd >/dev/null 2>&1; then deferred zstd; fi
+      : >"$snap"
+      for f in "${found[@]}"; do
+        key="$(stream_key "$f")"
+        case "$seen" in *$'\n'"$key"$'\n'*) continue ;; esac
+        seen="$seen"$'\n'"$key"$'\n'
+        if ! sum="$(summary "$f")"; then
+          fail "streams/unreadable: $f"
+          continue
+        fi
+        printf '%s %s\n' "$key" "$sum" >>"$snap"
+        n=$((n + 1))
+      done
+      if [ "$fails" -ne 0 ]; then exit 1; fi
+      printf 'NIGHT-PASS kept: snapshot of %s stream(s)\n' "$n"
+      ;;
+    verify)
+      if [ ! -f "$snap" ] || [ ! -r "$snap" ] || [ ! -s "$snap" ]; then
+        printf 'NIGHT-FAIL kept/none: snapshot %s is missing or empty\n' "$snap"
+        exit 1
+      fi
+      if grep -q '\.zst$' "$snap" 2>/dev/null || ls "$dir"/*.zst >/dev/null 2>&1; then
+        if ! command -v zstd >/dev/null 2>&1; then deferred zstd; fi
+      fi
+      while IFS= read -r line; do
+        if [ -z "$line" ]; then continue; fi
+        size="${line##* }"
+        rest="${line% *}"
+        crc="${rest##* }"
+        key="${rest% *}"
+        ok=""
+        n=$((n + 1))
+        for cand in "$dir/$key" "$dir/$key.zst"; do
+          if [ -f "$cand" ]; then
+            if [ "$ok" = "" ]; then ok="exists"; fi
+            if sum="$(summary "$cand" 2>/dev/null)" && [ "$sum" = "$crc $size" ]; then ok="same"; fi
+          fi
+        done
+        case "$ok" in
+          "") fail "kept/missing: $key" ;;
+          exists) fail "kept/changed: $key" ;;
+        esac
+      done <"$snap"
+      if [ "$fails" -ne 0 ]; then exit 1; fi
+      printf 'NIGHT-PASS kept: %s stream(s) unchanged\n' "$n"
+      ;;
+  esac
+}
+
+# group_live <pgid>: prints the pids of live (not zombie) members of the group.
+group_live() {
+  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+}
+
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+pid_live() {
+  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+}
+
+is_number() {
+  case "$1" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+# log_has <name> <pid> <log>...: succeeds when a log holds "SURVIVOR <name>: pid=<pid> ".
+log_has() {
+  local needle="SURVIVOR $1: pid=$2 " l
+  shift 2
+  for l in "$@"; do
+    if grep -qF -- "$needle" "$l" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+# log_starts <name> <log>...: succeeds when a log line starts with "SURVIVOR <name>: ".
+log_starts() {
+  local needle="SURVIVOR $1: " l
+  shift
+  for l in "$@"; do
+    if [ -r "$l" ] && NEEDLE="$needle" awk 'index($0, ENVIRON["NEEDLE"]) == 1 { f = 1 } END { exit !f }' "$l" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+check_procs() {
+  local name="$1" prefix="$2" a b lead_pid="" pg="" child="" det=""
+  shift 2
+  local tries="${NIGHT_POLL_TRIES:-25}" n=0 live="" clive=""
+  if ! is_number "$tries"; then tries=25; fi
+
+  if [ -r "$prefix.leader" ]; then
+    a=""
+    b=""
+    read -r a b <"$prefix.leader" || true
+    lead_pid="${a#pid=}"
+    pg="${b#pgid=}"
+  fi
+  if ! is_number "$lead_pid" || ! is_number "$pg"; then
+    fail "procs/pids: $prefix.leader missing or not 'pid=<n> pgid=<n>'"
+    exit 1
+  fi
+  if [ -r "$prefix.child" ]; then
+    read -r child <"$prefix.child" || true
+    if ! is_number "$child"; then
+      fail "procs/pids: $prefix.child is not a pid"
+      exit 1
+    fi
+  fi
+  if [ -r "$prefix.detached" ]; then
+    read -r det <"$prefix.detached" || true
+    if ! is_number "$det"; then
+      fail "procs/pids: $prefix.detached is not a pid"
+      exit 1
+    fi
+  fi
+
+  while :; do
+    live="$(group_live "$pg" | tr '\n' ' ')"
+    clive=""
+    if [ -n "$child" ] && pid_live "$child"; then clive="$child"; fi
+    if [ -z "$live" ] && [ -z "$clive" ]; then break; fi
+    n=$((n + 1))
+    if [ "$n" -ge "$tries" ]; then break; fi
+    /bin/sleep 0.2
+  done
+  if [ -n "$live" ]; then fail "procs/group-alive: $name: group $pg still has live pid(s) ${live% }"; fi
+  if [ -n "$clive" ]; then fail "procs/child-alive: $name: child pid $clive is still alive"; fi
+
+  if [ -n "$det" ]; then
+    if ! log_has "$name" "$det" "$@"; then
+      fail "procs/unreported: $name: no 'SURVIVOR $name: pid=$det ' line in the logs"
+    fi
+  elif log_starts "$name" "$@"; then
+    fail "procs/unexpected: $name: a SURVIVOR line appears but no detached process was recorded"
+  fi
+  if [ -n "$child" ] && log_has "$name" "$child" "$@"; then
+    fail "procs/unexpected: $name: a SURVIVOR line names the in-group child pid $child"
+  fi
+
+  if [ "$fails" -ne 0 ]; then exit 1; fi
+  printf 'NIGHT-PASS procs: %s group %s gone, no child alive, survivors as recorded\n' "$name" "$pg"
+}
+
+if [ "$#" -lt 1 ]; then usage; fi
+sub="$1"
+shift
+case "$sub" in
+  streams) check_streams "$@" ;;
+  argv) check_argv "$@" ;;
+  kept)
+    if [ "$#" -ne 3 ]; then usage; fi
+    case "$1" in
+      snapshot | verify) check_kept "$1" "$2" "$3" ;;
+      *) usage ;;
+    esac
+    ;;
+  procs)
+    if [ "$#" -lt 3 ]; then usage; fi
+    check_procs "$@"
+    ;;
+  *) usage ;;
+esac

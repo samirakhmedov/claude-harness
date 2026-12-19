@@ -1308,6 +1308,471 @@ else
   t_assert_contains "$(dlog)" "build.001.stdout.jsonl.zst" "the DEFERRED line names the sealed target"
 fi
 
+# ---- A40 night checker: every clause turns it red
+# The checker is run on the static fixtures and on scratch trees built here. Each clause has a negative that
+# turns it red and a positive that passes, so the checker is proven able to fail before any launcher night uses it.
+NIGHT="$here/fixtures/night"
+CHK="$NIGHT/check-night"
+N_RC=0
+N_OUT=""
+night() {
+  N_RC=0
+  N_OUT="$(bash "$CHK" "$@" 2>&1)" || N_RC=$?
+}
+# night_red <signal> <checker args...>: the checker exits 1 and names the signal
+night_red() {
+  night "${@:2}"
+  t_assert_eq 1 "$N_RC" "$1: exit 1"
+  t_assert_contains "$N_OUT" "NIGHT-FAIL $1" "$1: named finding"
+}
+# night_green <checker args...>: the checker exits 0 and prints NIGHT-PASS
+night_green() {
+  night "$@"
+  t_assert_eq 0 "$N_RC" "checker passes: $*"
+  t_assert_contains "$N_OUT" "NIGHT-PASS" "checker prints NIGHT-PASS"
+}
+# night_only <signal>: the last run did not report this signal
+night_only() {
+  t_assert_not_contains "$N_OUT" "NIGHT-FAIL $1" "no $1 finding"
+}
+if [ -x "$CHK" ]; then t_assert_eq ok ok "the night checker is executable"; else t_assert_eq executable missing "the night checker is executable"; fi
+
+# A40-1: zero permission prompts. Streams
+night_green streams "$NIGHT/streams/clean.jsonl"
+night_red streams/system-denied streams "$NIGHT/streams/system-denied.jsonl"
+night_red streams/result-denied streams "$NIGHT/streams/result-only-denial.jsonl"
+night_only streams/system-denied
+# A40-1: zero permission prompts. Launch argv
+night_green argv "$NIGHT/argv/good"
+night_red argv/mode argv "$NIGHT/argv/bad-mode"
+night_red argv/prompts argv "$NIGHT/argv/bad-prompts"
+night_red argv/prompts argv "$NIGHT/argv/missing-prompts"
+night argv
+t_assert_eq 1 "$N_RC" "argv without a file is a finding, not a usage error"
+t_assert_contains "$N_OUT" "argv/none" "argv without a file names argv/none"
+night streams
+t_assert_eq 1 "$N_RC" "streams without a path is a finding, not a usage error"
+t_assert_contains "$N_OUT" "streams/none" "streams without a path names streams/none"
+
+# A40-2: no classifier decision and no unchecked verdict in any stream.
+# The refusal of the four launcher modes auto, acceptEdits, plan and bypassPermissions before a launch is
+# covered by the existing loops "for mv in auto acceptEdits plan bypassPermissions manual" at
+# tools/tests/test-run.sh:1028 and "for m in auto acceptEdits plan bypassPermissions manual default" at
+# tools/tests/test-cards.sh:1079; check_launch_argv (tools/tests/test-run.sh:892-904) asserts only that no
+# refused mode token is in a launch's argv. No duplicate test is added here.
+night_red streams/classifier streams "$NIGHT/streams/classifier.jsonl"
+night_red streams/classifier streams "$NIGHT/streams/classifier-key-only.jsonl"
+night_only streams/system-denied
+night_only streams/result-denied
+night_red streams/unchecked streams "$NIGHT/streams/unchecked.jsonl"
+night_green streams "$NIGHT/streams/unchecked-null.jsonl"
+
+# stream-shape findings that need no zstd
+night_red streams/bad-line streams "$NIGHT/streams/malformed.jsonl"
+night streams "$NIGHT/streams/no-result.jsonl"
+t_assert_eq 0 "$N_RC" "a stream without a result event still passes"
+t_assert_contains "$N_OUT" "NIGHT-WARN" "a stream without a result event prints a warning"
+
+# A40-3: no process of a stopped stage stays alive. One real planted process in its own session; the polls are
+# bounded by NIGHT_POLL_TRIES and the planted process is always reaped by pid, never by a group kill.
+npd="$work/night-procs"
+mkdir -p "$npd"
+: >"$npd/empty.log"
+export NIGHT_POLL_TRIES=3
+python3 -I -c 'import os, sys; os.setsid(); open(sys.argv[1], "w").write(str(os.getpid())); os.execv("/bin/sleep", ["/bin/sleep", "60"])' "$npd/live.pid" &
+npid_bg=$!
+nlive=""
+if poll_file "$npd/live.pid"; then
+  nlive="$(cat "$npd/live.pid")"
+  printf 'pid=%s pgid=%s\n' "$nlive" "$nlive" >"$npd/a.leader"
+  night_red procs/group-alive procs build "$npd/a" "$npd/empty.log"
+else
+  t_assert_eq present missing "the planted live process wrote its pid"
+fi
+{
+  reap_pid "$nlive"
+  reap_pid "$npid_bg"
+  wait "$npid_bg" || true
+} 2>/dev/null
+if [ -n "$nlive" ]; then
+  night_green procs build "$npd/a" "$npd/empty.log"
+fi
+ngone="${nlive:-999999}"
+
+# a detached process must be reported by a SURVIVOR line
+printf 'pid=%s pgid=%s\n' "$ngone" "$ngone" >"$npd/b.leader"
+printf '%s\n' "$ngone" >"$npd/b.detached"
+night_red procs/unreported procs build "$npd/b" "$npd/empty.log"
+printf 'SURVIVOR build: pid=%s ppid=1 pgid=%s\n' "$ngone" "$ngone" >"$npd/b.log"
+night_green procs build "$npd/b" "$npd/b.log"
+
+# a leader file that is not numeric is a finding
+printf 'pid=%s pgid=notanumber\n' "$ngone" >"$npd/c.leader"
+night_red procs/pids procs build "$npd/c" "$npd/empty.log"
+
+# a SURVIVOR line with no recorded detached process is unexpected
+printf 'pid=%s pgid=%s\n' "$ngone" "$ngone" >"$npd/d.leader"
+printf 'SURVIVOR build: pid=4242 ppid=1 pgid=4242 \n' >"$npd/d.log"
+night_red procs/unexpected procs build "$npd/d" "$npd/d.log"
+
+# a live child outside the dead leader's group turns the checker red until it is gone
+/bin/sleep 5 &
+nkid=$!
+printf 'pid=%s pgid=%s\n' "$ngone" "$ngone" >"$npd/e.leader"
+printf '%s\n' "$nkid" >"$npd/e.child"
+night_red procs/child-alive procs build "$npd/e" "$npd/empty.log"
+{
+  reap_pid "$nkid"
+  wait "$nkid" || true
+} 2>/dev/null
+night_green procs build "$npd/e" "$npd/empty.log"
+unset NIGHT_POLL_TRIES
+
+# A40-4: the kept streams stay unchanged and are readable
+nke="$work/night-kept-empty"
+mkdir -p "$nke"
+night_red kept/none kept snapshot "$nke" "$work/night-kept-empty.snap"
+night_red streams/none streams "$nke"
+if [ "$have_zstd" = yes ]; then
+  nkd="$work/night-kept"
+  mkdir -p "$nkd"
+  zstd -q -o "$nkd/build.001.stdout.jsonl.zst" "$NIGHT/streams/clean.jsonl"
+  zstd -q -o "$nkd/build.002.stdout.jsonl.zst" "$NIGHT/streams/clean.jsonl"
+  night_green streams "$nkd"
+  t_assert_exit 0 zstd -q -t "$nkd/build.001.stdout.jsonl.zst"
+  t_assert_exit 0 zstd -q -t "$nkd/build.002.stdout.jsonl.zst"
+  night_green kept snapshot "$nkd" "$work/night-kept.snap"
+  night_green kept verify "$nkd" "$work/night-kept.snap"
+  rm -f "$nkd/build.002.stdout.jsonl.zst"
+  night_red kept/missing kept verify "$nkd" "$work/night-kept.snap"
+  zstd -q -o "$nkd/build.002.stdout.jsonl.zst" "$NIGHT/streams/system-denied.jsonl"
+  night_red kept/changed kept verify "$nkd" "$work/night-kept.snap"
+  # a plain stream replaced by its sealed twin is the same stream
+  nkt="$work/night-kept-twin"
+  mkdir -p "$nkt"
+  cp "$NIGHT/streams/clean.jsonl" "$nkt/build.001.stdout.jsonl"
+  night_green kept snapshot "$nkt" "$work/night-kept-twin.snap"
+  zstd -q -o "$nkt/build.001.stdout.jsonl.zst" "$nkt/build.001.stdout.jsonl"
+  rm -f "$nkt/build.001.stdout.jsonl"
+  night_green kept verify "$nkt" "$work/night-kept-twin.snap"
+  # a truncated sealed stream cannot be read
+  nku="$work/night-kept-cut"
+  mkdir -p "$nku"
+  head -c 10 "$nkd/build.001.stdout.jsonl.zst" >"$nku/build.001.stdout.jsonl.zst"
+  night_red streams/unreadable streams "$nku"
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # night checker sealed streams"
+fi
+
+# without zstd the checker defers when a sealed stream must be read
+nz="$(PATH="$work/nozstd" command -v zstd 2>/dev/null || true)"
+hash -r
+if [ -d "$work/nozstd" ] && [ -z "$nz" ]; then
+  nkz="$work/night-nozstd"
+  mkdir -p "$nkz"
+  printf 'sealed\n' >"$nkz/build.001.stdout.jsonl.zst"
+  N_RC=0
+  N_OUT="$(env PATH="$work/nozstd" "$BASH" "$CHK" streams "$nkz" 2>&1)" || N_RC=$?
+  hash -r
+  t_assert_eq 3 "$N_RC" "the checker defers without zstd"
+  t_assert_contains "$N_OUT" "DEFERRED (tool-absent:zstd)" "the checker prints the DEFERRED line without zstd"
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # night checker absent-zstd case"
+fi
+
+# ---- A40 night: stage driver (clean night, resume, transcripts deleted, nothing removed)
+# The launch guard refuses when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set, even empty; this file does not unset it.
+unset CLAUDE_CODE_SUBPROCESS_ENV_SCRUB || true
+NT="$HOME/.claude/projects/-scratch-night"
+mkdir -p "$NT"
+
+# night_flags: every launch of the current project carries the dontAsk mode, no permission prompts and the settings template
+night_flags() {
+  local nf n
+  nf=0
+  for n in "$P"/stub.log.argv/*; do
+    if [ -e "$n" ]; then nf=$((nf + 1)); fi
+  done
+  t_assert_eq "$(launches)" "$nf" "one argv record per launch"
+  n=1
+  while [ "$n" -le "$nf" ]; do
+    t_assert_exit 0 argv_pair "$n" --permission-mode dontAsk
+    t_assert_exit 0 argv_pair "$n" --permission-prompts none
+    t_assert_exit 0 argv_has "$n" --settings
+    n=$((n + 1))
+  done
+}
+
+# a clean night: three stages, no denial anywhere, every launch carries the flags
+mkproj night-clean
+XENV=(STUB_SEQ="ok+transcript ok+transcript ok+transcript" STUB_TRANSCRIPT_DIR="$NT")
+drive --max-usd 5
+t_assert_eq 0 "$RC" "night: three stages exit 0"
+t_assert_eq "STATE: DONE" "$(status1)" "night: done status"
+t_assert_eq 3 "$(launches)" "night: three launches"
+night_green streams "$UD"
+night_green argv "$P"/stub.log.argv/*
+night_flags
+
+# a stage launched and resumed: two sealed streams, kept unchanged by the resume
+mkproj night-resume
+XENV=(STUB_SEQ="parked" STUB_TRANSCRIPT_DIR="$NT")
+drive --max-usd 5 --stages build
+t_assert_eq 20 "$RC" "night: the first launch of the stage parks"
+night kept snapshot "$UD" "$work/night-stage.snap"
+t_assert_eq 0 "$N_RC" "night: the first launcher step is snapshotted"
+XENV=(STUB_SEQ="ok+transcript" STUB_TRANSCRIPT_DIR="$NT")
+drive --max-usd 5 --stages build --resume
+t_assert_eq 0 "$RC" "night: the resume exits 0"
+t_assert_eq 2 "$(launches)" "night: launch and resume are two launches"
+night_green kept verify "$UD" "$work/night-stage.snap"
+night_green streams "$UD"
+night_green argv "$P"/stub.log.argv/*
+night_flags
+if [ "$have_zstd" = yes ]; then
+  for z in "$UD/build.001.stdout.jsonl.zst" "$UD/build.002.stdout.jsonl.zst"; do
+    if [ -f "$z" ]; then t_assert_exit 0 zstd -tq "$z"; else t_assert_eq present absent "night: ${z##*/} exists"; fi
+  done
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # night resume sealed streams"
+fi
+
+# the transcripts under the scratch home are deleted: the kept streams are still readable and unchanged
+case "$HOME" in
+  "$work"/*) rm -r -- "$HOME/.claude/projects" ;;
+  *) t_assert_eq scratch-home "$HOME" "HOME is the scratch home" ;;
+esac
+if [ -d "$HOME/.claude/projects" ]; then t_assert_eq gone present "night: the scratch transcript directory is deleted"; else t_assert_eq ok ok "night: the scratch transcript directory is deleted"; fi
+night_green streams "$UD"
+night_green kept verify "$UD" "$work/night-stage.snap"
+if [ "$have_zstd" = yes ]; then
+  for z in "$UD/build.001.stdout.jsonl.zst" "$UD/build.002.stdout.jsonl.zst"; do
+    t_assert_contains "$(zstd -dc -- "$z" 2>/dev/null || true)" '"type":"result"' "night: ${z##*/} is readable after the transcripts are gone"
+  done
+else
+  echo "DEFERRED (tool-absent:zstd): bash tools/tests/test-run.sh  # night resume sealed streams"
+fi
+
+# planted denials on the stage stream: one project each; the flags were right, only the stream is bad
+# night_plant <project> <scenario>: one build launch of the scenario with no retry
+night_plant() {
+  mkproj "$1"
+  mkdir -p "$NT"
+  XENV=(STUB_SEQ="$2" STUB_TRANSCRIPT_DIR="$NT" HARNESS_RUN_RETRIES=0)
+  drive --max-usd 5 --stages build
+}
+night_plant night-denysys ok+denysys
+NIGHT_PLANT_RC=$RC
+t_assert_eq 1 "$(launches)" "night: the system denial project launches once"
+night_red streams/system-denied streams "$UD"
+night_green argv "$P"/stub.log.argv/*
+night_flags
+night_plant night-denied denied
+NIGHT_DENIED_RC=$RC
+night_red streams/result-denied streams "$UD"
+night_only streams/system-denied
+night_green argv "$P"/stub.log.argv/*
+night_flags
+night_plant night-denyclass ok+denyclass
+NIGHT_CLASS_RC=$RC
+night_red streams/classifier streams "$UD"
+night_green argv "$P"/stub.log.argv/*
+night_flags
+night_plant night-denyunchecked ok+denyunchecked
+NIGHT_UNCHECKED_RC=$RC
+night_red streams/unchecked streams "$UD"
+night_green argv "$P"/stub.log.argv/*
+night_flags
+NIGHT_RCS="denysys=$NIGHT_PLANT_RC denied=$NIGHT_DENIED_RC denyclass=$NIGHT_CLASS_RC denyunchecked=$NIGHT_UNCHECKED_RC"
+# Measured on the shipped driver: the stage driver parks only a result-level denial (exit 20); a system-only denial, a
+# classifier line and an unchecked verdict leave the phase done, so the launch exits 0 and only the stream checker is red.
+t_assert_eq "denysys=0 denied=20 denyclass=0 denyunchecked=0" "$NIGHT_RCS" "night: exit codes of the planted launches on the shipped driver"
+
+# The refusal of auto, acceptEdits, plan, bypassPermissions and manual before a launch is asserted by the existing
+# loop "for mv in auto acceptEdits plan bypassPermissions manual" at tools/tests/test-run.sh:1028 (the P-4 loop) and, for the
+# card loop, in tools/tests/test-cards.sh; check_launch_argv only asserts that no refused mode token is in one
+# launch's argv. No duplicate test is added here.
+XENV=()
+
+# ---- A40 night: stage stops through the checker
+# Every stop cause of a stage (STOP file, wave deadline, stage timeout, stuck kill) is proven by the checker to leave no
+# live process of the stage group; the detached grandchild of the STOP leg is reported, never killed by the driver.
+# Window ends run on the fake clock, as the pg-wave and pg-slow cases above. Leftovers are reaped by pid.
+: >"$work/empty.log"
+# sprocs <launch-number> <label>: the checker proves the stage group of that launch is gone and its survivors are reported
+sprocs() {
+  night procs build "$P/stub.log.pids/$1" "$UD/driver.log"
+  t_assert_eq 0 "$N_RC" "$2: the checker proves the stage stop"
+  t_assert_contains "$N_OUT" "NIGHT-PASS procs" "$2: the checker prints NIGHT-PASS procs"
+}
+
+# a STOP file with a grandchild in the group and a grandchild in a new session
+mkproj night-stop
+XENV=(STUB_SEQ="stop+child+detach")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "night stop: a STOP file parks the stage"
+t_assert_contains "$(status_text)" "STOP file present" "night stop: the cause is the STOP file"
+sprocs 1 "night stop"
+t_assert_contains "$(dlog)" "SURVIVOR build: pid=$S_DET " "night stop: the detached grandchild is reported"
+night_green argv "$P"/stub.log.argv/*
+# a missing survivors report on a real detached process is caught
+cp "$P/stub.log.pids/1.leader" "$work/night-stop-copy.leader"
+cp "$P/stub.log.pids/1.detached" "$work/night-stop-copy.detached"
+night_red procs/unreported procs build "$work/night-stop-copy" "$work/empty.log"
+reap_pid "$S_DET"
+if is_num "$S_DET" && pid_live "$S_DET"; then t_assert_eq gone alive "night stop: the detached grandchild is reaped"; else t_assert_eq ok ok "night stop: the detached grandchild is reaped"; fi
+assert_pids_reaped "night stop"
+
+# the window ends: the wave deadline and the stage timeout, both through the fake clock
+mkproj night-wave
+mkdir -p "$TD/plan"
+printf '{"waves":[{"id":0,"parts":["01"],"time_budget_min":30}]}\n' >"$TD/plan/waves.json"
+printf '{"status":"executing","phases":{"execution":{"status":"in_progress","waves_total":1,"waves_done":0}}}\n' >"$TD/state.json"
+printf '%s\n' "$BASE" >"$work/night-wave.clock"
+XENV=(STUB_SEQ="wave+child" HARNESS_RUN_CLOCK_FILE="$work/night-wave.clock" STUB_CLOCK_FILE="$work/night-wave.clock" STUB_CLOCK_BASE="$BASE")
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 20 "$RC" "night wave: the deadline parks the stage"
+t_assert_contains "$(status_text)" "wave 0 exceeded time_budget_min 30" "night wave: the cause is the wave deadline"
+sprocs 1 "night wave"
+t_assert_not_contains "$(dlog)" "SURVIVOR " "night wave: no survivor without a detached process"
+night_green argv "$P"/stub.log.argv/*
+assert_pids_reaped "night wave"
+
+mkproj night-slow
+printf '%s\n' "$BASE" >"$work/night-slow.clock"
+XENV=(STUB_SEQ="slow+child" HARNESS_RUN_CLOCK_FILE="$work/night-slow.clock" STUB_CLOCK_FILE="$work/night-slow.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_STAGE_TIMEOUT_S=60 HARNESS_RUN_RETRIES=0)
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 1 "$RC" "night slow: the stage timeout fails the stage"
+t_assert_contains "$(dlog)" "stage timeout of 60 seconds" "night slow: the cause is the stage timeout"
+sprocs 1 "night slow"
+t_assert_not_contains "$(dlog)" "SURVIVOR " "night slow: no survivor without a detached process"
+night_green argv "$P"/stub.log.argv/*
+assert_pids_reaped "night slow"
+
+# the stuck kill: the first launch is silent, killed and retried
+mkproj night-stuck
+printf '%s\n' "$BASE" >"$work/night-stuck.clock"
+XENV=(STUB_SEQ="hang+child ok" HARNESS_RUN_CLOCK_FILE="$work/night-stuck.clock" STUB_CLOCK_FILE="$work/night-stuck.clock" STUB_CLOCK_BASE="$BASE" HARNESS_RUN_RETRIES=2)
+drive --max-usd 5 --stages build
+load_pids 1
+t_assert_eq 0 "$RC" "night stuck: the retry after the stuck kill succeeds"
+t_assert_contains "$(dlog)" "stream silent for 90 minutes" "night stuck: the cause is the silent stream"
+sprocs 1 "night stuck"
+t_assert_not_contains "$(dlog)" "SURVIVOR " "night stuck: no survivor without a detached process"
+night_green argv "$P"/stub.log.argv/*
+assert_pids_reaped "night stuck"
+XENV=()
+
+# ---- A40 night: doctor rows and no stream removed
+# The doctor runs from the scratch plugin copy with a pinned environment (as test-doctor.sh does): a fake HOME, a scratch
+# data directory, a fake docker so no host daemon is probed, the run stub as claude and a healthy free-space hook.
+mkdir -p "$work/night-doc-bin" "$work/night-doc-home" "$work/night-doc-root" "$work/night-doc-data"
+ln -s "$STUBS/claude" "$work/night-doc-bin/claude"
+# shellcheck disable=SC2016 # fixture text is meant literal
+printf '#!/usr/bin/env bash\n%s\n' 'case "${1:-}" in --version) echo "Docker version 27.0.1, build fake" ;; info) exit 1 ;; *) exit 0 ;; esac' >"$work/night-doc-bin/docker"
+chmod 755 "$work/night-doc-bin/docker"
+ND_ROOT="$work/night-doc-root"
+ND_RC=0
+ND_OUT=""
+# ndoc <env assignments...>: one doctor check run in the pinned environment; sets ND_RC and ND_OUT
+ndoc() {
+  ND_RC=0
+  ND_OUT="$(env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
+    -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_HOSTNAME -u HARNESS_FAKE_UNAME_S \
+    -u HARNESS_MIN_CLAUDE -u HARNESS_FAKE_FREE_BYTES -u XDG_STATE_HOME -u HARNESS_PROJECT_ROOT \
+    -u CODEX_HOME -u HARNESS_FAKE_CODEX_WARN_BYTES HOME="$work/night-doc-home" PATH="$work/night-doc-bin:$PATH" \
+    HARNESS_FAKE_FREE_BYTES=100000000000 HARNESS_PROJECT_ROOT="$ND_ROOT" "$@" \
+    "$BASH" "$PL/bin/harness-doctor" check --data-dir "$work/night-doc-data" 2>&1)" || ND_RC=$?
+}
+
+# the first run proves the doctor starts from the scratch plugin copy; it is also the exit-code baseline
+ndoc
+ND_BASE_RC=$ND_RC
+t_assert_contains "$ND_OUT" "OK profile:" "night doctor: the check runs from the plugin copy"
+t_assert_not_contains "$ND_OUT" "disk-free:" "night doctor: a healthy disk has no disk-free row"
+t_assert_not_contains "$ND_OUT" "codex-logs:" "night doctor: no codex-logs row without a Codex log hot spot"
+
+# A40-5: low disk space, both thresholds, both sides
+for fb in 50000000001 50000000000; do
+  ndoc HARNESS_FAKE_FREE_BYTES=$fb
+  t_assert_not_contains "$ND_OUT" "disk-free:" "night disk: $fb bytes free has no disk-free row"
+done
+for fb in 49999999999 20000000000; do
+  ndoc HARNESS_FAKE_FREE_BYTES=$fb
+  t_assert_contains "$ND_OUT" "WARN disk-free:" "night disk: $fb bytes free warns"
+  t_assert_not_contains "$ND_OUT" "FAIL disk-free:" "night disk: $fb bytes free does not fail"
+done
+for fb in 19999999999 0; do
+  ndoc HARNESS_FAKE_FREE_BYTES=$fb
+  t_assert_eq 1 "$ND_RC" "night disk: $fb bytes free exits 1"
+  t_assert_contains "$ND_OUT" "FAIL disk-free:" "night disk: $fb bytes free fails"
+  t_assert_contains "$ND_OUT" "critical" "night disk: $fb bytes free is critical"
+done
+
+# A40-7: an unlisted CLI version is reported and changes no exit code
+ndoc
+t_assert_contains "$ND_OUT" "OK cli-pins: claude 2.1.346" "night cli: the listed version is pinned"
+ndoc STUB_CLAUDE_VERSION=2.1.200
+t_assert_contains "$ND_OUT" "WARN cli-pins: claude 2.1.200" "night cli: an unlisted version warns"
+t_assert_contains "$ND_OUT" "is not in the pinned list" "night cli: the warning names the pin list"
+t_assert_eq "$ND_BASE_RC" "$ND_RC" "night cli: an unlisted version does not change the exit code"
+
+# A40-6: a Codex log hot spot, real bytes under a scratch CODEX_HOME and a lowered threshold
+ndc_bin="$work/night-doc-codex-bin"
+ndc_home="$work/night-doc-codex-home"
+mkdir -p "$ndc_bin" "$ndc_home/sessions"
+printf '#!/usr/bin/env bash\n%s\n' 'echo "0.9.9 (Codex)"' >"$ndc_bin/codex"
+chmod 755 "$ndc_bin/codex"
+for nf in a b c; do
+  dd if=/dev/zero of="$ndc_home/sessions/log-$nf.bin" bs=1k count=128 2>/dev/null
+done
+ndc_total=$(($(du -sk "$ndc_home" | cut -f1) * 1024))
+ndc_path="$ndc_bin:$work/night-doc-bin:$PATH"
+if [ "$ndc_total" -ge 307200 ]; then t_assert_eq ok ok "night codex: the scratch Codex home holds real bytes"; else t_assert_eq 307200 "$ndc_total" "night codex: the scratch Codex home holds real bytes"; fi
+ndoc PATH="$ndc_path" CODEX_HOME="$ndc_home"
+t_assert_not_contains "$ND_OUT" "codex-logs:" "night codex: the default threshold gives no row"
+ndoc PATH="$ndc_path" CODEX_HOME="$ndc_home" HARNESS_FAKE_CODEX_WARN_BYTES="$ndc_total"
+t_assert_contains "$ND_OUT" "WARN codex-logs:" "night codex: a threshold at the size warns"
+t_assert_contains "$ND_OUT" "holds $ndc_total bytes allocated" "night codex: the row names the allocated bytes"
+t_assert_not_contains "$ND_OUT" "FAIL codex-logs" "night codex: the row is never a failure"
+t_assert_eq "$ND_BASE_RC" "$ND_RC" "night codex: the row does not change the exit code"
+ndoc PATH="$ndc_path" CODEX_HOME="$ndc_home" HARNESS_FAKE_CODEX_WARN_BYTES=$((ndc_total + 1))
+t_assert_not_contains "$ND_OUT" "codex-logs:" "night codex: a threshold above the size gives no row"
+# codex absent: a PATH without any codex directory
+mkdir -p "$work/nocodex"
+IFS=: read -r -a ndc_dirs <<<"$PATH"
+for d in "${ndc_dirs[@]}"; do
+  if [ -d "$d" ]; then ln -s "$d"/* "$work/nocodex"/ 2>/dev/null || true; fi
+done
+rm -f "$work/nocodex/codex"
+hash -r
+ndc_found="$(PATH="$work/nocodex" command -v codex 2>/dev/null || true)"
+hash -r
+if [ -z "$ndc_found" ]; then
+  ndoc PATH="$work/night-doc-bin:$work/nocodex" CODEX_HOME="$ndc_home"
+  t_assert_not_contains "$ND_OUT" "codex-logs:" "night codex: no codex-logs row without codex"
+  t_assert_contains "$ND_OUT" "DEFERRED (tool-absent:codex): harness-doctor check" "night codex: the absent tool is DEFERRED"
+  t_assert_not_contains "$ND_OUT" "OK cli-pins: codex" "night codex: no OK row for an absent codex"
+else
+  echo "DEFERRED (tool-absent:codex): bash tools/tests/test-run.sh  # absent-codex doctor case"
+fi
+
+# a doctor step removes no stream of the night
+mkproj night-doc-streams
+XENV=(STUB_SEQ="ok")
+drive --max-usd 5 --stages build
+t_assert_eq 0 "$RC" "night doctor streams: the stage finishes"
+night kept snapshot "$UD" "$work/night-doc.snap"
+t_assert_eq 0 "$N_RC" "night doctor streams: the streams are snapshotted"
+ndoc HARNESS_PROJECT_ROOT="$P"
+t_assert_contains "$ND_OUT" "OK stream-logs:" "night doctor streams: the stream-logs row sees the project"
+night_green kept verify "$UD" "$work/night-doc.snap"
+night_green streams "$UD"
+XENV=()
+
 # ---- the source tree must not carry the retired constructs
 if grep -nE -- '--bare' "$root/plugins/harness/bin/harness-run" "$root/plugins/harness/lib/run-common.sh"; then t_assert_eq clean found "no --bare in the driver"; else t_assert_eq ok ok "no --bare in the driver"; fi
 

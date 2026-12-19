@@ -18,6 +18,13 @@ set -euo pipefail
 # writes no file. Every launch also records its arguments one per line in "$STUB_LOG.argv/<n>" and the value that
 # follows --settings in "$STUB_LOG.settings/<n>". Scenario denied emits a stream with one structured permission
 # denial and leaves the phase not done.
+# Night words, honoured by scenario ok only (scenario ok spawns no process, so they do not combine with child,
+# detach or trapterm; they combine with each other):
+#   denysys        a system permission_denied line (decision_reason_type rule) before the result line
+#   denyclass      a system permission_denied line whose decision_reason_type is classifier
+#   denyunchecked  the result line gains a permission_denials entry carrying auto_mode_unchecked no_verdict
+#   transcript     write "$STUB_TRANSCRIPT_DIR/stub-<n>.jsonl" (one fake transcript line); STUB_TRANSCRIPT_DIR is
+#                  required by this word so the stub never guesses a path under the real home
 if [ "${1:-}" = --version ]; then
   printf '%s (Claude Code)\n' "${STUB_CLAUDE_VERSION:-2.1.346}"
   exit 0
@@ -81,6 +88,7 @@ case "$scenario" in
     IFS=+
     for w in ${scenario#*+}; do
       case "$w" in
+        denysys | denyclass | denyunchecked | transcript) ;;
         child | detach | trapterm) ;;
         *)
           echo "stub claude: unknown word $w" >&2
@@ -144,6 +152,27 @@ linger() {
   wait "$sp" || true
   exit 143
 }
+
+if [ "$base" = ok ] && { has_word denysys || has_word denyclass || has_word denyunchecked || has_word transcript; }; then
+  emit init-ok.jsonl
+  if has_word denysys; then
+    jq -nc '{type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "toolu_nt01", decision_reason_type: "rule"}'
+  fi
+  if has_word denyclass; then
+    jq -nc '{type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "toolu_nt02", decision_reason_type: "classifier", decision_reason: "Classifier unavailable"}'
+  fi
+  if has_word transcript; then
+    mkdir -p "${STUB_TRANSCRIPT_DIR:?}"
+    printf '%s\n' '{"type":"user","message":"scratch transcript"}' >"$STUB_TRANSCRIPT_DIR/stub-$n.jsonl"
+  fi
+  if has_word denyunchecked; then
+    jq -c '. + {permission_denials: [{tool_name: "Bash", tool_use_id: "toolu_nt03", tool_input: {command: "true"}, auto_mode_unchecked: "no_verdict"}]}' "$fx/result-ok.jsonl"
+  else
+    emit result-ok.jsonl
+  fi
+  mark_done
+  exit 0
+fi
 
 case "$base" in
   ok)
