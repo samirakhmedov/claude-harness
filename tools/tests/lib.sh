@@ -8,6 +8,8 @@
 set -euo pipefail
 # A test never resolves the default data directory under the real state directory.
 unset XDG_STATE_HOME
+# A card session inherits the loop environment, and a fixture loop that sees it works in the real run directory and board.
+unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_LANE HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH HARNESS_NIGHT_PID NIGHT_RUN HARNESS_BOARD_DIR HARNESS_MAX_USD_PER_RUN
 
 T_PASS=0
 T_FAIL=0
