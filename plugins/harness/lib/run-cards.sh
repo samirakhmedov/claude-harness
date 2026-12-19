@@ -32,7 +32,8 @@ set -euo pipefail
 # 2 consecutive failed cards per lane, smoke red, max cards, a STOP file. Fail closed: a real run needs a cap
 # or --allow-unbudgeted.
 # Every card launch carries the output of the shared launch check of lib/run-common.sh: --settings with the
-# built settings value, --add-dir with the data directory, --permission-prompts none (nobody can approve a
+# built settings value (every card launch also carries the two web allow rules WebSearch and WebFetch in it),
+# --add-dir with the data directory, --permission-prompts none (nobody can approve a
 # prompt) and --permission-mode dontAsk. HARNESS_RUN_PERMISSION_MODE unset or empty means dontAsk; any other
 # value is refused with exit 2. The launch check (pinned claude version, srt on PATH, the scrub variable, the
 # template auto-allow, a plugin dir outside .worktrees) runs before the first launch and again before every
@@ -401,7 +402,7 @@ launch_card() {
   if [ -n "$OPT_PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$OPT_PLUGIN_DIR"; fi
   CMD[${#CMD[@]}]=--model
   CMD[${#CMD[@]}]="$OPT_MODEL"
-  rc_launch_args 2>"$RUN_DIR/guard-$id.err" || grc=$?
+  rc_launch_args card 2>"$RUN_DIR/guard-$id.err" || grc=$?
   if [ "$grc" != 0 ]; then
     gerr="$(head -n 1 "$RUN_DIR/guard-$id.err" 2>/dev/null || true)"
     LAUNCH_REFUSED="${gerr:-launch refused: the launch check failed (exit $grc)}"
