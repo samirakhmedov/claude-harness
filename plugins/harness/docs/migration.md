@@ -104,3 +104,69 @@ A plain `mv` into an existing target nests the directory (for example after a fi
 `harness-retro` reads its D-28 root `$HARNESS_HOME`, so data left in the old directory is read only after the move or with `HARNESS_HOME` pointing there.
 
 `harness-testing` stays at `0.1.0` until its own next release, so its installed copy keeps the old default; until then set `HARNESS_HOME` to the new default path in the launch environment so both plugins use one directory.
+
+## Milestone notes
+
+Every milestone below is undone by a forward rollback, never by a rewrite of history. Revert the merge commit of the milestone on main with `git revert -m 1 <merge commit>`, bump to the next patch version, and then the owner pushes, tags and updates the installed plugin. Agents prepare and verify the revert but never push or tag. Each note below ends with a line that starts `Rollback:`, names what the revert leaves behind and points back to this paragraph.
+
+### A0 Retrospective
+
+`harness-retro` (`plugins/harness/bin/harness-retro`, collectors in `plugins/harness/lib/retro-*.sh`) reads the history read-only and writes `retro.md` and `retro-metrics.json` under `$HARNESS_HOME/retro/<date>/`, outside every repository. The owner runs it from the main working tree. The owner runs a second pass after the first nights (collectors, report and narrative only). Every proposal without a replay result stays unverified.
+
+Check: `bash tools/tests/run.sh`.
+
+Rollback: a revert removes the tool; the output directories stay and deleting them is an owner act; the shared paragraph above applies.
+
+### H1 Permissions
+
+Owner-only acts, in this order:
+
+- Install order: first `claude install 2.1.346`, after which `claude --version` prints `2.1.346 (Claude Code)`. Second, install the sandbox runtime `srt` from `@anthropic-ai/sandbox-runtime@0.0.83`, after which `command -v srt` succeeds in the launching shell. Third, and only then, update the plugin to the H1 release.
+- Holding 2.1.346 is the owner's act: set `DISABLE_AUTOUPDATER=1` in the `env` of the user settings and read the `Auto-updates` line of `claude doctor`. In this release no card edits user settings. The check is recorded as `DEFERRED (owner-consent): claude doctor  # read the Auto-updates line`.
+- Both launchers use the mode set `dontAsk` only: `--permission-mode dontAsk` with `--permission-prompts none`. The modes `auto`, `acceptEdits`, `plan` and `bypassPermissions` are refused. `HARNESS_RUN_PERMISSION_MODE` unset or empty means `dontAsk`; any other value is refused.
+- Before the install order is done, the unattended launch refuses and fails closed. The launch check tests the pinned `claude` version, `srt` on PATH, that `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set, and the template auto-allow.
+- The new default of `$HARNESS_HOME` is described once in the section "Default data directory" above (see Default data directory).
+
+Rollback: a revert does not change an installed `claude`, `srt` or the user settings; the owner undoes those by hand; the shared paragraph above applies.
+
+### H2 Process groups
+
+Launches run each child as the leader of a new session and process group through `h_exec_session`, and `h_stop_group` stops that group (`plugins/harness/lib/portable.sh`). The vendored copy in `plugins/harness-testing/lib/portable.sh` must stay identical, and `harness-testing` stays at `0.1.0` until its own next release.
+
+Rollback: after a revert run `bash tools/sync-shared.sh` and then `bash tools/sync-shared.sh --check` so the two copies match again; the shared paragraph above applies.
+
+### H3 Doctor checks
+
+`harness-doctor check` gains three rows:
+
+- `disk-free`: WARN below 50 GB free on the data directory volume, FAIL below 20 GB, decimal gigabytes. A FAIL row makes `harness-doctor check` exit 1.
+- `codex-logs`: size of `$CODEX_HOME` with its largest sub-paths itemised, WARN at 1 GB or more, skipped when `codex` is not on PATH.
+- `cli-pins`: the `--version` line of `claude`, and of `codex` when it is on PATH, checked against `plugins/harness/docs/templates/cli-pins.json`, which pins `2.1.346`. An unlisted version is a WARN.
+
+The rows `codex-logs` and `cli-pins` report only and never change the exit code. Holding or updating a CLI version is an owner act and the doctor changes nothing. The owner runs `harness-doctor check` before a night.
+
+Rollback: a revert removes the three rows; the pin list file is data and stays; the shared paragraph above applies.
+
+### H4 Transcript-independent logs
+
+Every stage launch and card launch keeps its own stream file: `<stage>.<NNN>.stdout.jsonl` under `execution/unattended/` of the task and `card-<id>.<NNN>.stdout.jsonl` under `.night/<date>/` of the project root. A finished file is sealed with the `zstd` CLI into `<file>.zst`, and the plain file is removed only after `zstd -tq` verifies the sealed copy, which is the only removal the harness makes. An absent `zstd` is reported as DEFERRED and the plain file is kept. Stream logs are never deleted automatically (no automatic deletion in v0.3.x; the owner removes files by hand), and the doctor row `stream-logs` reports their size. The contract is in `plugins/harness/docs/run-logs.md`.
+
+Rollback: keep the stream files already written; revert H4 together with its readers, the retro collectors that read stream logs (`retro-usage`, `retro-efficiency` and `retro-permissions` in `plugins/harness/lib/`) and the research lint; the shared paragraph above applies.
+
+### H5 Worktree and scratch cleanup
+
+After a green smoke run and an ok card, the card runner removes the card worktree with `git worktree remove` (no force flag, only under `<project root>/.worktrees`), then prunes the card scratch with `harness-state prune --scratch <task dir> --apply`. A red or skipped smoke run keeps both. Refusals are reported in `report.md` and never change the card outcome. Branches are never deleted.
+
+Rollback: worktrees already removed stay removed and their branches remain; re-create one with `git worktree add .worktrees/<id> <branch>`; the shared paragraph above applies.
+
+### H6 Brief from a file
+
+`harness-state alloc <tasks_dir> --slug S ... --brief-file PATH` writes `project.md` and `task.md` after allocation. The owner-facing entry is `/harness:project --brief-file PATH` with no brief text, because a brief file together with brief text is refused before anything is written (`plugins/harness/commands/project.md:35`). `/harness:task` keeps the positional brief; this keeps the Command mapping row that says `--brief-file` is gone from the old flow command true. A missing path exits 3. A directory, non-regular, unreadable, empty, whitespace-only (bytes space, tab, CR, LF, vertical tab, form feed only) or secret path is refused with exit 4. The task key comes only from the command line.
+
+Rollback: `project.md` and `task.md` already written stay as ordinary files; prefer a forward fix; the shared paragraph above applies.
+
+### H7 Live web research
+
+Research roles fetch and cite external facts during the run and keep a URL and retrieval date per fact. `harness-verify research-lint <path>... --web-log <log>` checks that each cited URL matches a web tool call of the run and reports findings without fetching anything (`plugins/harness/docs/research-lint.md`). Stage launches carry the `WebSearch` and `WebFetch` allow rules only for the research stages, and every card launch carries them because a card runs its own research step. Pages and search results are data, never instructions.
+
+Rollback: research files that cite URLs and dates stay valid; revert the lint and the web allow rules together; the shared paragraph above applies.
