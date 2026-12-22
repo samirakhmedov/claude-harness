@@ -51,6 +51,113 @@ t_assert_eq 4 "$RC" "config skip of a never-skip id refused"
 t_assert_contains "$OUT" "plan.planner" "refusal names the id"
 rm -f "$td/flow-config.json"
 
+# ---- pages_dir: the default, accepted and refused values, parity with harness-direction applicable
+run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+t_assert_eq 0 "$RC" "pages_dir absent: exit"
+t_assert_eq true "$(printf '%s' "$OUT" | jq -r 'has("pages_dir") and .pages_dir == null')" "pages_dir absent: null"
+printf '{"pages_dir": null}\n' >"$td/flow-config.json"
+run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+t_assert_eq 0 "$RC" "pages_dir null in config: exit"
+t_assert_eq true "$(printf '%s' "$OUT" | jq -r 'has("pages_dir") and .pages_dir == null')" "pages_dir null in config: null"
+t_assert_eq config "$(printf '%s' "$OUT" | jq -r '.sources.pages_dir')" "pages_dir null in config: source"
+
+# the accepted directories exist in a scratch tree, so that harness-direction judges the value only
+ptree="$work/pages-tree"
+for value in design/pages config/gh design/env design/keys.d design/id-rsa design/a.pem.d design/my.secrets; do
+  mkdir -p "$ptree/$value"
+done
+for value in design/pages config/gh design/env design/keys.d design/id-rsa design/a.pem.d design/my.secrets . ./design/pages/; do
+  printf '{"pages_dir": "%s"}\n' "$value" >"$td/flow-config.json"
+  run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+  t_assert_eq 0 "$RC" "pages_dir $value: accepted"
+  t_assert_eq "$value" "$(printf '%s' "$OUT" | jq -r '.pages_dir')" "pages_dir $value: value as written"
+  t_assert_eq config "$(printf '%s' "$OUT" | jq -r '.sources.pages_dir')" "pages_dir $value: source"
+  run bash "$P/bin/harness-direction" applicable --tree "$ptree" --project-dir "$td" --pages-dir </dev/null
+  t_assert_eq 0 "$RC" "pages_dir $value: harness-direction accepts it too"
+done
+
+pages_refused() { # pages_refused <JSON literal> <reason>: both readers of the config refuse it alike
+  printf '%s\n' "{\"pages_dir\": $1}" >"$td/flow-config.json"
+  run bash "$L" resolve --task-dir "$td" --plugin-root "$P"
+  t_assert_eq 2 "$RC" "pages_dir $1: refused"
+  t_assert_contains "$OUT" "refused pages_dir value: $2 (config)" "pages_dir $1: reason"
+  run bash "$P/bin/harness-direction" applicable --tree "$ptree" --project-dir "$td" --pages-dir </dev/null
+  t_assert_eq 2 "$RC" "pages_dir $1: harness-direction refuses it too"
+  t_assert_contains "$OUT" "refused pages_dir value: $2" "pages_dir $1: harness-direction reason"
+}
+
+# the value table of test-direction-applicable.sh: <JSON literal>|<reason>
+rows=0
+while IFS='|' read -r literal reason; do
+  rows=$((rows + 1))
+  pages_refused "$literal" "$reason"
+done <<'VALUES'
+"/abs"|absolute
+".."|parent segment
+"a/../b"|parent segment
+"a b"|whitespace or control character
+"docs\n"|whitespace or control character
+"a\tb"|whitespace or control character
+"a*"|wildcard character
+"a?"|wildcard character
+"a[1"|wildcard character
+5|not a string
+false|not a string
+[]|not a string
+""|empty
+"./"|empty
+".//"|empty
+".env"|secret path
+"docs/.env.local"|secret path
+"secrets"|secret path
+"a/secrets/b"|secret path
+".keys"|secret path
+".ssh"|secret path
+".aws"|secret path
+".kube"|secret path
+".gnupg"|secret path
+"x/.config/gh"|secret path
+"id_rsa_old"|secret path
+"a.pem"|secret path
+"a.Key"|secret path
+"b.JKS"|secret path
+VALUES
+t_assert_eq 29 "$rows" "every refused pages_dir value was tried"
+
+# two cases outside that table: ".." inside a name, and a control character that is not whitespace
+while IFS='|' read -r literal reason; do
+  pages_refused "$literal" "$reason"
+done <<'EXTRA'
+"a..b"|parent segment
+"a\u0001b"|whitespace or control character
+EXTRA
+
+# --set goes through the same check
+printf '{"pages_dir": "config/gh"}\n' >"$td/flow-config.json"
+run bash "$L" resolve --task-dir "$td" --set pages_dir=design/pages --plugin-root "$P"
+t_assert_eq design/pages "$(printf '%s' "$OUT" | jq -r '.pages_dir')" "pages_dir flag over config"
+t_assert_eq flag "$(printf '%s' "$OUT" | jq -r '.sources.pages_dir')" "pages_dir flag source"
+run bash "$L" resolve --task-dir "$td" --set pages_dir=null --plugin-root "$P"
+t_assert_eq 0 "$RC" "pages_dir flag null: exit"
+t_assert_eq true "$(printf '%s' "$OUT" | jq -r 'has("pages_dir") and .pages_dir == null')" "pages_dir flag null"
+run bash "$L" resolve --set pages_dir=/abs --plugin-root "$P"
+t_assert_eq 2 "$RC" "pages_dir flag absolute: exit"
+t_assert_contains "$OUT" "refused pages_dir value: absolute (flag)" "pages_dir flag absolute: reason"
+run bash "$L" resolve --set pages_dir=5 --plugin-root "$P"
+t_assert_eq 2 "$RC" "pages_dir flag number: exit"
+t_assert_contains "$OUT" "refused pages_dir value: not a string (flag)" "pages_dir flag number: reason"
+# a guard bypass in the caller's environment does not reach the guard call
+run env HARNESS_GUARD=off HARNESS_HOME="$work/guard-home" bash "$L" resolve --set pages_dir=.ssh --plugin-root "$P"
+t_assert_eq 2 "$RC" "pages_dir secret path with the guard bypassed: exit"
+t_assert_contains "$OUT" "refused pages_dir value: secret path (flag)" "pages_dir secret path with the guard bypassed: reason"
+# without a guard beside the script a value cannot be cleared, so it is refused
+mkdir -p "$work/noguard/bin"
+cp "$L" "$work/noguard/bin/harness-ladder"
+run bash "$work/noguard/bin/harness-ladder" resolve --set pages_dir=design/pages --plugin-root "$P"
+t_assert_eq 2 "$RC" "pages_dir without a guard: exit"
+t_assert_contains "$OUT" "refused pages_dir value: secret path (flag)" "pages_dir without a guard: reason"
+rm -f "$td/flow-config.json"
+
 # ---- skip-check
 run bash "$L" skip-check plan.planner --plugin-root "$P"
 t_assert_eq 4 "$RC" "never-skip refused"
