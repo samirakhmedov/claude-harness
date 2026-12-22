@@ -41,6 +41,11 @@
       "allowWrite": [
         "./"
       ],
+      "allowRead": [
+        "~/.local/bin",
+        "~/.local/share/claude",
+        "~/.nvm/versions"
+      ],
       "denyRead": [
         "**/.env",
         "./.env",
