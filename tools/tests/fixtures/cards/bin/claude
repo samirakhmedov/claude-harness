@@ -283,7 +283,14 @@ if [ "$hang" = yes ]; then
   pids="$root/pids"
   mkdir -p "$pids"
   if [ "$trapterm" = yes ]; then trap '' TERM; fi
-  printf 'pid=%s pgid=%s\n' "$$" "$(ps -o pgid= -p "$$" | tr -d ' ')" >"$pids/$id.leader"
+  # sourced here, not at the top: the stub also runs through a symlink, where this relative path is wrong
+  # shellcheck source=plugins/harness/lib/portable.sh
+  # shellcheck disable=SC1091
+  . "${BASH_SOURCE[0]%/*}/../../../../../plugins/harness/lib/portable.sh"
+  # a failed listing leaves the pgid empty, which fails the numeric assertion of the test
+  rows="$(h_proc list)" || rows=""
+  pgid="$(printf '%s\n' "$rows" | awk -v p="$$" '$1 == p { print $3 }')"
+  printf 'pid=%s pgid=%s\n' "$$" "$pgid" >"$pids/$id.leader"
   if [ "$child" = yes ]; then
     /bin/sleep 60 &
     printf '%s\n' "$!" >"$pids/$id.child"

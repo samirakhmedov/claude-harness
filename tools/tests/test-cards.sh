@@ -13,6 +13,9 @@ root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
 # shellcheck disable=SC1091
 . "$here/lib.sh"
+# shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
+. "$root/plugins/harness/lib/portable.sh"
 
 FX="$here/fixtures/cards"
 PLUG="$root/plugins/harness"
@@ -730,23 +733,36 @@ poll_file() {
   done
   return 1
 }
-# group_live <pgid>: prints the pids of live (not zombie) members of the group.
+# group_live <pgid>: prints the pids of live (not zombie) members of the group. A failed listing or an empty
+# id returns 1.
 group_live() {
-  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+  local rows
+  case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac
+  rows="$(h_proc list)" || return 1
+  printf '%s\n' "$rows" | awk -v g="$1" '$3 == g && $4 !~ /^Z/ { print $1 }'
 }
 # poll_group_gone <pgid>: bounded poll, 25 x 0.2 s, succeeds once no live member is left.
+# A failed listing fails at once: it is never read as an empty group.
 poll_group_gone() {
-  local n=0
+  local n=0 live
   while [ "$n" -lt 25 ]; do
-    if [ -z "$(group_live "$1")" ]; then return 0; fi
+    live="$(group_live "$1")" || return 1
+    if [ -z "$live" ]; then return 0; fi
     /bin/sleep 0.2
     n=$((n + 1))
   done
   return 1
 }
-# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process; an empty pid is not live. A failed
+# listing is a failed assertion and counts as live, so the cleanup still kills.
 pid_live() {
-  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+  local rows
+  if [ -z "${1:-}" ]; then return 1; fi
+  if ! rows="$(h_proc list)"; then
+    t__fail "pid_live: process listing failed"
+    return 0
+  fi
+  printf '%s\n' "$rows" | awk -v p="$1" '$1 == p && $4 !~ /^Z/ { f = 1 } END { exit !f }'
 }
 # reap_pid <pid>: TERM, bounded wait, KILL; does nothing for an empty argument; always by pid.
 reap_pid() {
@@ -761,17 +777,23 @@ reap_pid() {
   kill -KILL "$1" 2>/dev/null || true
   return 0
 }
+# own_pgid: prints the process group of this test runner; prints nothing when the listing fails.
+own_pgid() {
+  local rows
+  rows="$(h_proc list)" || return 0
+  printf '%s\n' "$rows" | awk -v p="$$" '$1 == p { print $3 }'
+}
 # reap_group <pid> <pgid> [<child>]: the only group-wide kill of this file. It is sent only when the group
-# id is numeric, equals the card pid and differs from the group of this test runner (after a regression
-# to a bare exec the card shares the runner's group, and a group kill would end the runner); in every
-# other case the processes are killed by pid.
+# id is numeric, equals the card pid and differs from the group of this test runner, which must have been
+# read (after a regression to a bare exec the card shares the runner's group, and a group kill would end
+# the runner); in every other case (a failed listing included) the processes are killed by pid.
 reap_group() {
   local own
-  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  own="$(own_pgid)"
   case "${2:-}" in
     '' | *[!0-9]*) ;;
     *)
-      if [ "$2" = "${1:-}" ] && [ "$2" != "$own" ]; then
+      if [ "$2" = "${1:-}" ] && [ -n "$own" ] && [ "$2" != "$own" ]; then
         kill -KILL -- "-$2" 2>/dev/null || true
         return 0
       fi
