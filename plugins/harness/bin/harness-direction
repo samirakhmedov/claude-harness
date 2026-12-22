@@ -36,6 +36,32 @@ set -euo pipefail
 #   Nothing is written before the module has checked its input.
 #   Environment exported to modules:
 #     HARNESS_DIRECTION_SELF_ROOT   plugin root
+#
+# `applicable` (bash, jq and git):
+#   Prints `yes` when the pages directory of --tree holds a page with `approval: approved`, or held one at the merge
+#   base of HEAD and the main branch (at HEAD for a --task-dir whose state.json has isolation in-place); else `no`.
+#   A tree without a git checkout, a commit, a main branch or a common ancestor has no base: the tree alone decides.
+#   One flag replaces that answer; it looks at the tree and HEAD only, and prints nothing when there is nothing to list:
+#     --pages-dir     the pages directory relative to the tree (default docs/direction, also when absent).
+#     --drafts        the aspect id of each draft page, one per line, in C-locale order.
+#     --uncommitted   the tree-relative path of each approved page that differs from its HEAD copy or has none.
+#   Exit 0 for every answer; 1 with a DEFERRED line when a needed jq or git is absent; 2 for refused input and for
+#   a read or git failure, which is never answered with `no`, with nothing on stdout.
+#   Environment read:
+#     HARNESS_BOARD_DIR     board that holds cards/<TASK_ID>.md (default <root>/board).
+#     HARNESS_MAIN_BRANCH   tried before main and master.
+#
+# Lookup functions of this entry, so that modules never resolve these a second time.
+# Return codes: 0 ok, 1 a needed tool is absent, 2 refused or unreadable input (the cause is on stderr).
+#   direction_tree_path <dir>
+#       prints the physical absolute path of a directory; returns 0 or 2.
+#   direction_project_dir <--task-dir|--project-dir> <dir>
+#       prints the project directory, or nothing when there is no project; returns 0, 1 or 2.
+#   direction_pages_dir <tree> <project dir or empty>
+#       prints the validated pages directory relative to the tree; returns 0, 1 or 2.
+#   direction_head_value <key>   (text on stdin)
+#       prints the front matter value of the key, an empty line when the head has no such key; returns 0,
+#       or 1 when the text has no head.
 
 export LC_ALL=C TZ=UTC
 
@@ -75,9 +101,570 @@ direction_bad_usage() {
   exit 2
 }
 
-direction_applicable() {
-  echo "harness-direction: applicable is not built yet" >&2
+# direction_tool_absent <tool> <original args...>: DEFERRED line on stdout, exit 1. Never call it inside $( ).
+direction_tool_absent() {
+  local tool="$1"
+  shift
+  printf 'DEFERRED (tool-absent:%s): harness-direction' "$tool"
+  printf ' %q' "$@"
+  printf '\n'
+  exit 1
+}
+
+# direction_git_failed <tree>: a git error is never read as "no commit" or "no page". Never call it inside $( ).
+direction_git_failed() {
+  echo "harness-direction: git failed in $1" >&2
+  exit 2
+}
+
+# direction_tree_path <dir>: the physical absolute path, or return 2.
+direction_tree_path() {
+  local dir="$1" path
+  # A relative value gets ./ so that CDPATH cannot choose another directory.
+  case "$dir" in
+    /*) ;;
+    *) dir="./$dir" ;;
+  esac
+  if [ ! -d "$dir" ] || ! path="$(cd -P "$dir" >/dev/null && pwd -P)"; then
+    echo "harness-direction: not a directory: $1" >&2
+    return 2
+  fi
+  printf '%s\n' "$path"
+}
+
+# direction_head_value <key>: the value of the last "<key>:" line of the head on stdin; return 1 without a head.
+# It stops at the closing line, so the input is a file or a here-string: a pipe writer could die of SIGPIPE.
+direction_head_value() {
+  local key="$1" line plain value="" open=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    plain="${line#"${line%%[![:blank:]]*}"}"
+    plain="${plain%"${plain##*[![:blank:]]}"}"
+    if [ "$open" -eq 0 ]; then
+      [ "$plain" = --- ] || return 1
+      open=1
+    elif [ "$plain" = --- ]; then
+      printf '%s\n' "$value"
+      return 0
+    else
+      case "$line" in
+        "$key:"*)
+          value="${line#"$key:"}"
+          value="${value#"${value%%[![:blank:]]*}"}"
+          value="${value%"${value##*[![:blank:]]}"}"
+          ;;
+      esac
+    fi
+  done
   return 1
+}
+
+# direction_unreachable <dir>: 0 when the directory cannot be entered for another reason than its absence, so that
+# a test of anything below it would read as "absent". The kernel checks search permission on every segment and
+# through links; LC_ALL=C fixes the two messages that mean absence.
+direction_unreachable() {
+  local dir="$1" why
+  case "$dir" in
+    /*) ;;
+    *) dir="./$dir" ;;
+  esac
+  ! why="$(cd -P "$dir" 2>&1)" || return 1
+  case "$why" in
+    *": No such file or directory" | *": Not a directory") return 1 ;;
+  esac
+  return 0
+}
+
+# direction_present <path>: 0 when the path exists, or its directory lists the name although it cannot be examined
+# (an access list can deny that). Such a name is then refused by its reader instead of being taken for absent.
+direction_present() {
+  local path="$1" entry
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    return 0
+  fi
+  # The pattern is the name with its last character open, so that it also lists a hidden name.
+  for entry in "${path%?}"?; do
+    [ "$entry" != "$path" ] || return 0
+  done
+  return 1
+}
+
+# direction_secret_path <value>: 0 for a path that hard rule 1 forbids to read; the rule of harness-guard.
+# Parameter expansion instead of an array, so that a newline in a file name cannot cut the path short.
+direction_secret_path() {
+  local rest="$1/" seg last=""
+  while [ -n "$rest" ]; do
+    seg="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$seg" in
+      "" | . | ..) continue ;;
+      .env* | id_rsa* | secrets | .keys | .ssh | .aws | .kube | .gnupg) return 0 ;;
+      gh) [ "$last" != .config ] || return 0 ;;
+    esac
+    last="$seg"
+  done
+  case "$last" in
+    *.[pP][eE][mM] | *.[kK][eE][yY] | *.[jJ][kK][sS]) return 0 ;;
+  esac
+  return 1
+}
+
+# direction_object_file <file>: 0 when the file holds exactly one JSON object; an empty file must not read as
+# a file without the wanted key.
+direction_object_file() {
+  local file="$1"
+  if ! h_have jq; then
+    echo "harness-direction: jq is required" >&2
+    return 1
+  fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ] ||
+    ! jq -s -e 'length==1 and (.[0]|type)=="object"' "$file" >/dev/null 2>&1; then
+    echo "harness-direction: not one JSON object: $file" >&2
+    return 2
+  fi
+}
+
+# direction_project_dir <--task-dir|--project-dir> <dir>: the project directory, or nothing.
+direction_project_dir() {
+  local kind="$1" dir="$2" task id parent root board card value line heading=0 profile
+  local id_re='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
+  task="$(direction_tree_path "$dir")" || return 2
+  if [ "$kind" = --project-dir ]; then
+    printf '%s\n' "$task"
+    return 0
+  fi
+  id="${task##*/}"
+  parent="${task%/*}"
+  if [ "${parent##*/}" != .tasks ] || ! [[ $id =~ $id_re ]]; then
+    echo "harness-direction: not a task directory (<root>/.tasks/<TASK_ID>): $task" >&2
+    return 2
+  fi
+  root="${parent%/*}"
+  board="${HARNESS_BOARD_DIR:-}"
+  [ -n "$board" ] || board="$root/board"
+  card="$board/cards/$id.md"
+  if direction_unreachable "$board/cards"; then
+    echo "harness-direction: unreadable board directory: $board/cards" >&2
+    return 2
+  fi
+  if direction_present "$card"; then
+    if [ ! -f "$card" ] || [ ! -r "$card" ] || ! value="$(direction_head_value project <"$card")"; then
+      echo "harness-direction: card file has no head: $card" >&2
+      return 2
+    fi
+    if [ -n "$value" ]; then
+      if ! [[ $value =~ $id_re ]]; then
+        echo "harness-direction: card of $id names an invalid project" >&2
+        return 2
+      fi
+      printf '%s\n' "$root/.tasks/$value"
+      return 0
+    fi
+  elif direction_present "$task/task.md"; then
+    if [ ! -f "$task/task.md" ] || [ ! -r "$task/task.md" ]; then
+      echo "harness-direction: unreadable task brief: $task/task.md" >&2
+      return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "${line%$'\r'}" = "## Project context" ]; then
+        heading=1
+        break
+      fi
+    done <"$task/task.md" || return 2
+    # A task of a project without its card file would silently fall back to the default pages directory.
+    if [ "$heading" -eq 1 ]; then
+      echo "harness-direction: card file of $id not found in $board/cards; set HARNESS_BOARD_DIR" >&2
+      return 2
+    fi
+  fi
+  if direction_present "$task/flow-config.json"; then
+    direction_object_file "$task/flow-config.json" || return $?
+    profile="$(jq -r 'if .profile == "project" then "project" else "other" end' "$task/flow-config.json")" || return 2
+    [ "$profile" != project ] || printf '%s\n' "$task"
+  fi
+  return 0
+}
+
+# direction_pages_dir <tree> <project dir or empty>: the validated pages directory relative to the tree.
+direction_pages_dir() {
+  local tree="$1" project="${2:-}" pages=docs/direction config result reason="" configured=0
+  config="$project/flow-config.json"
+  if [ -n "$project" ] && direction_unreachable "$project"; then
+    echo "harness-direction: unreadable project directory: $project" >&2
+    return 2
+  fi
+  if [ -n "$project" ] && direction_present "$config"; then
+    direction_object_file "$config" || return $?
+    # The value is tested inside jq: $( ) would drop a trailing newline before the shell could see it.
+    result="$(jq -r 'if .pages_dir == null then "default" else (.pages_dir
+      | if type != "string" then "not a string"
+        elif . == "" then "empty"
+        elif startswith("/") then "absolute"
+        elif contains("..") then "parent segment"
+        elif test("[[:space:][:cntrl:]]") then "whitespace or control character"
+        elif test("[*?\\[]") then "wildcard character"
+        else "ok:" + . end) end' "$config")" || return 2
+    case "$result" in
+      default) ;;
+      ok:*)
+        configured=1
+        pages="${result#ok:}"
+        if direction_secret_path "$pages"; then
+          reason="secret path"
+        else
+          # The value cannot start with a slash, so a leading one is left over from a dropped ./
+          while :; do
+            case "$pages" in
+              ./*) pages="${pages#./}" ;;
+              /*) pages="${pages#/}" ;;
+              */) pages="${pages%/}" ;;
+              *) break ;;
+            esac
+          done
+          [ -n "$pages" ] || reason=empty
+        fi
+        ;;
+      *) reason="$result" ;;
+    esac
+    if [ -n "$reason" ]; then
+      echo "harness-direction: refused pages_dir value: $reason" >&2
+      return 2
+    fi
+  fi
+  # Before any existence test: pages that cannot be reached are not absent.
+  if direction_unreachable "$tree/$pages"; then
+    echo "harness-direction: unreadable pages directory: $pages" >&2
+    return 2
+  fi
+  if [ "$configured" -eq 1 ] && [ ! -d "$tree/$pages" ]; then
+    echo "harness-direction: pages directory not found in the tree: $pages" >&2
+    return 2
+  fi
+  printf '%s\n' "$pages"
+}
+
+# direction_has_git <tree>: prints the nearest directory, the tree or above it, that has a .git entry; returns 1
+# when none has one. It tells "not a checkout" without calling git.
+direction_has_git() {
+  local dir="$1"
+  while :; do
+    if direction_present "$dir/.git"; then
+      printf '%s\n' "${dir:-/}"
+      return 0
+    fi
+    case "$dir" in
+      */*) dir="${dir%/*}" ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# direction_scan_pages <tree> <pages dir>: "approved <path>" or "draft <path>" per page of the tree.
+direction_scan_pages() {
+  local tree="$1" pages="$2" file rel value
+  [ -d "$tree/$pages" ] || return 0
+  if [ ! -r "$tree/$pages" ] || [ ! -x "$tree/$pages" ]; then
+    echo "harness-direction: unreadable pages directory: $pages" >&2
+    return 2
+  fi
+  for file in "$tree/$pages"/*.md; do
+    rel="$pages/${file##*/}"
+    # Before -f: a dangling link fails -f and would be skipped instead of refused.
+    if [ -L "$file" ]; then
+      echo "harness-direction: page is a symbolic link: $rel" >&2
+      return 2
+    fi
+    # Skipped: the unmatched pattern and entries of another kind. A listed name that cannot be examined is not.
+    if [ ! -f "$file" ]; then
+      if [ ! -e "$file" ] && direction_present "$file"; then
+        echo "harness-direction: unreadable page: $rel" >&2
+        return 2
+      fi
+      continue
+    fi
+    if direction_secret_path "$rel"; then
+      echo "harness-direction: page is a secret path: $rel" >&2
+      return 2
+    fi
+    # A failed redirection fails the group, so it is never taken for a page without a head (status 1 inside it).
+    if [ ! -r "$file" ] || ! value="$({ direction_head_value approval || [ $? -eq 1 ]; } <"$file")"; then
+      echo "harness-direction: unreadable page: $rel" >&2
+      return 2
+    fi
+    case "$value" in
+      approved | draft) printf '%s %s\n' "$value" "$rel" ;;
+    esac
+  done
+}
+
+# direction_md_blobs: from `git ls-tree -z` records, one line per page: the blob sha, `link` or `secret`.
+# It reads to the end, so that git cannot die of SIGPIPE.
+direction_md_blobs() {
+  local record meta name
+  while IFS= read -r -d '' record; do
+    meta="${record%%$'\t'*}"
+    name="${record#*$'\t'}"
+    name="${name##*/}"
+    case "$name" in
+      .*) continue ;;
+      *.md) ;;
+      *) continue ;;
+    esac
+    case "${meta%% *}" in
+      100644 | 100755)
+        if direction_secret_path "$name"; then
+          echo secret
+        else
+          printf '%s\n' "${meta##* }"
+        fi
+        ;;
+      120000) echo link ;;
+    esac
+  done
+  return 0
+}
+
+# direction_base_approved <tree> <pages dir> <revision>: `yes` when a page at the revision is approved.
+direction_base_approved() {
+  local tree="$1" pages="$2" rev="$3" list rest sha text value found=""
+  if ! list="$(git -C "$tree" ls-tree -z "$rev" -- "./$pages/" | direction_md_blobs)"; then
+    echo "harness-direction: git failed in $tree" >&2
+    return 2
+  fi
+  case $'\n'"$list"$'\n' in
+    *$'\nlink\n'*)
+      echo "harness-direction: page is a symbolic link at the merge base: $pages" >&2
+      return 2
+      ;;
+    *$'\nsecret\n'*)
+      echo "harness-direction: page is a secret path at the merge base: $pages" >&2
+      return 2
+      ;;
+  esac
+  rest="$list"
+  while [ -n "$rest" ]; do
+    sha="${rest%%$'\n'*}"
+    rest="${rest#"$sha"}"
+    rest="${rest#$'\n'}"
+    if ! text="$(git -C "$tree" cat-file blob "$sha")" ||
+      ! value="$({ direction_head_value approval || [ $? -eq 1 ]; } <<<"$text")"; then
+      echo "harness-direction: git failed in $tree" >&2
+      return 2
+    fi
+    [ "$value" != approved ] || found=yes
+  done
+  [ -z "$found" ] || printf '%s\n' "$found"
+}
+
+# direction_ref_damaged <tree> <ref>: asked when git reports the ref as missing; 0 when that cannot be trusted
+# because its loose ref file exists, its directory cannot be searched or git cannot name the file.
+direction_ref_damaged() {
+  local tree="$1" ref="$2" file
+  file="$(git -C "$tree" rev-parse --git-path "$ref")" || return 0
+  case "$file" in
+    /*) ;;
+    *) file="$tree/$file" ;;
+  esac
+  # -f, not -e: the path of a branch name is a directory when other branches lie below it.
+  [ -f "$file" ] || [ -L "$file" ] || direction_unreachable "${file%/*}"
+}
+
+# direction_applicable applicable <args...>: see the header. A plain call, so errexit is on in this body.
+direction_applicable() {
+  local orig tree="" task="" project_arg="" flag="" kind dir rc project pages scan
+  local rest line rel list="" task_path isolation branch main="" base found head_sha tree_sha repo top ref
+  orig=("$@")
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tree | --task-dir | --project-dir)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          direction_bad_usage "$1 needs a directory"
+        fi
+        case "$1" in
+          --tree)
+            [ -z "$tree" ] || direction_bad_usage "repeated option: $1"
+            tree="$2"
+            ;;
+          --task-dir)
+            [ -z "$task" ] || direction_bad_usage "repeated option: $1"
+            task="$2"
+            ;;
+          --project-dir)
+            [ -z "$project_arg" ] || direction_bad_usage "repeated option: $1"
+            project_arg="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      --drafts | --uncommitted | --pages-dir)
+        [ -z "$flag" ] || direction_bad_usage "only one of --drafts, --uncommitted, --pages-dir, and only once"
+        flag="$1"
+        shift
+        ;;
+      *) direction_bad_usage "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$tree" ] || direction_bad_usage "--tree is required"
+  if [ -n "$task" ] && [ -z "$project_arg" ]; then
+    kind=--task-dir
+    dir="$task"
+  elif [ -z "$task" ] && [ -n "$project_arg" ]; then
+    kind=--project-dir
+    dir="$project_arg"
+  else
+    direction_bad_usage "exactly one of --task-dir and --project-dir is required"
+  fi
+
+  rc=0
+  tree="$(direction_tree_path "$tree")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || exit "$rc"
+  rc=0
+  project="$(direction_project_dir "$kind" "$dir")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || exit "$rc"
+  rc=0
+  pages="$(direction_pages_dir "$tree" "$project")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || exit "$rc"
+
+  if [ "$flag" = --pages-dir ]; then
+    printf '%s\n' "$pages"
+    return 0
+  fi
+
+  scan="$(direction_scan_pages "$tree" "$pages")" || exit 2
+
+  if [ "$flag" = --drafts ] || [ "$flag" = --uncommitted ]; then
+    # The pages the flag lists: ids for drafts, paths for approved pages.
+    rest="$scan"
+    while [ -n "$rest" ]; do
+      line="${rest%%$'\n'*}"
+      rest="${rest#"$line"}"
+      rest="${rest#$'\n'}"
+      if [ "$flag" = --drafts ] && [ "${line%% *}" = draft ]; then
+        rel="${line##*/}"
+        list="$list${rel%.md}"$'\n'
+      elif [ "$flag" = --uncommitted ] && [ "${line%% *}" = approved ]; then
+        list="$list${line#approved }"$'\n'
+      fi
+    done
+    [ -n "$list" ] || return 0
+    if [ "$flag" = --drafts ]; then
+      # Ids are sorted, not file names: `aa` comes before `aa-bb`.
+      printf '%s' "$list" | sort
+      return 0
+    fi
+    if ! repo="$(direction_has_git "$tree")"; then
+      printf '%s' "$list"
+      return 0
+    fi
+  else
+    case $'\n'"$scan" in
+      *$'\napproved '*)
+        echo yes
+        return 0
+        ;;
+    esac
+    if ! repo="$(direction_has_git "$tree")"; then
+      echo no
+      return 0
+    fi
+  fi
+
+  h_have git || direction_tool_absent git "${orig[@]}"
+  top="$(git -C "$tree" rev-parse --show-toplevel)" || direction_git_failed "$tree"
+  # git passes over a .git it cannot use and answers from an enclosing repository, which may hold no page.
+  [ "$top" -ef "$repo" ] || direction_git_failed "$tree"
+  rc=0
+  git -C "$tree" rev-parse --verify -q HEAD >/dev/null || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    # Exit 1 means "no commit" only for an unborn branch; a damaged or unreadable ref gives it too.
+    ref="$(git -C "$tree" symbolic-ref -q HEAD)" || direction_git_failed "$tree"
+    if direction_ref_damaged "$tree" "$ref"; then
+      direction_git_failed "$tree"
+    fi
+    # No commit: no page has a HEAD copy, and there is no merge base.
+    if [ "$flag" = --uncommitted ]; then
+      printf '%s' "$list"
+    else
+      echo no
+    fi
+    return 0
+  fi
+  [ "$rc" -eq 0 ] || direction_git_failed "$tree"
+
+  if [ "$flag" = --uncommitted ]; then
+    # Collected first: a later git failure must leave stdout empty.
+    rest="$list"
+    list=""
+    while [ -n "$rest" ]; do
+      rel="${rest%%$'\n'*}"
+      rest="${rest#"$rel"}"
+      rest="${rest#$'\n'}"
+      rc=0
+      head_sha="$(git -C "$tree" rev-parse --verify -q "HEAD:./$rel")" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        # hash-object applies the same input filters as a commit and writes nothing here.
+        tree_sha="$(git -C "$tree" hash-object -- "$rel")" || direction_git_failed "$tree"
+        [ "$head_sha" != "$tree_sha" ] || continue
+      elif [ "$rc" -ne 1 ]; then
+        direction_git_failed "$tree"
+      fi
+      list="$list$rel"$'\n'
+    done
+    printf '%s' "$list"
+    return 0
+  fi
+
+  base=""
+  if [ "$kind" = --task-dir ]; then
+    task_path="$(direction_tree_path "$task")" || exit 2
+    if direction_present "$task_path/state.json"; then
+      rc=0
+      direction_object_file "$task_path/state.json" || rc=$?
+      [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+      [ "$rc" -eq 0 ] || exit "$rc"
+      isolation="$(jq -r 'if .isolation == "in-place" then "in-place" else "other" end' "$task_path/state.json")" ||
+        exit 2
+      [ "$isolation" != in-place ] || base=HEAD
+    fi
+  fi
+  if [ -z "$base" ]; then
+    # The choice of harness-merge, which cannot be sourced.
+    for branch in "${HARNESS_MAIN_BRANCH:-}" main master; do
+      [ -n "$branch" ] || continue
+      rc=0
+      git -C "$tree" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        main="$branch"
+        break
+      fi
+      [ "$rc" -eq 1 ] || direction_git_failed "$tree"
+      if direction_ref_damaged "$tree" "refs/heads/$branch"; then
+        direction_git_failed "$tree"
+      fi
+    done
+    if [ -z "$main" ]; then
+      echo no
+      return 0
+    fi
+    rc=0
+    base="$(git -C "$tree" merge-base HEAD "refs/heads/$main")" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+      echo no
+      return 0
+    fi
+    [ "$rc" -eq 0 ] || direction_git_failed "$tree"
+  fi
+
+  found="$(direction_base_approved "$tree" "$pages" "$base")" || exit 2
+  if [ "$found" = yes ]; then
+    echo yes
+  else
+    echo no
+  fi
 }
 
 # 1. arguments (no tool probe and no file check); only the subcommand words are read here
