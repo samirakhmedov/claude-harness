@@ -236,6 +236,43 @@ t_assert_contains "$(cat "$TD1/execution/shadow/report.md")" "READY FOR CUTOVER:
 t_assert_contains "$OUT" "PASS V11-offline" "offline labels printed"
 t_assert_contains "$OUT" "PASS light-profile-closes" "light profile closes in the fixture"
 t_assert_contains "$OUT" "PASS ledger-audit-cumulative-12" "cumulative audit reaches back to research"
+t_assert_contains "$OUT" "PASS ledger-audit-build-preflight-12" "build preflight stops on a missing record"
+t_assert_contains "$OUT" "PASS D9-plan-in-spec-window" "plan inside the spec window"
+t_assert_contains "$OUT" "PASS D8-close-line" "release command spells the close order"
+t_assert_contains "$OUT" "PASS ladder-check:" "ladder check passes"
+t_assert_contains "$OUT" "PASS ladder-check-strict:" "strict ladder check passes"
+t_assert_eq "" "$(printf '%s\n' "$OUT" | grep '^FAIL ' || true)" "no offline line fails"
+t_assert_contains "$OUT" "PASS conformance-loopback:" "loopback driver conformance"
+t_assert_contains "$OUT" "PASS conformance-web:" "web driver conformance"
+# android and ios conformance need a loopback listener for their serve check
+if t_can_bind; then
+  t_assert_contains "$OUT" "PASS conformance-android:" "android driver conformance"
+  t_assert_contains "$OUT" "PASS conformance-ios:" "ios driver conformance"
+else
+  t_assert_eq 1 "$(printf '%s\n' "$OUT" | grep -cxF -- 'DEFERRED (owner-consent): HARNESS_ANDROID_ASSUME_SERVER=1 bash plugins/harness-testing/bin/harness-driver-check plugins/harness-testing/drivers/android --stubs tools/tests/fixtures/drivers/android-stubs --expect-usable # conformance-android' || true)" "android conformance deferred exactly once"
+  t_assert_eq 1 "$(printf '%s\n' "$OUT" | grep -cxF -- 'DEFERRED (owner-consent): HARNESS_FAKE_UNAME_S=Darwin bash plugins/harness-testing/bin/harness-driver-check plugins/harness-testing/drivers/ios --stubs tools/tests/fixtures/drivers/ios-stubs --expect-usable # conformance-ios' || true)" "ios conformance deferred exactly once"
+  t_defer "android and ios driver conformance need a loopback listener" "HARNESS_TEST_ONLY=test-shadow-structure bash tools/tests/run.sh"
+fi
+# the deferral predicate on planted suite outputs: only a refused serve check alone may be deferred
+serve_helper="$work/serve_helper.sh"
+awk '/^serve_refused\(\) \{/{f=1} f{print} f && /^}/{exit}' "$S" >"$serve_helper"
+t_assert_eq yes "$([ -s "$serve_helper" ] && echo yes || echo no)" "serve refusal helper extracted"
+# shellcheck source=/dev/null
+refused() { ( . "$serve_helper"; if serve_refused "$1" "$2" "$3"; then echo yes; else echo no; fi ); }
+serve='not ok 24 - C6 serve prints one http:// or file:// URL'
+other='not ok 3 - C1 planted other check'
+nl=$'\n'
+only_serve="$serve$nl# fail 1"
+two_fail="$serve$nl$other$nl# fail 2"
+only_other="$other$nl# fail 1"
+t_assert_eq yes "$(refused 1 false "$only_serve")" "serve alone on a host that refuses a listener is deferred"
+t_assert_eq no "$(refused 1 true "$only_serve")" "serve alone is not deferred when a listener can be opened"
+t_assert_eq no "$(refused 1 "" "$only_serve")" "a missing record does not defer"
+t_assert_eq no "$(refused 1 null "$only_serve")" "an unprobed capability does not defer"
+t_assert_eq no "$(refused 1 false "$two_fail")" "a second failure is not deferred"
+t_assert_eq no "$(refused 1 false "$only_other")" "another failing check is not deferred"
+t_assert_eq no "$(refused 2 false "$only_serve")" "a crash or usage error is not deferred"
+t_assert_eq no "$(refused 1 false "$serve")" "a suite without a summary is not deferred"
 # zero model turns: only local plugin validation and version probes reached the fake claude
 turns=0
 while IFS= read -r l; do
