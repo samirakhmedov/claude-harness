@@ -703,13 +703,14 @@ wait_usage_limit() {
 
 # preflight_stage STAGE: harness-preflight of the stage, run before every launch; non-zero stops the driver.
 preflight_stage() {
-  local pf prc=0 msg
+  local pf prc=0 msg ensure=()
   case "$1" in
-    task) pf=prepare ;;
+    # the stage session is sandboxed and cannot create the worktree, so it is created here
+    task) pf=prepare; ensure=(--ensure-isolation) ;;
     build) pf=build ;;
     release) pf=release ;;
   esac
-  "$PBIN/harness-preflight" --stage "$pf" --task "$TASK_ID" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" \
+  "$PBIN/harness-preflight" --stage "$pf" --task "$TASK_ID" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" ${ensure[@]+"${ensure[@]}"} \
     >"$UD/preflight.stdout.txt" 2>"$UD/preflight.stderr.txt" </dev/null || prc=$?
   if [ "$prc" != 0 ]; then
     msg="$(head -n 1 "$UD/preflight.stderr.txt" 2>/dev/null || true)"

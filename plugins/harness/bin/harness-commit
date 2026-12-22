@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-commit: commits named files on the task branch, in the worktree of the task. In a card of the card loop
+# (HARNESS_CARD_GIT is set) the session is sandboxed and cannot write the index of a worktree, so the script hands the
+# request to the loop (bin/harness-card-git) and prints its answer; everywhere else it commits directly.
+#
+# Usage: harness-commit <task_dir> --message SUBJECT -- PATH...
+#
+# PATH is a file relative to the worktree, or an absolute path inside it; a deleted file is named the same way. The
+# subject is one line of at most 72 characters. Refused: a directory, more than 50 files, a secret file (.env*,
+# .keys/, *.pem, id_rsa*), a commit on main, master or release/*, and in a card a file that later sessions load
+# (.claude/settings.json, .claude/agents, .mcp.json and similar). After a refusal the named files are unstaged.
+# Hooks always run. Exit codes: 0 committed, 2 usage or a refusal, 4 git or a hook refused, 5 the card loop did not
+# answer.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$here/../lib/portable.sh"
+# shellcheck source=plugins/harness/lib/card-git.sh
+. "$here/../lib/card-git.sh"
+
+die() {
+  echo "harness-commit: $*" >&2
+  exit "${CODE:-2}"
+}
+USAGE="usage: harness-commit <task_dir> --message SUBJECT -- PATH..."
+
+TASK_DIR="" MSG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) echo "$USAGE"; exit 0 ;;
+    -m | --message) [ $# -ge 2 ] || die "$1 needs a value"; MSG="$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) die "unknown argument: $1 ($USAGE)" ;;
+    *) [ -z "$TASK_DIR" ] || die "name the files after -- ($USAGE)"; TASK_DIR="$1"; shift ;;
+  esac
+done
+[ -n "$TASK_DIR" ] && [ -n "$MSG" ] && [ $# -gt 0 ] || die "$USAGE"
+case "$MSG" in *$'\n'* | *$'\r'*) die "the subject must be one line" ;; esac
+[ "${#MSG}" -le 72 ] || die "the subject has ${#MSG} characters, the limit is 72"
+[ -d "$TASK_DIR" ] || die "not a directory: $TASK_DIR"
+TASK_DIR="$(cd "$TASK_DIR" && pwd -P)"
+TASK_ID="${TASK_DIR##*/}"
+
+if [ -n "${HARNESS_CARD_GIT:-}" ]; then
+  exec "$here/harness-card-git" request commit --task "$TASK_ID" --message "$MSG" -- "$@"
+fi
+
+sget() { "$here/harness-state" get "$TASK_DIR" "$1" 2>/dev/null || true; }
+[ "$(sget isolation)" = worktree ] || die "$TASK_ID has no worktree isolation"
+BRANCH="$(sget branch)"
+WT="$(sget worktree)"
+[ -n "$BRANCH" ] && [ -d "$WT" ] || die "state.json records no branch or no existing worktree"
+WT="$(h_realpath "$WT")"
+case "$BRANCH" in main | master | release/*) die "no commit on $BRANCH" ;; esac
+LINT=(lint --max 50)
+CG_GITDIR=""
+if cg_strict; then
+  cg_strict_check "$TASK_DIR" "$BRANCH" "$WT" || die "$CG_CAUSE"
+  LINT[${#LINT[@]}]=--card
+fi
+wt_git() {
+  if [ -n "$CG_GITDIR" ]; then
+    git --git-dir="$CG_GITDIR" --work-tree="$WT" -C "$WT" "$@"
+  else
+    git -C "$WT" "$@"
+  fi
+}
+cur="$(wt_git symbolic-ref --short -q HEAD || true)"
+[ "$cur" = "$BRANCH" ] || die "the worktree is on '${cur:-a detached head}', not on $BRANCH"
+
+FILES=()
+listed="$(mktemp "${TMPDIR:-/tmp}/harness-commit.XXXXXX")"
+trap 'rm -f "$listed"' EXIT
+"$here/harness-card-git" paths --worktree "$WT" -- "$@" >"$listed" || exit 2
+while IFS= read -r -d '' f; do FILES[${#FILES[@]}]="$f"; done <"$listed"
+
+unstage() { wt_git --literal-pathspecs reset -q -- "${FILES[@]}" >/dev/null 2>&1 || true; }
+if ! out="$(wt_git --literal-pathspecs add -- "${FILES[@]}" 2>&1)"; then
+  unstage
+  CODE=4 die "git add failed: $(cg_error_line "$out")"
+fi
+wt_git diff --cached --raw -z --no-renames >"$listed"
+if [ ! -s "$listed" ]; then die "the named files have no change to commit"; fi
+if ! "$here/harness-card-git" "${LINT[@]}" <"$listed"; then
+  unstage
+  die "nothing was committed"
+fi
+if ! out="$(wt_git commit -q -m "$MSG" 2>&1)"; then
+  unstage
+  printf '%s\n' "$out" >&2
+  CODE=4 die "git commit failed: $(cg_error_line "$out")"
+fi
+echo "committed $(wt_git rev-parse HEAD) on $BRANCH"

@@ -293,6 +293,8 @@ for st in task build release; do
 done
 PR="$(cd "$P" && pwd -P)"
 t_assert_contains "$(cat "$P/preflight.log")" "--stage prepare --task $TID --plugin-root $PLR --cwd $PR" "task stage runs the prepare preflight"
+t_assert_eq 1 "$(grep -c -- '--stage prepare .*--ensure-isolation' "$P/preflight.log")" "the driver creates the worktree before the task stage"
+t_assert_eq 1 "$(grep -c -- '--ensure-isolation' "$P/preflight.log")" "and only then"
 t_assert_contains "$(cat "$P/preflight.log")" "--stage build --task $TID" "build preflight"
 t_assert_contains "$(cat "$P/preflight.log")" "--stage release --task $TID" "release preflight"
 t_assert_eq sess-fixture-1 "$(jq -r '.session_id' "$UD/session.json")" "session id captured"
