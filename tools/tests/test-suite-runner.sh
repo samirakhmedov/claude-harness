@@ -4,6 +4,7 @@
 # and the printed lines against `harness-verify deferred-lint`. Runner cases run on copies of run.sh and lib.sh with
 # planted test files in scratch. The probes only ever reach stub `ps` and `python3` executables, so no case calls the
 # real ps or opens a socket. HOME and HARNESS_HOME are scratch.
+# Quarantine cases run on a scratch copy of the repository layout with a planted quarantine-<name>.sh.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -219,5 +220,144 @@ if command -v python3 >/dev/null 2>&1; then
 else
   t_defer "run harness-verify" "HARNESS_TEST_ONLY=test-suite-runner bash tools/tests/run.sh" python3
 fi
+
+# ---- a full run lists quarantine-<name>.sh, checks its header and never runs it
+# new_layout: prints a scratch directory that holds the runner, the library and portable.sh at their repository paths
+new_layout() {
+  local d
+  d="$(t_tmpdir)"
+  mkdir -p "$d/tools/tests" "$d/plugins/harness/lib"
+  cp "$here/run.sh" "$here/lib.sh" "$d/tools/tests/"
+  cp "$root/plugins/harness/lib/portable.sh" "$d/plugins/harness/lib/"
+  printf '%s\n' "$d"
+}
+
+# plant_quarantine <dir> <question> <first day> <milestone> <last day>: writes quarantine-q.sh, which leaves a marker
+# when it runs. An empty value omits its header line.
+plant_quarantine() {
+  {
+    printf '#!/usr/bin/env bash\n'
+    [ -z "$2" ] || printf '# quarantine-question: %s\n' "$2"
+    [ -z "$3" ] || printf '# quarantine-first-day: %s\n' "$3"
+    [ -z "$4" ] || printf '# quarantine-milestone: %s\n' "$4"
+    [ -z "$5" ] || printf '# quarantine-last-day: %s\n' "$5"
+    # shellcheck disable=SC2016 # the planted file expands BASH_SOURCE, not this shell
+    printf 'touch "${BASH_SOURCE[0]}.ran"; echo ran\n'
+  } >"$1/quarantine-q.sh"
+}
+
+listed='QUARANTINED quarantine-q.sh (question fixture-Q1, last day 2999-12-31)'
+q="$(new_layout)/tools/tests"
+plant "$q" a-clean "$clean"
+plant_quarantine "$q" fixture-Q1 2000-01-01 E1 2999-12-31
+run_suite "$q"
+printf '%s\n' 'PASS test-a-clean.sh (PASS 1 / FAIL 0)' "$listed" 'ran 1 file(s), 0 failed' >"$q/want"
+assert_same "$q/want" "$q/out" "output with a valid quarantined file"
+t_assert_eq 0 "$rc" "a valid quarantined file does not fail the run"
+t_assert_exit 1 test -e "$q/quarantine-q.sh.ran"
+t_assert_exit 0 test -f "$q/quarantine-q.sh"
+
+plant "$q" b-deferred "$clean; $deferral"
+run_suite "$q"
+cat >"$q/want" <<'EOF'
+PASS test-a-clean.sh (PASS 1 / FAIL 0)
+PASS-WITH-DEFERRED test-b-deferred.sh (PASS 1 / FAIL 0 / DEFERRED 1)
+    DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: run ps
+QUARANTINED quarantine-q.sh (question fixture-Q1, last day 2999-12-31)
+1 file(s) with deferred assertions
+ran 2 file(s), 0 failed
+EOF
+assert_same "$q/want" "$q/out" "line order with a deferred and a quarantined file"
+t_assert_eq 0 "$rc" "exit status with a deferred and a quarantined file"
+
+# ---- a bad or expired header fails the run and names the file
+q="$(new_layout)/tools/tests"
+plant "$q" a-clean "$clean"
+
+# refused <reason> <question> <first day> <milestone> <last day>
+refused() {
+  local reason="$1"
+  shift
+  plant_quarantine "$q" "$@"
+  run_suite "$q"
+  t_assert_eq 1 "$rc" "exit status for: $reason"
+  t_assert_eq "FAIL quarantine-q.sh ($reason)" "$(grep '^FAIL quarantine-' "$q/out" || true)" "refusal line"
+}
+
+refused 'missing quarantine-question' '' 2000-01-01 E1 2999-12-31
+refused 'missing quarantine-first-day' fixture-Q1 '' E1 2999-12-31
+refused 'missing quarantine-milestone' fixture-Q1 2000-01-01 '' 2999-12-31
+refused 'missing quarantine-last-day' fixture-Q1 2000-01-01 E1 ''
+refused 'quarantine-last-day is no date: soon' fixture-Q1 2000-01-01 E1 soon
+refused 'quarantine-last-day is no date: 2999-02-30' fixture-Q1 2000-01-01 E1 2999-02-30
+refused 'quarantine-first-day is no date: soon' fixture-Q1 soon E1 2999-12-31
+refused 'last day 2999-01-01 is before first day 2999-01-02' fixture-Q1 2999-01-02 E1 2999-01-01
+refused 'question fixture-Q1: last day 2000-01-02 has passed' fixture-Q1 2000-01-01 E1 2000-01-02
+t_assert_exit 1 test -e "$q/quarantine-q.sh.ran"
+
+plant_quarantine "$q" fixture-Q1 2999-01-01 E1 2999-01-01
+run_suite "$q"
+t_assert_eq 0 "$rc" "a first day equal to the last day is accepted"
+t_assert_contains "$(cat "$q/out")" 'QUARANTINED quarantine-q.sh (question fixture-Q1, last day 2999-01-01)'
+
+# ---- the last day itself is accepted, the day after it and an unreadable date are refused
+dates="$(t_tmpdir)"
+# run_on <date stub body>: a full run of $q with that body as `date`
+run_on() {
+  printf '#!/usr/bin/env bash\n%s\n' "$1" >"$dates/date"
+  chmod +x "$dates/date"
+  rc=0
+  env PATH="$dates:$PATH" HARNESS_TEST_ONLY='' "${BASH:-bash}" "$q/run.sh" >"$q/out" 2>&1 || rc=$?
+}
+
+plant_quarantine "$q" fixture-Q1 2000-01-01 E1 2999-06-15
+run_on 'echo 2999-06-15'
+t_assert_eq 0 "$rc" "the last day itself is accepted"
+t_assert_contains "$(cat "$q/out")" 'QUARANTINED quarantine-q.sh (question fixture-Q1, last day 2999-06-15)'
+run_on 'echo 2999-06-16'
+t_assert_eq 1 "$rc" "the day after the last day is refused"
+t_assert_contains "$(cat "$q/out")" 'FAIL quarantine-q.sh (question fixture-Q1: last day 2999-06-15 has passed)'
+run_on 'exit 1'
+t_assert_eq 1 "$rc" "a failing date is refused"
+t_assert_contains "$(cat "$q/out")" 'FAIL quarantine-q.sh (today is unreadable: )'
+
+# ---- header lines after the set line are read
+printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' '# quarantine-question: fixture-Q1' \
+  '# quarantine-first-day: 2000-01-01' '# quarantine-milestone: E1' '# quarantine-last-day: 2999-12-31' 'echo ran' \
+  >"$q/quarantine-q.sh"
+run_suite "$q"
+t_assert_eq 0 "$rc" "header lines after the set line are accepted"
+t_assert_contains "$(cat "$q/out")" "$listed"
+
+# ---- without portable.sh a quarantined file cannot be checked, so the run fails
+rm "${q%/tools/tests}/plugins/harness/lib/portable.sh"
+run_suite "$q"
+t_assert_eq 1 "$rc" "a missing portable.sh fails the run"
+t_assert_not_contains "$(cat "$q/out")" 'QUARANTINED '
+
+# ---- HARNESS_TEST_ONLY=quarantine-<name> runs one file by hand
+# run_prefix <dir> <prefix>: like run_suite, with a prefix
+run_prefix() {
+  rc=0
+  HARNESS_TEST_ONLY="$2" "${BASH:-bash}" "$1/run.sh" >"$1/out" 2>&1 || rc=$?
+}
+
+q="$(new_layout)/tools/tests"
+plant "$q" a-clean "$clean"
+printf '%s\n' 'PASS quarantine-q.sh (ran)' 'ran 1 file(s), 0 failed' >"$q/want"
+for last in 2999-12-31 2000-01-02; do
+  rm -f "$q/quarantine-q.sh.ran"
+  plant_quarantine "$q" fixture-Q1 2000-01-01 E1 "$last"
+  run_prefix "$q" quarantine-q
+  assert_same "$q/want" "$q/out" "hand run with last day $last"
+  t_assert_eq 0 "$rc" "hand run exit status with last day $last"
+  t_assert_exit 0 test -e "$q/quarantine-q.sh.ran"
+done
+
+# ---- a run with a test prefix neither lists nor checks
+run_prefix "$q" test-
+printf '%s\n' 'PASS test-a-clean.sh (PASS 1 / FAIL 0)' 'ran 1 file(s), 0 failed' >"$q/want"
+assert_same "$q/want" "$q/out" "a test prefix with an expired quarantined file"
+t_assert_eq 0 "$rc" "a test prefix does not check quarantined files"
 
 t_summary
