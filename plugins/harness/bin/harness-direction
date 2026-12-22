@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# harness-direction: direction entry point; holds the python3 floor and dispatches subcommands to lib/direction-<name>.sh modules.
+set -euo pipefail
+#
+#   harness-direction applicable --tree DIR (--task-dir DIR | --project-dir DIR) [--drafts | --uncommitted | --pages-dir]
+#   harness-direction page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
+#   harness-direction record --tree DIR --task-dir DIR
+#   harness-direction promote --tree DIR --task-dir DIR
+#   harness-direction merge-page <base> <main> <card>
+#   harness-direction context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
+#   harness-direction cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
+#   harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
+#   harness-direction aspects
+#   harness-direction census --tree DIR
+#   harness-direction bootstrap --tree DIR [--project-dir DIR]
+#   harness-direction review --tree DIR [--project-dir DIR] (collect | apply <proposals file>)
+#   harness-direction conformance <package dir>
+#   harness-direction generate --out DIR <package dir>...
+#   harness-direction trial <package dir>
+#   harness-direction trial-record <package dir> <critique file>
+#   harness-direction trial-current <package dir>
+#
+# Exit codes: 0 clean, 1 findings or refusal, 2 usage or missing input.
+# `applicable` is served by this entry and needs no python3. Every other subcommand needs python3 3.11 or later:
+# an older one exits 2, an absent one prints a DEFERRED line and exits 1.
+#
+# Module contract (one definition, shared with every module card):
+#   A module is the file lib/direction-<name>.sh next to this entry; <name> is aspects, census, page, context,
+#   check, bootstrap, review, specialist or trial. It defines direction_<name> and is sourced into this shell,
+#   so it uses `local` variables and the direction_ prefix.
+#   Sourcing a module only defines things.
+#   The function gets the original arguments unchanged, subcommand words first, and returns 0, 1 or 2; this
+#   entry exits with that code. The module rejects bad arguments itself with 2.
+#   A subcommand the module does not serve yet returns 1 and writes nothing.
+#   A module that needs another module or a library sources it from HARNESS_DIRECTION_SELF_ROOT/lib/.
+#   Nothing is written before the module has checked its input.
+#   Environment exported to modules:
+#     HARNESS_DIRECTION_SELF_ROOT   plugin root
+
+export LC_ALL=C TZ=UTC
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+self_root="$(cd "$here/.." && pwd -P)"
+# shellcheck source=/dev/null
+. "$self_root/lib/portable.sh"
+
+direction_usage() {
+  cat <<'USAGE_EOF'
+usage:
+  harness-direction applicable --tree DIR (--task-dir DIR | --project-dir DIR) [--drafts | --uncommitted | --pages-dir]
+  harness-direction page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
+  harness-direction record --tree DIR --task-dir DIR
+  harness-direction promote --tree DIR --task-dir DIR
+  harness-direction merge-page <base> <main> <card>
+  harness-direction context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
+  harness-direction cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
+  harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
+  harness-direction aspects
+  harness-direction census --tree DIR
+  harness-direction bootstrap --tree DIR [--project-dir DIR]
+  harness-direction review --tree DIR [--project-dir DIR] (collect | apply <proposals file>)
+  harness-direction conformance <package dir>
+  harness-direction generate --out DIR <package dir>...
+  harness-direction trial <package dir>
+  harness-direction trial-record <package dir> <critique file>
+  harness-direction trial-current <package dir>
+Exit codes: 0 clean, 1 findings or refusal, 2 usage or missing input
+USAGE_EOF
+}
+
+direction_bad_usage() {
+  [ $# -eq 0 ] || echo "harness-direction: $1" >&2
+  direction_usage >&2
+  exit 2
+}
+
+direction_applicable() {
+  echo "harness-direction: applicable is not built yet" >&2
+  return 1
+}
+
+# 1. arguments (no tool probe and no file check); only the subcommand words are read here
+name=""
+[ $# -gt 0 ] || direction_bad_usage
+case "$1" in
+  -h | --help)
+    direction_usage
+    exit 0
+    ;;
+  applicable) ;;
+  page)
+    [ "${2:-}" = write ] || direction_bad_usage "unknown subcommand: $1${2:+ $2}"
+    name=page
+    ;;
+  record | promote | merge-page) name=page ;;
+  context | cite-check) name=context ;;
+  check) name=check ;;
+  aspects) name=aspects ;;
+  census) name=census ;;
+  bootstrap) name=bootstrap ;;
+  review) name=review ;;
+  conformance | generate | trial-record | trial-current) name=specialist ;;
+  trial) name=trial ;;
+  *) direction_bad_usage "unknown subcommand: $1" ;;
+esac
+
+# 2. applicable runs before any probe; a plain call, so a non-zero return is the exit code
+if [ "$1" = applicable ]; then
+  direction_applicable "$@"
+  exit 0
+fi
+
+# 3. python3 floor, before the module check
+if ! h_have python3; then
+  printf 'DEFERRED (tool-absent:python3): harness-direction'
+  printf ' %q' "$@"
+  printf '\n'
+  exit 1
+fi
+if ! python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+  found="$(python3 -I -V 2>&1)" || found=""
+  found="${found#Python }"
+  [ -n "$found" ] || found=unknown
+  echo "harness-direction: python3 3.11 or later is required, found $found at $(command -v python3)" >&2
+  exit 2
+fi
+
+# 4. module existence
+module="$self_root/lib/direction-$name.sh"
+if [ ! -f "$module" ]; then
+  echo "harness-direction: module '$name' not built (lib/direction-$name.sh is missing)" >&2
+  exit 1
+fi
+
+# 5. load and call
+HARNESS_DIRECTION_SELF_ROOT="$self_root"
+export HARNESS_DIRECTION_SELF_ROOT
+# shellcheck source=/dev/null
+. "$module"
+if [ "$(type -t "direction_$name" 2>/dev/null || true)" != "function" ]; then
+  echo "harness-direction: module '$name' defines no direction_$name (lib/direction-$name.sh)" >&2
+  exit 1
+fi
+# A plain last command: `|| rc=$?` or `if` would turn `set -e` off inside the module.
+"direction_$name" "$@"
