@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Tests of deferred reporting in tools/tests/lib.sh and tools/tests/run.sh: the verdict PASS-WITH-DEFERRED with its
+# lines and the count line, unchanged output without a deferral, t_defer, the probes t_can_ps and t_can_bind, t_port,
+# and the printed lines against `harness-verify deferred-lint`. Runner cases run on copies of run.sh and lib.sh with
+# planted test files in scratch. The probes only ever reach stub `ps` and `python3` executables, so no case calls the
+# real ps or opens a socket. HOME and HARNESS_HOME are scratch.
+set -euo pipefail
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+# shellcheck source=tools/tests/lib.sh
+. "$here/lib.sh"
+
+work="$(t_tmpdir)"
+export HOME="$work/home" HARNESS_HOME="$work/hh"
+mkdir -p "$HOME" "$HARNESS_HOME"
+
+# assert_same <expected file> <actual file> <message>: byte comparison
+assert_same() {
+  if cmp -s "$1" "$2"; then
+    t__pass
+  else
+    t__fail "$3: $(diff "$1" "$2" || true)"
+  fi
+}
+
+# new_suite: prints a scratch directory that holds copies of the runner and the library
+new_suite() {
+  local d
+  d="$(t_tmpdir)"
+  cp "$here/run.sh" "$here/lib.sh" "$d/"
+  printf '%s\n' "$d"
+}
+
+# plant <dir> <name> <body>: a test file that sources the copied lib.sh
+plant() {
+  # shellcheck disable=SC2016 # the planted file expands BASH_SOURCE, not this shell
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n. "${BASH_SOURCE[0]%%/*}/lib.sh"\n%s\nt_summary\n' "$3" >"$1/test-$2.sh"
+}
+
+# run_suite <dir>: runs the copied runner into <dir>/out and sets rc. The outer run exports its own prefix, which
+# would filter out every planted file.
+run_suite() {
+  rc=0
+  HARNESS_TEST_ONLY='' "${BASH:-bash}" "$1/run.sh" >"$1/out" 2>&1 || rc=$?
+}
+
+clean='t_assert_eq a a'
+failing='t_assert_eq a b'
+deferral='t_defer "run ps" "bash tools/tests/run.sh"'
+
+# ---- a clean file is PASS, deferred files are PASS-WITH-DEFERRED with their lines and are counted
+d="$(new_suite)"
+plant "$d" a-clean "$clean"
+plant "$d" b-deferred "$clean; $deferral"
+plant "$d" c-deferred 't_defer "bind a port" "bash tools/tests/run.sh"; t_defer "run the tool" "harness-fixture-only-tool --x" harness-fixture-only-tool'
+run_suite "$d"
+cat >"$d/want" <<'EOF'
+PASS test-a-clean.sh (PASS 1 / FAIL 0)
+PASS-WITH-DEFERRED test-b-deferred.sh (PASS 1 / FAIL 0 / DEFERRED 1)
+    DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: run ps
+PASS-WITH-DEFERRED test-c-deferred.sh (PASS 0 / FAIL 0 / DEFERRED 2)
+    DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: bind a port
+    DEFERRED (tool-absent:harness-fixture-only-tool): harness-fixture-only-tool --x
+2 file(s) with deferred assertions
+ran 3 file(s), 0 failed
+EOF
+assert_same "$d/want" "$d/out" "output with two deferred files"
+t_assert_eq 0 "$rc" "deferrals do not change the exit status"
+
+# ---- a failed assertion next to a deferred one stays FAIL and is not counted as deferred
+d="$(new_suite)"
+plant "$d" a-clean "$clean"
+plant "$d" b-deferred "$clean; $deferral"
+plant "$d" c-failed "$deferral; $failing"
+run_suite "$d"
+cat >"$d/want" <<'EOF'
+PASS test-a-clean.sh (PASS 1 / FAIL 0)
+PASS-WITH-DEFERRED test-b-deferred.sh (PASS 1 / FAIL 0 / DEFERRED 1)
+    DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: run ps
+FAIL test-c-failed.sh (exit 1)
+    DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: run ps
+    FAIL: assert_eq: expected [a] got [b]
+    PASS 0 / FAIL 1 / DEFERRED 1
+1 file(s) with deferred assertions
+ran 3 file(s), 1 failed
+EOF
+assert_same "$d/want" "$d/out" "output with a failed and deferred file"
+t_assert_eq 1 "$rc" "a failed file fails the run"
+
+# ---- without a deferral the output is the one the runner and library printed before deferrals existed
+d="$(new_suite)"
+plant "$d" a-clean "$clean"
+plant "$d" b-failed "$failing"
+run_suite "$d"
+cat >"$d/want" <<'EOF'
+PASS test-a-clean.sh (PASS 1 / FAIL 0)
+FAIL test-b-failed.sh (exit 1)
+    FAIL: assert_eq: expected [a] got [b]
+    PASS 0 / FAIL 1
+ran 2 file(s), 1 failed
+EOF
+assert_same "$d/want" "$d/out" "output without a deferral"
+t_assert_eq 1 "$rc" "a failed file fails the run without a deferral"
+
+rc=0
+# shellcheck disable=SC2016 # the child shell expands these
+"${BASH:-bash}" -c '. "$1"; t_assert_eq a a; t_summary' _ "$here/lib.sh" >"$work/summary.out" 2>&1 || rc=$?
+printf 'PASS 1 / FAIL 0\n' >"$work/summary.want"
+assert_same "$work/summary.want" "$work/summary.out" "t_summary without a deferral"
+t_assert_eq 0 "$rc" "t_summary without a failure exits 0"
+
+# ---- a hand-printed line at column 0 is detected, a mention after other text is not
+d="$(new_suite)"
+plant "$d" a-hand "echo 'DEFERRED (owner-consent): bash x.sh # sandbox: by hand'; $clean"
+plant "$d" b-mention "echo 'note: DEFERRED (owner-consent): bash x.sh is only mentioned'; $clean"
+run_suite "$d"
+cat >"$d/want" <<'EOF'
+PASS-WITH-DEFERRED test-a-hand.sh (PASS 1 / FAIL 0)
+    DEFERRED (owner-consent): bash x.sh # sandbox: by hand
+PASS test-b-mention.sh (PASS 1 / FAIL 0)
+1 file(s) with deferred assertions
+ran 2 file(s), 0 failed
+EOF
+assert_same "$d/want" "$d/out" "output with hand-printed lines"
+t_assert_eq 0 "$rc" "hand-printed lines do not change the exit status"
+
+# ---- t_defer
+# child <script>: runs the script in a child shell that sources lib.sh, then prints pass, fail and deferred counts.
+# Stdout goes to $work/child.out.
+child() {
+  local child_rc=0
+  # shellcheck disable=SC2016 # the child shell expands these
+  "${BASH:-bash}" -c '. "$1"; eval "$2"; printf "counts %s %s %s\n" "$T_PASS" "$T_FAIL" "$T_DEFER"' _ "$here/lib.sh" "$1" >"$work/child.out" 2>"$work/child.err" || child_rc=$?
+  t_assert_eq 0 "$child_rc" "child shell for: $1"
+}
+
+child "$clean; $deferral"
+printf '%s\n' 'DEFERRED (owner-consent): bash tools/tests/run.sh # sandbox: run ps' 'counts 1 0 1' >"$work/child.want"
+assert_same "$work/child.want" "$work/child.out" "t_defer raises its own count and leaves the pass count"
+
+child 't_defer "run the tool" "harness-fixture-only-tool --x" harness-fixture-only-tool'
+printf '%s\n' 'DEFERRED (tool-absent:harness-fixture-only-tool): harness-fixture-only-tool --x' 'counts 0 0 1' >"$work/child.want"
+assert_same "$work/child.want" "$work/child.out" "t_defer with an absent tool"
+
+printf '%s\n' 'counts 0 1 0' >"$work/child.want"
+child 't_defer "run the tool" "bash a.sh" bash'
+assert_same "$work/child.want" "$work/child.out" "t_defer with a present tool is a failure and prints no line"
+child 't_defer "" "bash a.sh"'
+assert_same "$work/child.want" "$work/child.out" "t_defer without <what> is a failure and prints no line"
+child 't_defer "run ps" ""'
+assert_same "$work/child.want" "$work/child.out" "t_defer without <exact command> is a failure and prints no line"
+
+# ---- the probes, against stubs that record each call and exit with a chosen status
+stubs="$(t_tmpdir)"
+for tool in ps python3; do
+  cat >"$stubs/$tool" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >>"$STUB_LOG"
+exit "$STUB_RC"
+EOF
+  chmod +x "$stubs/$tool"
+done
+
+# probe <function> <stub status> [NAME=value...]: runs the probe in a child, sets verdict and calls
+probe() {
+  local fn="$1" status="$2"
+  shift 2
+  : >"$work/calls"
+  # shellcheck disable=SC2016 # the child shell expands these
+  verdict="$(env PATH="$stubs:$PATH" STUB_LOG="$work/calls" STUB_RC="$status" ${1+"$@"} "${BASH:-bash}" -c '. "$1"; if "$2"; then echo usable; else echo refused; fi' _ "$here/lib.sh" "$fn")"
+  calls="$(cat "$work/calls")"
+}
+
+for pair in t_can_ps:ps t_can_bind:python3; do
+  fn="${pair%:*}"
+  tool="${pair#*:}"
+  probe "$fn" 0
+  t_assert_eq usable "$verdict" "$fn when the operation works"
+  t_assert_contains "$calls" "$tool " "$fn tries the operation with $tool"
+  probe "$fn" 1
+  t_assert_eq refused "$verdict" "$fn when the operation is refused"
+  t_assert_contains "$calls" "$tool " "$fn tries the operation with $tool when refused"
+  # no variable switches a probe, whichever way the operation goes
+  probe "$fn" 0 T_CAN_PS=1 T_CAN_BIND=0 HARNESS_SANDBOX=1
+  t_assert_eq usable "$verdict" "$fn ignores the environment when the operation works"
+  t_assert_contains "$calls" "$tool " "$fn still tries the operation with variables set"
+  probe "$fn" 1 T_CAN_PS=1 T_CAN_BIND=0 HARNESS_SANDBOX=1
+  t_assert_eq refused "$verdict" "$fn ignores the environment when the operation is refused"
+  t_assert_contains "$calls" "$tool " "$fn still tries the refused operation with variables set"
+done
+
+# ---- t_port prints a number in range and runs nothing
+: >"$work/calls"
+# shellcheck disable=SC2016 # the child shell expands these
+port="$(env PATH="$stubs:$PATH" STUB_LOG="$work/calls" STUB_RC=1 "${BASH:-bash}" -c '. "$1"; t_port' _ "$here/lib.sh")"
+case "$port" in
+  '' | *[!0-9]*) t__fail "t_port: not a number: [$port]" ;;
+  *)
+    if [ "$port" -ge 20000 ] && [ "$port" -le 29999 ]; then
+      t__pass
+    else
+      t__fail "t_port: out of range: $port"
+    fi
+    ;;
+esac
+t_assert_eq "" "$(cat "$work/calls")" "t_port calls neither ps nor python3"
+
+# ---- the printed lines pass the DEFERRED line lint, a malformed one does not
+if command -v python3 >/dev/null 2>&1; then
+  child "$deferral; t_defer \"run the tool\" \"harness-fixture-only-tool --x\" harness-fixture-only-tool"
+  grep '^DEFERRED (' "$work/child.out" >"$work/lines.md" || true
+  t_assert_eq 2 "$(grep -c '' "$work/lines.md" || true)" "t_defer printed one line of each form"
+  t_assert_exit 0 bash "$root/plugins/harness/bin/harness-verify" deferred-lint "$work/lines.md"
+  printf 'DEFERRED: bash x.sh\n' >"$work/bad.md"
+  t_assert_exit 1 bash "$root/plugins/harness/bin/harness-verify" deferred-lint "$work/bad.md"
+else
+  t_defer "run harness-verify" "HARNESS_TEST_ONLY=test-suite-runner bash tools/tests/run.sh" python3
+fi
+
+t_summary
