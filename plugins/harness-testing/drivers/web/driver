@@ -204,7 +204,7 @@ pid_alive() {
 # of an unrelated process is never signalled.
 pid_matches() {
   local cmd
-  cmd="$(h_proc cmdline "$1" 2>/dev/null || true)"
+  cmd="$(ps -p "$1" -o command= 2>/dev/null || true)"
   case "$cmd" in
     *"$2"*) return 0 ;;
   esac
@@ -225,15 +225,14 @@ stop_recorded() {
     sleep 0.1
     i=$((i + 1))
   done
-  if pid_alive "$pid" && pid_matches "$pid" "$2"; then kill -9 "$pid" 2>/dev/null || true; fi
+  if pid_alive "$pid"; then kill -9 "$pid" 2>/dev/null || true; fi
 }
 
 # start_bg <pidfile> cmd...: detached background process; its pid is recorded.
 start_bg() {
   local f="$1"
   shift
-  # The subshell ignores HUP as nohup does, because nohup is refused in the macOS sandbox.
-  (trap '' HUP; exec "$@") >/dev/null 2>&1 </dev/null &
+  nohup "$@" >/dev/null 2>&1 </dev/null &
   echo "$!" >"$f"
 }
 
@@ -383,11 +382,8 @@ case "$op" in
     shift 2
     width=0
     if [ $# -gt 0 ]; then
-      if [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2"; then
-        width="$2"
-      else
-        die_usage "usage: shot <id> <outfile> [--width W]"
-      fi
+      [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: shot <id> <outfile> [--width W]"
+      width="$2"
     fi
     check_id "$id"
     case "$out" in
@@ -417,11 +413,8 @@ case "$op" in
     shift
     since=0
     if [ $# -gt 0 ]; then
-      if [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2"; then
-        since="$2"
-      else
-        die_usage "usage: logs <id> [--since EPOCH]"
-      fi
+      [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: logs <id> [--since EPOCH]"
+      since="$2"
     fi
     check_id "$id"
     require_online "$id"

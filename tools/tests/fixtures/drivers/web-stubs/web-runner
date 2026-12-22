@@ -40,8 +40,7 @@ case "$op" in
     fi
     mkdir -p "$1"
     log "launch-browser $2"
-    # The subshell ignores HUP as nohup does, because nohup is refused in the macOS sandbox.
-    (trap '' HUP; exec bash "$0" _idle "--user-data-dir=$1") >/dev/null 2>&1 </dev/null &
+    nohup bash "$0" _idle "--user-data-dir=$1" >/dev/null 2>&1 </dev/null &
     echo "$!"
     ;;
   probe)
