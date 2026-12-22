@@ -139,6 +139,7 @@ intake_old=(
 )
 
 # intake_ok <file>: succeeds only when every pinned sentence is present and no 0.3.0 phrase is left.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
 intake_ok() {
   local f="$1" p
   for p in "${intake_pins[@]}"; do
@@ -161,6 +162,16 @@ done
 
 # Planted copies: each drops one pinned line (a line filter, no sed -i), so the checker must fail on it.
 pd="$(t_tmpdir)"
+# ---- the direction step and its critic are named in the research stage, after the research critic
+# shellcheck disable=SC2016 # literal sentence with backticks
+direction_pin='Run the steps `research.direction` and `research.direction.critic` after `research.critic`, as their ladder rows say'
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+direction_ok() { grep -qF -- "$direction_pin" "$1"; }
+t_assert_exit 0 direction_ok "$F"
+t_assert_eq 1 "$(grep -cF -- "$direction_pin" "$F")" "the direction sentence is on exactly one line"
+grep -vF -e "$direction_pin" "$F" >"$pd/no-direction.md" || true
+t_assert_exit 1 direction_ok "$pd/no-direction.md"
+
 grep -vF -e 'refuses and names that project' "$F" >"$pd/no-other-slug.md" || true
 t_assert_exit 1 intake_ok "$pd/no-other-slug.md"
 grep -vF -e 'an unknown id without a brief is refused and allocates nothing' "$F" >"$pd/no-unknown-id-refusal.md" || true
@@ -187,6 +198,7 @@ web_log_markers=(
 
 # web_log_ok <file>: succeeds only when the lint call carries explicit --web-log operands, precedes the first
 # research critic mention, and no line globs or lists the transcript root.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
 web_log_ok() {
   local f="$1" rl cr m
   grep -qE -- 'research-lint.*--web-log|--web-log.*research-lint' "$f" || return 1

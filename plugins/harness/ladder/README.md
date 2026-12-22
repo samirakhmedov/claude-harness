@@ -42,6 +42,8 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 | `research.topic.testing` | agent | sonnet | no | keep | full+project |  |
 | `research.qa` | command | sonnet | yes | assumptions | full+project |  |
 | `research.critic` | agent | opus | yes | skip | full+project |  |
+| `research.direction` | agent | sonnet | no | keep | project |  |
+| `research.direction.critic` | agent | opus | no | keep | project |  |
 
 ### spec
 

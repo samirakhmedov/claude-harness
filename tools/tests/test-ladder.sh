@@ -310,6 +310,25 @@ t_assert_eq "" "$OUT" "project plan stage lists no step"
 run bash "$L" steps --stage research --profile project --plugin-root "$P"
 t_assert_not_contains "$OUT" "research.researcher" "project research stage has no light-only step"
 t_assert_contains "$OUT" "research.topic.stack" "project research stage has the topics"
+t_assert_eq "research.topic.sources
+research.topic.resources
+research.topic.planning-approach
+research.topic.specialists
+research.topic.stack
+research.topic.testing
+research.qa
+research.critic
+research.direction
+research.direction.critic" "$OUT" "project research steps in order"
+for prof in light full; do
+  run bash "$L" steps --stage research --profile "$prof" --plugin-root "$P"
+  t_assert_not_contains "$OUT" "research.direction" "$prof research stage has no direction step"
+done
+for sid in research.direction research.direction.critic; do
+  run bash "$L" skip-check "$sid" --plugin-root "$P"
+  t_assert_eq 4 "$RC" "skip of $sid refused"
+  t_assert_contains "$OUT" "REFUSED $sid: skippable no" "refusal of $sid names the reason"
+done
 run bash "$L" steps --stage decompose --profile project --plugin-root "$P"
 t_assert_eq "decompose.decomposer
 decompose.lint
@@ -323,7 +342,7 @@ run bash "$L" steps --stage launch --profile project --plugin-root "$P"
 t_assert_eq "launch.approve
 launch.materialize
 launch.line" "$OUT" "launch steps in order"
-t_assert_eq 10 "$(jq '[.steps[] | select(.profiles == ["project"])] | length' "$P/ladder/ladder.json")" "ten project-only steps"
+t_assert_eq 12 "$(jq '[.steps[] | select(.profiles == ["project"])] | length' "$P/ladder/ladder.json")" "twelve project-only steps"
 t_assert_eq 0 "$(jq '[.steps[] | select(.profiles == ["project"] and ((.assumption // "") | length) == 0)] | length' "$P/ladder/ladder.json")" "every project step has an assumption"
 t_assert_eq 0 "$(jq '[.steps[] | select((.id | test("^(plan|build|release)\\.")) and (.profiles | index("project")))] | length' "$P/ladder/ladder.json")" "no plan, build or release step in the project profile"
 t_assert_eq 32 "$(grep -c . "$P/ladder/legacy-step-table.tsv")" "legacy table keeps 32 rows"
