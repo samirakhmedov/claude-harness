@@ -50,6 +50,8 @@ SELF_ROOT="$(cd "$here/.." && pwd -P)"
 . "$SELF_ROOT/lib/portable.sh"
 # shellcheck source=plugins/harness/lib/capabilities.sh
 . "$SELF_ROOT/lib/capabilities.sh"
+# shellcheck source=plugins/harness/lib/card-git.sh
+. "$SELF_ROOT/lib/card-git.sh"
 
 HOOK=0
 for a in "$@"; do
@@ -472,7 +474,7 @@ ensure_isolation() {
         else
           out="$(git -C "$ROOT" worktree add -b "$TASK" "$wt" 2>&1)" || rc=$?
         fi
-        if [ "$rc" -ne 0 ]; then fail 13 "git worktree add failed: ${out%%$'\n'*}"; fi
+        if [ "$rc" -ne 0 ]; then fail 13 "git worktree add failed: $(cg_error_line "$out")"; fi
       fi
       rc=0
       "$SELF_ROOT/bin/harness-state" init "$TASK_DIR" --task-id "$TASK" --isolation worktree --branch "$TASK" --worktree "$wt" >/dev/null || rc=$?

@@ -22,9 +22,14 @@ set -euo pipefail
 # and hands it to that pid, so the smoke run happens before any other merge; the runner then calls
 # `harness-merge --unlock --root DIR` (a no-op unless the lock is held by HARNESS_NIGHT_PID). A runner that
 # dies leaves a stale lock, which the next waiter takes over.
+# Card of the card loop: the session is sandboxed and cannot write the worktree index or the main checkout, so with
+# HARNESS_CARD_GIT set `harness-merge <task_dir>` hands the merge to the loop (bin/harness-card-git) and prints its
+# answer; no other option is accepted then. The loop runs this script in strict mode (lib/card-git.sh), which also
+# refuses a branch that changes files later sessions load outside the sandbox (exit 2).
 # Exit codes: 0 merged, 1 gates red after the rebase (pre-verify failed), 2 usage or a precondition, 3 rebase
 # conflict (the rebase is aborted and the task branch is left as it was), 4 main moved, the main checkout is
-# not on main or is dirty, the merge was refused, or the push was rejected, 11 lock timeout.
+# not on main or is dirty, the merge was refused, or the push was rejected, 5 the card loop did not answer, 11 lock
+# timeout.
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
@@ -34,6 +39,8 @@ SELF="$here/${BASH_SOURCE[0]##*/}"
 . "$here/../lib/portable.sh"
 # shellcheck source=plugins/harness/lib/lock.sh
 . "$here/../lib/lock.sh"
+# shellcheck source=plugins/harness/lib/card-git.sh
+. "$here/../lib/card-git.sh"
 
 usage() {
   echo "usage: harness-merge <task_dir> [--main BRANCH] [--pre-verify CMD] [--lock-timeout S] [--push] [--remote NAME]" >&2
@@ -84,6 +91,10 @@ if [ "$MODE" = merge ]; then
   TASK_DIR="$(cd "$TASK_DIR_ARG" && pwd -P)"
   TASK_ID="${TASK_DIR##*/}"
   [[ $TASK_ID =~ ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$ ]] || die "the task directory name is not a TASK_ID: $TASK_ID"
+  if [ -n "${HARNESS_CARD_GIT:-}" ]; then
+    [ "${#ORIG_ARGS[@]}" -eq 1 ] || die "a card merges with the task directory only, without options"
+    exec "$here/harness-card-git" request merge --task "$TASK_ID"
+  fi
   parent="${TASK_DIR%/*}"
   [ "${parent##*/}" = .tasks ] || die "the task directory is not under a .tasks directory"
   ROOT="${parent%/*}"
@@ -95,6 +106,9 @@ if [ "$MODE" = merge ]; then
   [ -n "$BRANCH" ] && [ -n "$WT" ] || die "state.json records no branch or worktree"
   [[ $BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "bad branch name in state.json"
   [ -d "$WT" ] || die "the recorded worktree does not exist: $WT"
+  if cg_strict; then
+    cg_strict_check "$TASK_DIR" "$BRANCH" "$WT" || die "$CG_CAUSE"
+  fi
 else
   [ -n "$ROOT_OPT" ] || die "--root is required"
   [ -d "$ROOT_OPT" ] || die "--root is not a directory"
@@ -139,7 +153,7 @@ fi
 if [ "$MODE" = push-only ]; then
   resolve_main
   if ! out="$(git -C "$ROOT" push "$REMOTE" "$MAIN" 2>&1)"; then
-    echo "harness-merge: push rejected: ${out%%$'\n'*}" >&2
+    echo "harness-merge: push rejected: $(cg_error_line "$out")" >&2
     exit 4
   fi
   echo "pushed $MAIN to $REMOTE"
@@ -148,26 +162,37 @@ fi
 
 # ---------------------------------------------------------------- the merge
 
+# wt_git ARGS...: git in the worktree; in strict mode the file <worktree>/.git, which a card can edit, is not read.
+wt_git() {
+  if [ -n "${CG_GITDIR:-}" ]; then
+    git --git-dir="$CG_GITDIR" --work-tree="$WT" -C "$WT" "$@"
+  else
+    git -C "$WT" "$@"
+  fi
+}
+
 # merge_body: runs under the lock; returns the exit code of the table above.
 merge_body() {
-  local cur base pv_rc=0 to out cmd
+  local cur base tip pv_rc=0 to out cmd dirty=(status --porcelain --untracked-files=no)
+  # git status runs git inside every submodule, with the configuration found there
+  if cg_strict; then dirty[${#dirty[@]}]=--ignore-submodules=all; fi
   resolve_main
   cur="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null || true)"
   if [ "$cur" != "$MAIN" ]; then
     echo "harness-merge: the main checkout is on '${cur:-a detached head}', not on $MAIN" >&2
     return 4
   fi
-  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  if [ -n "$(git -C "$ROOT" "${dirty[@]}" 2>/dev/null)" ]; then
     echo "harness-merge: the main checkout has uncommitted changes" >&2
     return 4
   fi
   git -C "$ROOT" rev-parse --verify --quiet "refs/heads/$BRANCH" >/dev/null || { echo "harness-merge: no branch $BRANCH" >&2; return 2; }
-  cur="$(git -C "$WT" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  cur="$(wt_git symbolic-ref --short -q HEAD 2>/dev/null || true)"
   if [ "$cur" != "$BRANCH" ]; then
     echo "harness-merge: the worktree is on '${cur:-a detached head}', not on $BRANCH" >&2
     return 2
   fi
-  if [ -n "$(git -C "$WT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  if [ -n "$(wt_git "${dirty[@]}" 2>/dev/null)" ]; then
     echo "harness-merge: the worktree has uncommitted changes; commit them first" >&2
     return 2
   fi
@@ -178,10 +203,18 @@ merge_body() {
   fi
   base="$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")"
 
-  if ! out="$(git -C "$WT" rebase "$MAIN" 2>&1)"; then
-    git -C "$WT" rebase --abort >/dev/null 2>&1 || true
-    echo "harness-merge: rebase conflict, the rebase was aborted: ${out%%$'\n'*}" >&2
+  if ! out="$(wt_git rebase "$MAIN" 2>&1)"; then
+    wt_git rebase --abort >/dev/null 2>&1 || true
+    echo "harness-merge: rebase conflict, the rebase was aborted: $(cg_error_line "$out")" >&2
     return 3
+  fi
+  # exactly this commit is checked and merged, wherever the branch points later
+  tip="$(git -C "$ROOT" rev-parse "refs/heads/$BRANCH")"
+  if cg_strict; then
+    git -C "$ROOT" diff --raw -z --no-renames "$base" "$tip" | "$here/harness-card-git" lint --card || {
+      echo "harness-merge: nothing was merged" >&2
+      return 2
+    }
   fi
 
   cmd="${PRE_VERIFY:-${HARNESS_PRE_VERIFY_CMD:-}}"
@@ -199,9 +232,9 @@ merge_body() {
     echo "harness-merge: $MAIN moved while the task was being verified; nothing was merged, run the merge again" >&2
     return 4
   fi
-  if ! out="$(git -C "$ROOT" merge --no-ff -m "Merge branch '$BRANCH'" "refs/heads/$BRANCH" 2>&1)"; then
+  if ! out="$(git -C "$ROOT" merge --no-ff -m "Merge branch '$BRANCH'" "$tip" 2>&1)"; then
     git -C "$ROOT" merge --abort >/dev/null 2>&1 || true
-    echo "harness-merge: the merge was refused: ${out%%$'\n'*}" >&2
+    echo "harness-merge: the merge was refused: $(cg_error_line "$out")" >&2
     return 4
   fi
   to="$(git -C "$ROOT" rev-parse HEAD)"
@@ -211,7 +244,7 @@ merge_body() {
   fi
   if [ "$PUSH" = yes ]; then
     if ! out="$(git -C "$ROOT" push "$REMOTE" "$MAIN" 2>&1)"; then
-      echo "harness-merge: merged locally ($base..$to) but the push was rejected: ${out%%$'\n'*}" >&2
+      echo "harness-merge: merged locally ($base..$to) but the push was rejected: $(cg_error_line "$out")" >&2
       return 4
     fi
   fi

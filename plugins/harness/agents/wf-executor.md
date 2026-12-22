@@ -55,7 +55,7 @@ If a caller uses the older name `part_file`, treat it as `part_path`.
 
 ## Safety rules
 
-- Never use `--force`, `-f` on push, `--no-verify`, `reset --hard`, `branch -D` or `git clean -f`. Never push unless the part EXPLICITLY says so. Commit only if the part says so.
+- Never use `--force`, `-f` on push, `--no-verify`, `reset --hard`, `branch -D` or `git clean -f`. Never push unless the part EXPLICITLY says so. Commit only if the part says so, and in a worktree with `${CLAUDE_PLUGIN_ROOT}/bin/harness-commit "<task_dir>" --message "<subject>" -- <path> ...` (a sandboxed session cannot run `git add` or `git commit` there).
 - Stage with specific paths only (`git add path/to/file`); never `git add -A` or `git add .`.
 - Refuse to stage `.env*`, `.keys/`, `*.pem` or `id_rsa*`; report them and stop.
 - Stay inside the worktree (or, in in-place mode, inside your `Files touched`). Do not modify the main checkout outside the worktree.

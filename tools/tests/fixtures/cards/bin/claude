@@ -26,6 +26,9 @@ set -euo pipefail
 # null), wtunset (the state key worktree is deleted), wtlink (create the symlink <root>/.worktrees/link-<ID> to
 # <root>/outside-<ID> and point the state key at the symlink), wtdots (point the state key at
 # <root>/.worktrees/../outside-<ID>).
+# Git words (with merge): viacommit (commit with harness-commit instead of git, as a sandboxed card does), wtswap
+# (after the merge let the file .git of the worktree point at <root>/evil-<ID>, a git directory whose fsmonitor
+# command creates <root>/evil-ran; `git -C <worktree> status` runs it).
 # Scratch words (act only together with merge, after the merge and after the last update of state.json):
 # scratch (create under <task dir>/execution/scratch/ the files a.bin (two bytes), empty.dat (empty) and
 # sub/deep/b.log (nested), write the sorted list of those relative paths to <root>/scratch-made-<ID>.txt,
@@ -128,7 +131,7 @@ hang=no child=no detach=no trapterm=no lateadvance=0
 wtdirty=no wtoutside=no wtempty=no wtnull=no wtunset=no wtlink=no wtdots=no
 denycurl=no denywrite=no badutf8=no unpin=no
 denysys=no denyres=no denyclass=no denyunchecked=no transcript=no
-scratch=no scratchlink=no
+scratch=no scratchlink=no viacommit=no wtswap=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -164,6 +167,8 @@ for w in $words; do
     transcript) transcript=yes ;;
     scratch) scratch=yes ;;
     scratchlink) scratchlink=yes ;;
+    viacommit) viacommit=yes ;;
+    wtswap) wtswap=yes ;;
   esac
 done
 
@@ -292,13 +297,25 @@ if [ "$merge" = yes ]; then
     git -C "$wt" add bad.txt
   fi
   printf 'work of %s\n' "$id" >"$wt/card-$id.txt"
-  git -C "$wt" add "card-$id.txt"
-  git -C "$wt" commit -q -m "$id: work"
+  if [ "$viacommit" = yes ]; then
+    "${STUB_PBIN:?}/harness-commit" "$td" --message "$id: work" -- "card-$id.txt" >>"$root/commit-$id.log" 2>&1
+  else
+    git -C "$wt" add "card-$id.txt"
+    git -C "$wt" commit -q -m "$id: work"
+  fi
   mrc=0
   "${STUB_PBIN:?}/harness-merge" "$td" >/dev/null 2>&1 || mrc=$?
   if [ "$mrc" = 0 ]; then
     jq '.status = "done"' "$td/state.json" >"$td/state.json.tmp"
     mv "$td/state.json.tmp" "$td/state.json"
+    if [ "$wtswap" = yes ]; then
+      git init -q --bare "$root/evil-$id"
+      git --git-dir="$root/evil-$id" config core.bare false
+      printf '#!/bin/sh\n: >"%s/evil-ran"\n' "$root" >"$root/evil-$id/monitor"
+      chmod +x "$root/evil-$id/monitor"
+      git --git-dir="$root/evil-$id" config core.fsmonitor "$root/evil-$id/monitor"
+      printf 'gitdir: %s\n' "$root/evil-$id" >"$wt/.git"
+    fi
     if [ "$wtdirty" = yes ]; then
       printf 'stray\n' >"$wt/stray-$id.txt"
     fi

@@ -244,6 +244,16 @@ count1="$(git -C "$PROJ" worktree list | wc -l | tr -d ' ')"
 run --stage prepare --task ABC-100-new-task --ensure-isolation --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "second ensure run is idempotent"
 t_assert_eq "$count1" "$(git -C "$PROJ" worktree list | wc -l | tr -d ' ')" "no second worktree"
+# a refused worktree names the error of git, not its progress line
+BLK="$work/blocked"
+mkdir -p "$BLK/.tasks"
+git -C "$BLK" init -q
+git -C "$BLK" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m initial
+printf 'a file, so git cannot create the directory\n' >"$BLK/.git/worktrees"
+run --stage prepare --task ABC-103-blocked --ensure-isolation --plugin-root "$PR" --cwd "$BLK"
+t_assert_eq 13 "$RC" "a refused git worktree add exits 13: $OUT"
+t_assert_contains "$OUT" "git worktree add failed: fatal: could not create" "the error line of git is shown"
+t_assert_not_contains "$OUT" "Preparing worktree" "the progress line is not shown as the cause"
 printf '# fixture task\n' >"$PROJ/.tasks/ABC-100-new-task/task.md"
 run --stage research --task ABC-100-new-task --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "research preflight passes after prepare"
