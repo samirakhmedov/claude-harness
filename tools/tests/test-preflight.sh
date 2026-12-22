@@ -27,6 +27,7 @@ mkfake() { # name body
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$fakebin/$1"
   chmod +x "$fakebin/$1"
 }
+# shellcheck disable=SC2016 # literal payload: the stub expands it when it runs
 mkfake docker 'case "${1:-}" in --version) echo "Docker version 27.0.1, build fake" ;; info) exit 1 ;; *) exit 0 ;; esac'
 mkfake claude 'echo "2.1.322 (Claude Code)"'
 mkfake curl 'exit 0'
@@ -109,9 +110,11 @@ t_assert_eq 10 "$RC" "capability file of another host exits 10"
 
 # ---- invalid TASK_ID: data, never executed
 rm -f "$work/mark/SHOULD-NOT-EXIST" "$PROJ/SHOULD-NOT-EXIST"
+# shellcheck disable=SC2016 # literal payload: it must reach the preflight unexpanded
 run --stage build --task 'x$(touch SHOULD-NOT-EXIST)' --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 11 "$RC" "command substitution payload is rejected"
 t_assert_eq no "$([ -e "$work/mark/SHOULD-NOT-EXIST" ] || [ -e "$PROJ/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "marker file not created (dollar payload)"
+# shellcheck disable=SC2016 # literal payload: it must reach the preflight unexpanded
 run --stage build --task 'x`touch SHOULD-NOT-EXIST`' --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 11 "$RC" "backtick payload is rejected"
 t_assert_eq no "$([ -e "$work/mark/SHOULD-NOT-EXIST" ] || [ -e "$PROJ/SHOULD-NOT-EXIST" ] && echo yes || echo no)" "marker file not created (backtick payload)"
@@ -155,6 +158,7 @@ mkwt ABC-011-build-resume
 run --stage build --task ABC-011-build-resume --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "build resumes a task whose status is already executing"
 t_assert_contains "$OUT" "LEDGER=OK audit" "resumed build reports a complete ledger"
+# shellcheck disable=SC1010 # done is a data word, not the keyword
 for bad in planning done failed; do
   derive ABC-001-fixture-task "ABC-012-build-$bad" ".status = \"$bad\""
   mkwt "ABC-012-build-$bad"
@@ -179,6 +183,7 @@ mkwt ABC-003-full-missing-topic
 run --stage build --task ABC-003-full-missing-topic --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 12 "$RC" "cumulative audit: a missing research step blocks build"
 t_assert_contains "$OUT" "AUDIT-MISSING research.topic.stack" "cumulative finding names the research step"
+# shellcheck disable=SC1010 # done is a data word, not the keyword
 "$STATE" step "$PROJ/.tasks/ABC-003-full-missing-topic" research.topic.stack done --stage research --plugin-root "$PR" >/dev/null
 run --stage build --task ABC-003-full-missing-topic --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "the same task with the record present passes"
@@ -204,6 +209,7 @@ derive ABC-006-release-ready ABC-008-release-inplace '.isolation = "in-place" | 
 run --stage release --task ABC-008-release-inplace --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 12 "$RC" "release under in-place isolation needs the snapshots record"
 t_assert_contains "$OUT" "AUDIT-MISSING build.snapshots" "in-place finding names build.snapshots"
+# shellcheck disable=SC1010 # done is a data word, not the keyword
 "$STATE" step "$PROJ/.tasks/ABC-008-release-inplace" build.snapshots done --stage build --plugin-root "$PR" >/dev/null
 run --stage release --task ABC-008-release-inplace --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "release passes once the snapshots record exists"
@@ -238,7 +244,9 @@ t_assert_contains "$OUT" "ISOLATION=worktree" "worktree isolation in a git repos
 t_assert_eq yes "$([ -d "$PROJ/.worktrees/ABC-100-new-task" ] && echo yes || echo no)" "worktree directory created"
 t_assert_eq 0 "$(git -C "$PROJ" show-ref --verify -q refs/heads/ABC-100-new-task && echo 0 || echo 1)" "branch created"
 t_assert_eq worktree "$("$STATE" get "$PROJ/.tasks/ABC-100-new-task" isolation)" "isolation recorded"
+# shellcheck disable=SC1010 # done is a data word, not the keyword
 t_assert_eq done "$("$STATE" get "$PROJ/.tasks/ABC-100-new-task" steps.prepare.preflight | jq -r .status)" "prepare.preflight recorded"
+# shellcheck disable=SC1010 # done is a data word, not the keyword
 t_assert_eq done "$("$STATE" get "$PROJ/.tasks/ABC-100-new-task" steps.prepare.isolation | jq -r .status)" "prepare.isolation recorded"
 count1="$(git -C "$PROJ" worktree list | wc -l | tr -d ' ')"
 run --stage prepare --task ABC-100-new-task --ensure-isolation --plugin-root "$PR" --cwd "$PROJ"
@@ -281,6 +289,7 @@ t_assert_contains "$OUT" "PREFLIGHT BYPASSED" "bypass prints a loud line"
 t_assert_contains "$(cat "$PROJ/.tasks/ABC-001-fixture-task/execution/decisions.md")" "## D-1 - Preflight bypassed" "bypass decision entry"
 runx HARNESS_HOME="$EMPTY_HH" HARNESS_PREFLIGHT=off -- --stage build --task ABC-001-fixture-task --plugin-root "$PR" --cwd "$PROJ"
 t_assert_contains "$(cat "$PROJ/.tasks/ABC-001-fixture-task/execution/decisions.md")" "## D-2 - Preflight bypassed" "second bypass entry is numbered"
+# shellcheck disable=SC2016 # literal payload: it must reach the preflight unexpanded
 runx HARNESS_HOME="$EMPTY_HH" HARNESS_PREFLIGHT=off -- --stage build --task 'x$(touch SHOULD-NOT-EXIST)' --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 11 "$RC" "bypass still rejects a malformed task id"
 
@@ -315,6 +324,7 @@ hook "$(payload harness:task 'add a login page')"
 t_assert_eq 0 "$RC" "hook: task with free text and a capability file passes"
 hook "$(payload harness:task 'add a login page')" HARNESS_HOME="$EMPTY_HH"
 t_assert_eq 2 "$RC" "hook: task without a capability file exits 2"
+# shellcheck disable=SC2016 # literal payload: the dollar sign is part of the malformed value
 hook "$(payload harness:task '--task bad$id')"
 t_assert_eq 2 "$RC" "hook: task with a malformed --task value exits 2"
 hook "$FX/hook-payload-setup.json" HARNESS_HOME="$EMPTY_HH"
