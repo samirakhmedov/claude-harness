@@ -121,12 +121,19 @@ has_word() {
 
 # spawn_words: start what the words ask for and record every pid under "$log.pids"; the ready file comes last.
 spawn_words() {
-  local pids
+  local pids rows pgid
   if [ -z "$words" ]; then return 0; fi
   pids="$log.pids"
   mkdir -p "$pids"
   if has_word trapterm; then trap '' TERM; fi
-  printf 'pid=%s pgid=%s\n' "$$" "$(ps -o pgid= -p "$$" | tr -d ' ')" >"$pids/$n.leader"
+  # sourced here, not at the top: --version also runs through a symlink, where this relative path is wrong
+  # shellcheck source=plugins/harness/lib/portable.sh
+  # shellcheck disable=SC1091
+  . "${BASH_SOURCE[0]%/*}/../../../../../plugins/harness/lib/portable.sh"
+  # a failed listing leaves the pgid empty, which fails the numeric assertion of the test
+  rows="$(h_proc list)" || rows=""
+  pgid="$(printf '%s\n' "$rows" | awk -v p="$$" '$1 == p { print $3 }')"
+  printf 'pid=%s pgid=%s\n' "$$" "$pgid" >"$pids/$n.leader"
   if has_word child; then
     /bin/sleep 60 &
     printf '%s\n' "$!" >"$pids/$n.child"
