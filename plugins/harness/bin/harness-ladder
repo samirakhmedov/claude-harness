@@ -166,6 +166,58 @@ def load_ladder(opts):
 
 # ---------------------------------------------------------------- resolve
 
+def path_is_secret(val):
+    # The secret-path rule lives in harness-guard: ask it, never copy it. A guard that cannot run
+    # or does not allow the read counts as secret (fail closed).
+    guard = os.path.join(DEFAULT_ROOT, "bin", "harness-guard")
+    payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": val}})
+    env = dict(os.environ)
+    env.pop("HARNESS_GUARD", None)
+    try:
+        res = subprocess.run([guard], input=payload.encode("utf-8"), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, check=False)
+    except OSError:
+        return True
+    return res.returncode != 0
+
+
+def check_pages_dir(val):
+    """The value refusals of harness-direction, in the same order and words; raises ValueError."""
+    if val is None:
+        return val
+    reason = None
+    if not isinstance(val, str):
+        reason = "not a string"
+    elif val == "":
+        reason = "empty"
+    elif val.startswith("/"):
+        reason = "absolute"
+    elif ".." in val:
+        reason = "parent segment"
+    elif re.search(r"[\s\x00-\x1f\x7f-\x9f]", val):
+        reason = "whitespace or control character"
+    elif any(c in val for c in "*?["):
+        reason = "wildcard character"
+    elif path_is_secret(val):
+        reason = "secret path"
+    else:
+        rest = val
+        while True:
+            if rest.startswith("./"):
+                rest = rest[2:]
+            elif rest.startswith("/"):
+                rest = rest[1:]
+            elif rest.endswith("/"):
+                rest = rest[:-1]
+            else:
+                break
+        if not rest:
+            reason = "empty"
+    if reason:
+        raise ValueError("refused pages_dir value: " + reason)
+    return val
+
+
 def normalize(L, key, val):
     """Validate and normalise one setting; raises ValueError."""
     if key == "mode":
@@ -200,6 +252,8 @@ def normalize(L, key, val):
         if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
             raise ValueError("usage_limit_max_wait_hours must be null or a non-negative number")
         return val
+    if key == "pages_dir":
+        return check_pages_dir(val)
     raise ValueError("unknown key " + key)
 
 

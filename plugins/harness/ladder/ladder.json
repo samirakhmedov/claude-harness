@@ -9,7 +9,8 @@
     "allow_high_risk": false,
     "unattended": false,
     "uat": "defer",
-    "usage_limit_max_wait_hours": null
+    "usage_limit_max_wait_hours": null,
+    "pages_dir": null
   },
   "modes": {
     "full": {

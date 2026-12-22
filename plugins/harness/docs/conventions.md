@@ -259,7 +259,7 @@ Applies to the flow stages of section 14. Names in this section are fixed: every
 
 Precedence: flag > `$TASK_DIR/flow-config.json` > `ladder.json` defaults.
 
-`flow-config.json` keys (exact names): `mode`, `skip`, `unattended`, `critic_cap`, `max_parallel`, `allow_high_risk`, `uat`, `usage_limit_max_wait_hours`.
+`flow-config.json` keys (exact names): `mode`, `skip`, `unattended`, `critic_cap`, `max_parallel`, `allow_high_risk`, `uat`, `usage_limit_max_wait_hours`, `pages_dir`.
 
 A `--skip` that names a never-skip id, or any `skippable: no` row, is refused with an error that names the id; the stage does not start. An accepted skip writes one line to `$TASK_DIR/handoff/<stage>.md`: `Skipped: <id> (<reason>)`, so the next stage and the critic see it.
 

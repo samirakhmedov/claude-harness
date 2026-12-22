@@ -160,6 +160,7 @@ Always on: `task-id-regex`, `preflight`, `state-writes`, `handoffs`, `safety-rul
 - `critic_cap`: `2`
 - `max_parallel`: `2`
 - `mode`: `"full"`
+- `pages_dir`: `null`
 - `profile`: `"light"`
 - `skip`: `[]`
 - `uat`: `"defer"`
