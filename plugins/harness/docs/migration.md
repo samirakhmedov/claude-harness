@@ -141,7 +141,7 @@ Rollback: after a revert run `bash tools/sync-shared.sh` and then `bash tools/sy
 
 - `disk-free`: WARN below 50 GB free on the data directory volume, FAIL below 20 GB, decimal gigabytes. A FAIL row makes `harness-doctor check` exit 1.
 - `codex-logs`: size of `$CODEX_HOME` with its largest sub-paths itemised, WARN at 1 GB or more, skipped when `codex` is not on PATH.
-- `cli-pins`: the `--version` line of `claude`, and of `codex` when it is on PATH, checked against `plugins/harness/docs/templates/cli-pins.json`, which pins `2.1.346`. An unlisted version is a WARN.
+- `cli-pins`: the `--version` line of `claude`, and of `codex` when it is on PATH, checked against `plugins/harness/docs/templates/cli-pins.json`, which pins `2.1.346` and, from 0.3.2, `2.1.354`. An unlisted version is a WARN.
 
 The rows `codex-logs` and `cli-pins` report only and never change the exit code. Holding or updating a CLI version is an owner act and the doctor changes nothing. The owner runs `harness-doctor check` before a night.
 
