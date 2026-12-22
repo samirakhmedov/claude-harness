@@ -246,10 +246,20 @@ reload_sims() {
 
 # real_list: prints "id<TAB>online|offline<TAB>real" for every physical device devicectl knows; fails
 # (prints nothing) when devicectl is unavailable. Simulators devicectl also lists are skipped.
+# devicectl writes its JSON to a private file, because /dev/stdout is refused in the macOS sandbox. Its
+# own stdout is meant for people and is discarded.
 real_list() {
-  local raw
-  raw="$(h_timeout "$REAL_SECS" xcrun devicectl list devices -j /dev/stdout 2>/dev/null </dev/null)" || return 1
-  printf '%s' "$raw" | py devicectl 2>/dev/null
+  local base d rc=0
+  base="${HARNESS_DRIVER_STATE_DIR:-${TMPDIR:-/tmp}}"
+  mkdir -p "$base" 2>/dev/null || return 1
+  d="$(TMPDIR="$base" h_mktemp_dir harness-devicectl 2>/dev/null)" || return 1
+  h_timeout "$REAL_SECS" xcrun devicectl list devices -j "$d/list.json" >/dev/null 2>&1 </dev/null || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    py devicectl 2>/dev/null <"$d/list.json" || rc=$?
+  fi
+  rm -f "$d/list.json"
+  rmdir "$d" 2>/dev/null || true
+  return "$rc"
 }
 
 emit_detect() {
@@ -358,7 +368,7 @@ stop_server() {
   if [ -f "$pf" ]; then
     pid="$(cat "$pf")"
     if is_pos_uint "$pid"; then
-      cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+      cmd="$(h_proc cmdline "$pid" 2>/dev/null || true)"
       case "$cmd" in
         *http.server*) kill "$pid" 2>/dev/null || true ;;
       esac
@@ -555,7 +565,8 @@ case "$op" in
     mkdir -p "$SERVE_DIR"
     stop_server "$1"
     port="$(py freeport)"
-    nohup python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir" >"$SERVE_DIR/$1.log" 2>&1 </dev/null &
+    # The subshell ignores HUP as nohup does, because nohup is refused in the macOS sandbox.
+    (trap '' HUP; exec python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir") >"$SERVE_DIR/$1.log" 2>&1 </dev/null &
     pid=$!
     printf '%s\n' "$pid" >"$SERVE_DIR/$1.pid"
     tries=0

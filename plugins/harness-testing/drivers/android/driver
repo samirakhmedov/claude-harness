@@ -249,7 +249,7 @@ pid_alive() {
 # pid_matches <pid> <word>: the live process command line contains the word (guards against pid reuse).
 pid_matches() {
   local cmd
-  cmd="$(ps -p "$1" -o command= 2>/dev/null || true)"
+  cmd="$(h_proc cmdline "$1" 2>/dev/null || true)"
   case "$cmd" in
     *"$2"*) return 0 ;;
   esac
@@ -541,7 +541,8 @@ $port
     done
     serial="emulator-$port"
     log="$STATE/emulators/$serial.log"
-    nohup "$EMU" -avd "$spec" -port "$port" -no-window -no-audio -no-snapshot-save -no-boot-anim -gpu swiftshader_indirect >"$log" 2>&1 </dev/null &
+    # The subshell ignores HUP as nohup does, because nohup is refused in the macOS sandbox.
+    (trap '' HUP; exec "$EMU" -avd "$spec" -port "$port" -no-window -no-audio -no-snapshot-save -no-boot-anim -gpu swiftshader_indirect) >"$log" 2>&1 </dev/null &
     emu_pid=$!
     printf 'pid=%s\navd=%s\nlog=%s\n' "$emu_pid" "$spec" "$log" >"$STATE/emulators/$serial"
     echo "android: started $spec as $serial (log $log)" >&2
@@ -622,8 +623,11 @@ $port
     uint_env DEVICE_SHOT_WIDTH 540
     width="$UVAL"
     if [ $# -gt 0 ]; then
-      [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: shot <id> <outfile> [--width W]"
-      width="$2"
+      if [ "$1" = --width ] && [ $# -eq 2 ] && is_uint "$2"; then
+        width="$2"
+      else
+        die_usage "usage: shot <id> <outfile> [--width W]"
+      fi
     fi
     [ "$width" -ge 1 ] || die_usage "width must be at least 1"
     check_id "$id"
@@ -692,8 +696,11 @@ $port
     shift
     since=0
     if [ $# -gt 0 ]; then
-      [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2" || die_usage "usage: logs <id> [--since EPOCH]"
-      since="$2"
+      if [ "$1" = --since ] && [ $# -eq 2 ] && is_uint "$2"; then
+        since="$2"
+      else
+        die_usage "usage: logs <id> [--since EPOCH]"
+      fi
     fi
     check_id "$id"
     require_online "$id"
@@ -718,7 +725,7 @@ $port
     }
     mkdir -p "$STATE/serve"
     slog="$STATE/serve/$1@$port.log"
-    nohup python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir" >"$slog" 2>&1 </dev/null &
+    (trap '' HUP; exec python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$dir") >"$slog" 2>&1 </dev/null &
     spid=$!
     printf 'pid=%s\nport=%s\ndir=%s\n' "$spid" "$port" "$dir" >"$STATE/serve/$1@$port"
     tries=0

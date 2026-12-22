@@ -90,14 +90,42 @@ print(("true" if v else "false") if isinstance(v, bool) else v)
 ' "$2"
 }
 
+# only_serve_failed <output> <status>: the suite failed on the one check that needs a listener.
+only_serve_failed() {
+  local notok
+  notok="$(printf '%s\n' "$1" | grep '^not ok' || true)"
+  t_assert_eq 1 "$2" "conformance fails without a listener"
+  t_assert_eq 1 "$(printf '%s\n' "$notok" | grep -c '^not ok' || true)" "one failed conformance check"
+  t_assert_contains "$notok" "C6 serve prints one http:// or file:// URL" "the failed check is serve"
+  t_assert_contains "$1" "# fail 1" "the suite summary counts one failure"
+}
+
+# can_resize <png>: succeeds when sips or convert can write a resized copy in this session.
+can_resize() {
+  local out="$work/probe.png"
+  rm -f "$out"
+  if h_have sips && sips --resampleWidth 100 "$1" --out "$out" >/dev/null 2>&1 && [ -s "$out" ]; then
+    return 0
+  fi
+  h_have convert && convert "$1" -resize 100x "$out" >/dev/null 2>&1 && [ -s "$out" ]
+}
+
 LIVE="emulator-5554|device|Pixel_9|1"
 PHONE="R58M1234ABC|device|Pixel_8|1"
 
 # ---- conformance suite against the stubs (usable branch, C6), and the repo wrapper
 OUT="$("$BASH_BIN" "$SUITE" "$ADIR" --stubs "$STUBS" --expect-usable 2>&1)" || RC=$?
-t_assert_contains "$OUT" "# fail 0" "conformance suite has no failed check"
 t_assert_contains "$OUT" "C6 serve prints one http:// or file:// URL" "C6 exercised the usable checks"
-t_assert_exit 0 "$BASH_BIN" "$here/driver-conformance.sh" "$ADIR" --stubs "$STUBS" --expect-usable
+if t_can_bind; then
+  t_assert_contains "$OUT" "# fail 0" "conformance suite has no failed check"
+  t_assert_exit 0 "$BASH_BIN" "$here/driver-conformance.sh" "$ADIR" --stubs "$STUBS" --expect-usable
+else
+  only_serve_failed "$OUT" "$RC"
+  RC=0
+  OUT="$("$BASH_BIN" "$here/driver-conformance.sh" "$ADIR" --stubs "$STUBS" --expect-usable 2>&1)" || RC=$?
+  only_serve_failed "$OUT" "$RC"
+  t_defer "driver conformance needs a loopback listener" "HARNESS_TEST_ONLY=test-driver-android bash tools/tests/run.sh"
+fi
 
 # ---- driver.json
 t_assert_eq android "$(json_field "$(cat "$ADIR/driver.json")" name)" "driver.json name"
@@ -337,12 +365,15 @@ t_assert_eq 0 "$RC" "shot with a wide limit exits 0"
 t_assert_eq 1080 "$(png_width "$work/shots/full.png")" "a screenshot narrower than the limit stays full size"
 drv shot emulator-5554 "$work/shots/default.png"
 t_assert_eq 0 "$RC" "shot with the default width exits 0"
-if h_have sips || h_have convert; then
+if can_resize "$work/shots/full.png"; then
   t_assert_eq 540 "$(png_width "$work/shots/default.png")" "shot downscales to DEVICE_SHOT_WIDTH 540 by default"
   DEVICE_SHOT_WIDTH=300 drv shot emulator-5554 "$work/shots/w300.png"
   t_assert_eq 300 "$(png_width "$work/shots/w300.png")" "DEVICE_SHOT_WIDTH is honoured"
   drv shot emulator-5554 "$work/shots/w200.png" --width 200
   t_assert_eq 200 "$(png_width "$work/shots/w200.png")" "--width wins over DEVICE_SHOT_WIDTH"
+elif h_have sips || h_have convert; then
+  t_assert_contains "$ERR" "full size" "a resize tool that cannot write leaves the screenshot full size with a note"
+  t_defer "screenshot downscaling needs a working sips or convert" "HARNESS_TEST_ONLY=test-driver-android bash tools/tests/run.sh"
 else
   t_assert_contains "$ERR" "full size" "without sips and convert the screenshot stays full size with a note"
 fi
@@ -398,36 +429,49 @@ t_assert_eq 2 "$RC" "serve of a missing directory exits 2"
 drv serve emulator-5556 "$work/site"
 t_assert_eq 10 "$RC" "serve on an offline device exits 10"
 drv serve emulator-5554 "$work/site"
-t_assert_eq 0 "$RC" "serve exits 0"
-case "$OUT" in
-  http://127.0.0.1:*/) port="${OUT#http://127.0.0.1:}"; port="${port%/}"; t_assert_eq 1 1 "serve prints one http URL" ;;
-  *) port=""; t__fail "serve prints one http URL, got [$OUT]" ;;
-esac
-if [ -n "$port" ]; then
-  t_assert_contains "$(cat "$STUB_STATE/reverse")" "emulator-5554 tcp:$port tcp:$port" "serve sets adb reverse"
-  if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
-    t_assert_eq 1 1 "the served port answers"
-  else
-    t__fail "the served port answers"
+if t_can_bind; then
+  t_assert_eq 0 "$RC" "serve exits 0"
+  case "$OUT" in
+    http://127.0.0.1:*/) port="${OUT#http://127.0.0.1:}"; port="${port%/}"; t_assert_eq 1 1 "serve prints one http URL" ;;
+    *) port=""; t__fail "serve prints one http URL, got [$OUT]" ;;
+  esac
+  if [ -n "$port" ]; then
+    t_assert_contains "$(cat "$STUB_STATE/reverse")" "emulator-5554 tcp:$port tcp:$port" "serve sets adb reverse"
+    if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+      t_assert_eq 1 1 "the served port answers"
+    else
+      t__fail "the served port answers"
+    fi
+    drv release emulator-5556
+    t_assert_eq 0 "$RC" "release of another device exits 0"
+    if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+      t_assert_eq 1 1 "releasing another device leaves the server running"
+    else
+      t__fail "releasing another device leaves the server running"
+    fi
+    drv release emulator-5554
+    t_assert_eq 0 "$RC" "release exits 0"
+    if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+      t__fail "release stops the server"
+    else
+      t_assert_eq 1 1 "release stops the server"
+    fi
+    t_assert_not_contains "$(cat "$STUB_STATE/reverse")" "tcp:$port" "release removes the adb reverse"
+    t_assert_eq "" "$(find "$ST/serve" -type f -name 'emulator-5554@*' ! -name '*.log' 2>/dev/null | tr -d '\n')" "release removes the server record"
+    drv release emulator-5554
+    t_assert_eq 0 "$RC" "release twice exits 0"
   fi
+else
+  t_assert_eq 1 "$RC" "serve fails without a listener"
+  t_assert_eq "" "$OUT" "serve without a listener prints no URL"
+  t_assert_eq "" "$(find "$ST/serve" -type f 2>/dev/null | tr -d '\n')" "serve without a listener leaves no record"
   drv release emulator-5556
   t_assert_eq 0 "$RC" "release of another device exits 0"
-  if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
-    t_assert_eq 1 1 "releasing another device leaves the server running"
-  else
-    t__fail "releasing another device leaves the server running"
-  fi
   drv release emulator-5554
   t_assert_eq 0 "$RC" "release exits 0"
-  if (: </dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
-    t__fail "release stops the server"
-  else
-    t_assert_eq 1 1 "release stops the server"
-  fi
-  t_assert_not_contains "$(cat "$STUB_STATE/reverse")" "tcp:$port" "release removes the adb reverse"
-  t_assert_eq "" "$(find "$ST/serve" -type f -name 'emulator-5554@*' ! -name '*.log' 2>/dev/null | tr -d '\n')" "release removes the server record"
   drv release emulator-5554
   t_assert_eq 0 "$RC" "release twice exits 0"
+  t_defer "serve needs a loopback listener" "HARNESS_TEST_ONLY=test-driver-android bash tools/tests/run.sh"
 fi
 
 # ---- boot, capacity guard and release of what the driver booted
@@ -501,6 +545,84 @@ else
   OUT="$(PATH="$work/onlyadb:$ORIG_PATH" DEVICE_FAKE_CAPACITY=0 "$BASH_BIN" "$DRV" boot --spec Pixel_9 2>"$work/err")" || RC=$?
   t_assert_eq 3 "$RC" "boot without an emulator binary exits 3"
 fi
+
+# ---- a release signals a recorded pid only while its command line still names the program
+# The refusing ps makes the library read the command line by its native way; the unknown uname leaves it no way.
+mkdir -p "$work/refused-ps" "$work/blind"
+printf '#!/bin/sh\nexit 1\n' >"$work/refused-ps/ps"
+cp "$work/refused-ps/ps" "$work/blind/ps"
+printf '#!/bin/sh\nprintf "Unknown\\n"\n' >"$work/blind/uname"
+chmod +x "$work/refused-ps/ps" "$work/blind/ps" "$work/blind/uname"
+
+# plant [word]: starts a sleeping process that is not a child of this shell and prints its pid.
+# It returns once the sleeper runs; the redirection keeps the sleeper off the runner's pipe.
+plant() {
+  local ready i=0
+  ready="$(mktemp "$work/ready.XXXXXX")"
+  python3 -I -c 'import os, sys, time; os.unlink(sys.argv[1]); time.sleep(60)' "$ready" "$@" >/dev/null 2>&1 </dev/null &
+  while [ -e "$ready" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  printf '%s\n' "$!"
+}
+
+pid_state() {
+  if kill -0 "$1" 2>/dev/null; then printf 'alive\n'; else printf 'gone\n'; fi
+}
+
+PID=""
+REC=""
+# plant_record <serve|emulator> [word]: a fresh world with a planted process recorded as that kind.
+plant_record() {
+  world "$LIVE"
+  PID="$(plant ${2+"$2"})"
+  mkdir -p "$ST/serve" "$ST/emulators"
+  if [ "$1" = serve ]; then
+    REC="$ST/serve/emulator-5554@9"
+    printf 'pid=%s\nport=9\ndir=%s\n' "$PID" "$work" >"$REC"
+  else
+    REC="$ST/emulators/emulator-5554"
+    printf 'pid=%s\navd=Stub\nlog=%s\n' "$PID" "$REC.log" >"$REC"
+  fi
+}
+
+for kind in serve emulator; do
+  word=http.server
+  [ "$kind" = serve ] || word=emulator
+
+  plant_record "$kind"
+  t_assert_contains "$(PATH="$work/refused-ps:$PATH" h_proc cmdline "$PID")" "time.sleep" "the planted command line is readable"
+  PATH="$work/refused-ps:$PATH" drv release emulator-5554
+  sleep 0.5
+  t_assert_eq 0 "$RC" "another command: release exits 0 ($kind record)"
+  t_assert_eq alive "$(pid_state "$PID")" "another command: $kind record pid stays alive"
+  t_assert_eq gone "$([ -e "$REC" ] && printf 'there\n' || printf 'gone\n')" "another command: $kind record is removed"
+  kill "$PID" 2>/dev/null || true
+
+  plant_record "$kind" "$word"
+  rc=0
+  PATH="$work/blind:$PATH" h_proc cmdline "$PID" >/dev/null 2>&1 || rc=$?
+  t_assert_eq 1 "$rc" "the stubs make the planted command line unreadable"
+  PATH="$work/blind:$PATH" drv release emulator-5554
+  sleep 0.5
+  t_assert_eq 0 "$RC" "unreadable command line: release exits 0 ($kind record)"
+  t_assert_eq alive "$(pid_state "$PID")" "unreadable command line: $kind record pid stays alive"
+  t_assert_eq gone "$([ -e "$REC" ] && printf 'there\n' || printf 'gone\n')" "unreadable command line: $kind record is removed"
+  kill "$PID" 2>/dev/null || true
+done
+
+# the control: the same read lets a release stop a process whose command line holds the guard word
+plant_record serve http.server
+PATH="$work/refused-ps:$PATH" drv release emulator-5554
+t_assert_eq 0 "$RC" "matching command line: release exits 0"
+tries=0
+while [ "$tries" -lt 30 ] && kill -0 "$PID" 2>/dev/null; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+t_assert_eq gone "$(pid_state "$PID")" "matching command line: serve record pid is stopped"
+kill "$PID" 2>/dev/null || true
 
 # ---- the stubs never reach a real tool
 t_assert_not_contains "$(cat "$STUBS/adb" "$STUBS/emulator")" "/opt/homebrew" "stubs name no real tool path"
