@@ -55,6 +55,9 @@ run_pin "$real" '2.1.346 (Claude Code)'
 t_assert_eq 0 "$PIN_RC" "shipped list accepts 2.1.346 (Claude Code)"
 t_assert_eq "" "$PIN_OUT" "accepted line prints nothing on stdout"
 
+run_pin "$real" '2.1.354 (Claude Code)'
+t_assert_eq 0 "$PIN_RC" "shipped list accepts 2.1.354 (Claude Code)"
+
 run_pin "$real" '2.1.337 (Claude Code)'
 t_assert_eq 1 "$PIN_RC" "shipped list rejects 2.1.337 (Claude Code)"
 t_assert_contains "$PIN_ERR" "2.1.337" "rejection names the version"
