@@ -28,7 +28,7 @@ t_assert_eq '["hooks","permissions","sandbox"]' "$(jq -c 'keys' "$S")" "settings
 t_assert_eq '["SessionStart","StopFailure"]' "$(jq -c '.hooks | keys' "$S")" "hooks keys"
 t_assert_eq '["allowUnsandboxedCommands","autoAllowBashIfSandboxed","enabled","failIfUnavailable","filesystem","network"]' \
   "$(jq -c '.sandbox | keys' "$S")" "sandbox keys"
-t_assert_eq '["allowWrite","denyRead"]' "$(jq -c '.sandbox.filesystem | keys' "$S")" "sandbox filesystem keys"
+t_assert_eq '["allowRead","allowWrite","denyRead"]' "$(jq -c '.sandbox.filesystem | keys' "$S")" "sandbox filesystem keys"
 t_assert_eq '["allowedDomains","strictAllowlist"]' "$(jq -c '.sandbox.network | keys' "$S")" "sandbox network keys"
 t_assert_eq '["allow","blockReadsOutsideWorkingDirectories","blockWritesOutsideWorkingDirectories","deny"]' \
   "$(jq -c '.permissions | keys' "$S")" "permissions keys"
@@ -57,6 +57,14 @@ t_assert_exit 0 jq -e '.sandbox.filesystem.allowWrite == ["./"]' "$S"
 t_assert_exit 0 jq -e 'all(.sandbox.filesystem.allowWrite[]; contains("HARNESS_HOME") | not)' "$S"
 plant '.sandbox.filesystem.allowWrite += ["HARNESS_HOME"]' planted-write-root.json
 t_assert_exit 1 jq -e '.sandbox.filesystem.allowWrite == ["./"]' "$work/planted-write-root.json"
+
+# ---- read roots: only the tool directories the capability fingerprint resolves
+reads_ok='.sandbox.filesystem.allowRead == ["~/.local/bin","~/.local/share/claude","~/.nvm/versions"]'
+t_assert_exit 0 jq -e "$reads_ok" "$S"
+plant '.sandbox.filesystem.allowRead += ["~"]' planted-read-home.json
+plant 'del(.sandbox.filesystem.allowRead)' planted-read-none.json
+t_assert_exit 1 jq -e "$reads_ok" "$work/planted-read-home.json"
+t_assert_exit 1 jq -e "$reads_ok" "$work/planted-read-none.json"
 
 # ---- Read rules derived from deny-list.json (never a copied list)
 # shellcheck disable=SC2016 # jq variables, not shell expansions

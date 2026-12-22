@@ -125,6 +125,7 @@ Owner-only acts, in this order:
 - Holding 2.1.346 is the owner's act: set `DISABLE_AUTOUPDATER=1` in the `env` of the user settings and read the `Auto-updates` line of `claude doctor`. In this release no card edits user settings. The check is recorded as `DEFERRED (owner-consent): claude doctor  # read the Auto-updates line`.
 - Both launchers use the mode set `dontAsk` only: `--permission-mode dontAsk` with `--permission-prompts none`. The modes `auto`, `acceptEdits`, `plan` and `bypassPermissions` are refused. `HARNESS_RUN_PERMISSION_MODE` unset or empty means `dontAsk`; any other value is refused.
 - Before the install order is done, the unattended launch refuses and fails closed. The launch check tests the pinned `claude` version, `srt` on PATH, that `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set, and the template auto-allow.
+- From 0.3.3 the sandbox of an unattended launch may also read `~/.local/bin`, `~/.local/share/claude` and `~/.nvm/versions`. Without them `claude` and `node` resolve differently inside the sandbox than outside, and the preflight of every stage and card refuses with a stale capability file.
 - The new default of `$HARNESS_HOME` is described once in the section "Default data directory" above (see Default data directory).
 
 Rollback: a revert does not change an installed `claude`, `srt` or the user settings; the owner undoes those by hand; the shared paragraph above applies.
