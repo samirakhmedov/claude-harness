@@ -63,6 +63,7 @@ set -euo pipefail
 # auto_mode_unchecked `no_verdict`). The word transcript writes the line of a scratch transcript to
 # `$STUB_TRANSCRIPT_DIR/stub-<ID>.jsonl` (appended, so repeated launches stay one file); it combines with any
 # word, hang included, and STUB_TRANSCRIPT_DIR is required when the word is used.
+# denyafter (with merge): the final result of a merged and closed card lists one refused Bash command.
 # Argv record: every launch writes its arguments, one token per line, to `$STUB_ROOT/argv/<ID>.<n>`, where n
 # is one more than the number of files already recorded for that card id (1, 2, 3, ...).
 # Environment record: every launch also writes the line `HARNESS_HOME=<value or unset>` to
@@ -159,7 +160,7 @@ denysys=no denyres=no denyclass=no denyunchecked=no transcript=no
 scratch=no scratchlink=no refused=no viacommit=no wtswap=no
 linger=no bglive=no bghang=no
 cut=no cutalways=no resumecost=""
-gatepark=no gateboard=no
+gatepark=no gateboard=no denyafter=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -206,6 +207,7 @@ for w in $words; do
     gateboard) gateboard=yes ;;
     viacommit) viacommit=yes ;;
     wtswap) wtswap=yes ;;
+    denyafter) denyafter=yes ;;
   esac
 done
 if [ -n "$resume" ] && [ -n "$resumecost" ]; then cost="$resumecost"; fi
@@ -464,6 +466,11 @@ if [ "$merge" = yes ]; then
     emit_result error_during_execution true "merge exit $mrc"
     finish 1
   fi
+fi
+if [ "$denyafter" = yes ]; then
+  printf '%s\n' '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_cards_a1","decision_reason_type":"mode"}'
+  jq -nc --argjson cost "$cost" '{type: "result", subtype: "success", is_error: false, result: "card finished", total_cost_usd: $cost, session_id: "sess-cards-1", permission_denials: [{tool_name: "Bash", tool_use_id: "toolu_cards_a1", tool_input: {command: "export PATH=/x"}}]}'
+  finish 0
 fi
 emit_result success false "card finished"
 if [ "$badutf8" = yes ]; then printf '\377\376\n'; fi

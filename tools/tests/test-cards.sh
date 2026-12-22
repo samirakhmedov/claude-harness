@@ -1329,6 +1329,18 @@ loop --max-usd 5
 t_assert_eq 0 "$RC" "a write denial does not fail the run: $OUT"
 t_assert_eq blocked "$(cstatus "$C1")" "a card with a denied write is blocked"
 t_assert_eq 1 "$(grep -c '^PERMISSION-DENIED: tool=Write ' "$P/.tasks/$C1/execution/unattended/PARKED.md" 2>/dev/null || true)" "a denied write is parked"
+# a refused command does not park a card that merged and closed its task
+newproj g-denydone
+addcard "$C1" "merge denyafter"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+XENV=()
+t_assert_eq 0 "$RC" "a finished card with a denial: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "a merged card with a denial is done"
+t_assert_contains "$(report)" "DENIED $C1: 1 permission denial(s)"
+t_assert_contains "$(report)" "DONE $C1: merged"
+t_assert_not_contains "$(report)" "BLOCKED $C1"
 # negative: a card that ends without closing and without a denial parks nothing
 newproj g-nodeny
 addcard "$C1" nodone
@@ -2314,6 +2326,11 @@ mkdir -p "$P/.tasks/$C1"
 t_assert_eq no "$([ -e "$P/.tasks/$C1/execution/owner-checks.md" ] || [ -e "$P/.tasks/$C1/execution/live-budget.json" ] && echo yes || echo no)" "fixture has neither file"
 t_assert_exit 0 "$PBIN/harness-verify" owner-checks "$P/.tasks/$C1"
 t_assert_exit 0 "$PBIN/harness-verify" budget "$P/.tasks/$C1"
+
+# an unattended session refuses a command that sets PATH, so no command text asks for it
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
+t_assert_eq "" "$(grep -lE 'export PATH=|(^|[^A-Z_])PATH="\$\{CLAUDE_PLUGIN_ROOT' "$PLUG"/commands/*.md "$PLUG"/agents/*.md || true)" "no command or agent text sets PATH"
+t_assert_eq yes "$(grep -qF -- 'Write the full path in every Bash call' "$RUNCARD_MD" && echo yes || echo no)" "run-card.md asks for full script paths"
 
 # the waiting rule of the card session
 for t in 'run_in_background: false' 'run_in_background: true' 3600000 7200000 540 ScheduleWakeup Monitor 'continued session'; do

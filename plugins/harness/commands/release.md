@@ -24,11 +24,9 @@ Run the task-specific checks through the Bash tool, with the id you read from th
 
 `"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage release --task <TASK_ID> --plugin-root "${CLAUDE_PLUGIN_ROOT}"`
 
-Stop on any non-zero exit and report its stderr unchanged. Do nothing else before this step passes. It refuses the stage unless the build ledger is complete, `phases.execution.status` is `done` and the verification verdict is PASS or PASS-WITH-DEFERRED. Read `TASK_DIR`, `HARNESS_ROOT` and `LADDER_PROFILE` from its output. Then put the plugin scripts on the path for the rest of this command:
+Stop on any non-zero exit and report its stderr unchanged. Do nothing else before this step passes. It refuses the stage unless the build ledger is complete, `phases.execution.status` is `done` and the verification verdict is PASS or PASS-WITH-DEFERRED. Read `TASK_DIR`, `HARNESS_ROOT` and `LADDER_PROFILE` from its output.
 
-```bash
-export PATH="${CLAUDE_PLUGIN_ROOT}/bin:$PATH"
-```
+The names `harness-<name>` below are the scripts in `${CLAUDE_PLUGIN_ROOT}/bin`. Write the full path in every Bash call, for example `"${CLAUDE_PLUGIN_ROOT}/bin/harness-state" get "$TASK_DIR" status`. Never set `PATH`: an unattended session refuses a command that changes it.
 
 ## Step 1: resolve and start
 

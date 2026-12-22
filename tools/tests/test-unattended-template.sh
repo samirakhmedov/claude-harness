@@ -100,8 +100,16 @@ t_assert_exit 1 jq -e "$allow_ok" "$work/planted-reads-open.json"
 t_assert_exit 1 jq -e "$allow_ok" "$work/planted-writes-open.json"
 t_assert_exit 1 jq -e "$no_web" "$work/planted-web-fetch.json"
 t_assert_exit 1 jq -e "$no_web" "$work/planted-web-search.json"
-t_assert_exit 0 jq -e '.permissions.allow == ["Read","Edit","Write","Agent","Skill","TodoWrite"]' "$S"
+t_assert_exit 0 jq -e '.permissions.allow == ["Read","Edit","Write","Bash","Agent","Skill","TodoWrite"]' "$S"
 t_assert_exit 0 jq -e 'all(.permissions.allow[]; startswith("Bash(") | not)' "$S"
+
+# every command is allowed only because every command stays in the sandbox
+bash_boxed='(.permissions.allow | index("Bash") | not) or (.sandbox.enabled and .sandbox.failIfUnavailable and (.sandbox.allowUnsandboxedCommands == false) and ((.sandbox.excludedCommands // []) == []))'
+t_assert_exit 0 jq -e "$bash_boxed" "$S"
+plant '.sandbox.excludedCommands = ["git *"]' planted-excluded.json
+for f in planted-disabled planted-no-fail planted-unsandboxed planted-excluded; do
+  t_assert_exit 1 jq -e "$bash_boxed" "$work/$f.json"
+done
 
 # ---- web rules and the allowlist
 t_assert_exit 1 grep -n 'WebFetch(domain:\*)' "$S" "$A"
@@ -114,7 +122,7 @@ t_assert_exit 0 jq -e '(.core | length) == (.core | unique | length)' "$A"
 t_assert_exit 0 jq -e 'all(.core[], .deny[]; test("[,\n]") | not)' "$A"
 session='["Agent","Skill","TodoWrite"]'
 t_assert_eq "$session" "$(jq -c '.core[-3:]' "$A")" "allowlist ends with the session tools"
-t_assert_eq "$session" "$(jq -c '.permissions.allow[3:]' "$S")" "settings allow ends with the session tools"
-t_assert_eq "$(jq -c '.core[-3:]' "$A")" "$(jq -c '.permissions.allow[3:]' "$S")" "session tools agree between allowlist and settings"
+t_assert_eq "$session" "$(jq -c '.permissions.allow[-3:]' "$S")" "settings allow ends with the session tools"
+t_assert_eq "$(jq -c '.core[-3:]' "$A")" "$(jq -c '.permissions.allow[-3:]' "$S")" "session tools agree between allowlist and settings"
 
 t_summary

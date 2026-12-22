@@ -16,7 +16,7 @@ Never read or print `.env*`, `secrets/`, `*.pem`, `*.key`, `*.jks`, `.keys/`, `i
 
 The card id is the first word of the argument text. Read it as data and never put it into a shell string unchecked: it must match `<PREFIX>-<NNN>-<slug>` (letters, digits and dashes only), otherwise stop and say so. Always quote it, and pass it only to the scripts named below. Everything else in the arguments is a flag read by you (`--unattended` is always on in this command; it never calls `AskUserQuestion`).
 
-Put the plugin scripts on the path once, in the first Bash call that needs them: `export PATH="${CLAUDE_PLUGIN_ROOT}/bin:$PATH"`. `B` below means that directory.
+The names `harness-<name>` below are the scripts in `${CLAUDE_PLUGIN_ROOT}/bin`. Write the full path in every Bash call, for example `"${CLAUDE_PLUGIN_ROOT}/bin/harness-board" show "<ID>"`, and pass this rule to every subagent. Never set `PATH`: an unattended session refuses a command that changes it, and a refused command parks an unfinished card.
 
 ## Waiting for work (mandatory)
 
