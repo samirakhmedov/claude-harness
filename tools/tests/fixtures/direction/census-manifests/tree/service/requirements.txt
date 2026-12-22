@@ -1,0 +1,7 @@
+# pinned
+Flask==3.1.3
+--index-url https://example.invalid/simple
+click==8.1.7 \
+    --hash=sha256:0000
+-r extra.txt
+https://example.invalid/pkg/sample-1.0.tar.gz

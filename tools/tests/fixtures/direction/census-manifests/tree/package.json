@@ -1,0 +1,8 @@
+{
+  "name": "sample-web",
+  "workspaces": ["packages/*"],
+  "engines": {"node": ">=22"},
+  "dependencies": {"express": "5.3.0", "vue": "3.5.48", "@angular/core": "22.3.4"},
+  "devDependencies": {"typescript": "5.9.0"},
+  "optionalDependencies": {"fsevents": "2.3.3"}
+}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'gradlew %s\n' "$*" >>"${KIT_CALLS:?}"
+exit 99
