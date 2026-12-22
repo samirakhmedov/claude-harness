@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stub of a network client for tests: records the call as one line and fails, never contacts anything.
+# KIT_CALLS (required): file that gets one line per call, the program name and its arguments, with CR and LF
+# replaced by a space.
+# Exit codes: 99 the call was recorded; any other non-zero code when KIT_CALLS is unset or cannot be written.
+set -euo pipefail
+
+calls="${KIT_CALLS:?}"
+
+line=${0##*/}
+for arg in "$@"; do
+  line="$line $arg"
+done
+nl=$'\n'
+cr=$'\r'
+line=${line//$nl/ }
+line=${line//$cr/ }
+printf '%s\n' "$line" >>"$calls"
+exit 99

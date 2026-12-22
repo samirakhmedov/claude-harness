@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stub of claude for tests: records the call as one line, never contacts anything.
+# KIT_CALLS (required): file that gets one line per call, the program name and its arguments, with CR and LF
+# replaced by a space.
+# KIT_CLAUDE_REPLAY (optional): a recorded output, printed unchanged to stdout. Stdin is never read.
+# Exit codes: 0 the recording was replayed; 98 KIT_CLAUDE_REPLAY is not a readable regular file; 99 no
+# recording was requested; any other non-zero code when KIT_CALLS is unset or cannot be written.
+set -euo pipefail
+
+calls="${KIT_CALLS:?}"
+
+line=${0##*/}
+for arg in "$@"; do
+  line="$line $arg"
+done
+nl=$'\n'
+cr=$'\r'
+line=${line//$nl/ }
+line=${line//$cr/ }
+printf '%s\n' "$line" >>"$calls"
+
+if [ -n "${KIT_CLAUDE_REPLAY:-}" ]; then
+  if [ -f "$KIT_CLAUDE_REPLAY" ] && [ -r "$KIT_CLAUDE_REPLAY" ]; then
+    cat <"$KIT_CLAUDE_REPLAY"
+    exit 0
+  fi
+  printf '%s: KIT_CLAUDE_REPLAY is not a readable regular file: %s\n' "${0##*/}" "$KIT_CLAUDE_REPLAY" >&2
+  exit 98
+fi
+exit 99
