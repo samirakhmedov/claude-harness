@@ -37,3 +37,11 @@
 2026-12-12T01:44:00Z STOP lane 1: another lane stopped the run: USD cap reached
 2026-12-12T01:44:10Z STOP lane 2: another lane stopped the run: USD cap reached
 2026-12-12T01:44:20Z STOP lane 3: another lane stopped the run: USD cap reached
+2026-12-12T02:00:00Z launch card card-n1
+2026-12-12T02:00:10Z card card-n1 ended: exit 0, class failed
+2026-12-12T02:00:11Z BLOCKED card-n1: the session preflight refused the card: the capability file is stale
+2026-12-12T02:01:00Z RESUME card-n2: the session ended its turn with work still running; continuing the same session (1 of 2)
+2026-12-12T02:02:00Z FAILED card-n2: work was still running when the session ended, after 1 continuation(s), exit 0
+2026-12-12T02:03:00Z BLOCKED card-n3: parked at an owner gate; the run continues
+2026-12-12T02:04:00Z DONE card-n4: already merged aaaaaaa..bbbbbbb; finished from the recorded state with no session
+2026-12-12T02:05:00Z BLOCKED card-n5: the process stayed alive after its result event, exit 143; the card is not relaunched

@@ -44,7 +44,8 @@ CLASS_IDS="preflight-exit-10 preflight-exit-12 preflight-exit-other unregistered
 identical-revision-loop plan-defect replan-threshold park-reason network-host-block usage-limit-wait stuck-kill
 result-linger-kill stage-timeout retry-exhaustion smoke-red-merge permission-denial deferred-gate
 owner-defect-after-done device-tool-contention scope-violation tests-touched-to-pass usd-cap-stop auth-expired
-card-failed"
+card-failed session-preflight-refused turn-ended-work-running owner-gate-park already-merged
+result-linger-unfinished"
 
 # ---------------------------------------------------------------- helpers
 
@@ -355,6 +356,11 @@ t_assert_exit 1 cite_check "$work/no-such-output.json" "$PROJ"
 
 oracle_check "$J1"
 t_assert_eq "" "$(cat "$work/oracle.out")" "every class matches the hand-derived counts and citations"
+t_assert_eq 1 "$(jq_val "$J1" '.classes["session-preflight-refused"].count')" "newclass: a refused session preflight is counted once"
+t_assert_eq 2 "$(jq_val "$J1" '.classes["turn-ended-work-running"].count')" "newclass: a resume and the exhausted failure are two counts"
+t_assert_eq 1 "$(jq_val "$J1" '.classes["owner-gate-park"].count')" "newclass: an owner gate park is counted once"
+t_assert_eq 1 "$(jq_val "$J1" '.classes["already-merged"].count')" "newclass: an already merged card is counted once"
+t_assert_eq 1 "$(jq_val "$J1" '.classes["result-linger-unfinished"].count')" "newclass: an unfinished lingering card is counted once"
 
 jq '.classes["stuck-kill"].count = 99' "$J1" >"$work/mut-count.json"
 oracle_check "$work/mut-count.json"
@@ -379,8 +385,8 @@ t_assert_contains "$J1_TEXT" '"projects/job-beta/.night/2026-12-12/driver.log:1"
 t_assert_eq true "$(has_cite preflight-exit-10 'projects/job-beta/.night/2026-12-12/driver.log:1')" "preflight exit 10 cites the second project"
 
 want_ids="$(printf '%s\n' "$CLASS_IDS" | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort)"
-t_assert_eq "$want_ids" "$(jq_val "$J1" '.classes | keys[]')" "the class key set is the 25 ids"
-t_assert_eq 25 "$(jq_val "$J1" '.classes | length')" "twenty-five classes are present"
+t_assert_eq "$want_ids" "$(jq_val "$J1" '.classes | keys[]')" "the class key set is the 30 ids"
+t_assert_eq 30 "$(jq_val "$J1" '.classes | length')" "thirty classes are present"
 t_assert_eq 0 "$(jq_val "$J1" '[.classes | to_entries[] | select((.value | keys) != ["by","citations","cost","count","outcome","root_cause"])] | length')" "every class has the six keys"
 t_assert_eq 0 "$(jq_val "$J1" '[.classes | to_entries[] | select((.value.cost | keys) != ["events","owner_events","rounds","seconds","usd"])] | length')" "every class has the five cost keys"
 t_assert_eq 0 "$(jq_val "$J1" '[.classes[] | select(.outcome.kind | IN("requirement","lesson","no-action") | not)] | length')" "every outcome kind is requirement, lesson or no-action"
@@ -448,7 +454,7 @@ mkdir -p "$T_HOME/Projects" "$T_HH"
 run_retro "$P_REAL" -- collect failures --out "$work/out-empty"
 t_assert_eq 0 "$RR_RC" "an empty projects root exits 0: $RR_ERR"
 JE="$work/out-empty/failures.json"
-t_assert_eq 25 "$(jq_val "$JE" '.classes | length')" "an empty projects root still lists 25 classes"
+t_assert_eq 30 "$(jq_val "$JE" '.classes | length')" "an empty projects root still lists 30 classes"
 t_assert_eq 0 "$(jq_val "$JE" '[.classes[] | select(.count != 0 or (.citations | length) != 0)] | length')" "an empty projects root has every count 0 and no citation"
 t_assert_exit 0 cite_check "$JE" "$T_HOME/Projects"
 

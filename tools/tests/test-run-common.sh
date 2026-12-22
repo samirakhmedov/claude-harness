@@ -1056,7 +1056,9 @@ for gd_kind in task card; do
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow == ($a + ["WebSearch", "WebFetch"])' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind allows the guard list plus the two web names"
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow[:-2] == $a and .permissions.allow[-2:] == ["WebSearch", "WebFetch"]' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the existing rules first, then WebSearch, then WebFetch"
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e '(.permissions.allow | index("Bash(./gradlew:*)")) != null and (.permissions.allow | index("Bash(adb:*)")) != null and (.permissions.allow | index("Read")) != null' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the pack and template allow rules"
-  t_assert_eq "$(printf '%s' "$RC_SETTINGS" | jq -S -c 'del(.permissions.allow)')" "$(printf '%s' "$GD_VAL" | jq -S -c 'del(.permissions.allow)')" "rc_launch_args $gd_kind leaves deny, sandbox and every other key unchanged"
+  # a card value also carries the read entries of the tool files (tested in the ending1 cases below)
+  if [ "$gd_kind" = card ]; then gd_del='del(.permissions.allow, .sandbox.filesystem.allowRead)'; else gd_del='del(.permissions.allow)'; fi
+  t_assert_eq "$(printf '%s' "$RC_SETTINGS" | jq -S -c "$gd_del")" "$(printf '%s' "$GD_VAL" | jq -S -c "$gd_del")" "rc_launch_args $gd_kind leaves deny, sandbox and every other key unchanged"
   t_assert_eq "$gd_base_settings" "$RC_SETTINGS" "rc_launch_args $gd_kind leaves RC_SETTINGS byte-identical"
   t_assert_not_contains "$GD_VAL" "WebFetch(" "rc_launch_args $gd_kind adds no domain-scoped WebFetch rule"
   t_assert_eq "$RC_DATA_DIR" "$(printf '%s\n' "${CMD[@]}" | awk 'p { print; exit } $0 == "--add-dir" { p = 1 }')" "rc_launch_args $gd_kind keeps the data directory argument"
@@ -1103,6 +1105,224 @@ t_assert_eq 2 "$rc" "rc_launch_args task without a passing guard returns 2"
 t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc_launch_args task names the missing guard"
 rc_launch_args task 2>/dev/null || true
 t_assert_eq 0 "${#CMD[@]}" "rc_launch_args task without a passing guard appends nothing"
+
+# ---- ending 1: a card launch, and only a card launch, gets read entries for the exact fingerprinted tool files
+# A scratch HOME holds the tools and a scratch bin directory comes first on PATH. No real secret location is
+# touched: the secret-like names are scratch names, kept in variables.
+SEC_ENV=".env"
+SEC_RSA="id_rsa"
+SEC_KEYS=".keys"
+SEC_SSH=".ssh"
+SEC_AWS=".aws"
+SEC_KUBE=".kube"
+SEC_GPG=".gnupg"
+SEC_DIR="secrets"
+SEC_GH=".config/gh"
+SEC_PEM="tool.pem"
+SEC_KEY="tool.KEY"
+SEC_JKS="tool.jks"
+
+rd="$gd/read"
+rd_home="$rd/home"
+rd_bin="$rd_home/bin"
+rd_pat="$rd_home/pkg[1]/bin"
+mkdir -p "$rd_bin" "$rd_pat"
+rd_home_real="$(h_realpath "$rd_home")"
+# rd_tool FILE: an executable regular file
+rd_tool() {
+  mkdir -p "${1%/*}"
+  printf '#!/bin/sh\nexit 0\n' >"$1"
+  chmod 755 "$1"
+}
+# a plain link to a target
+rd_tool "$rd_home/opt/node/bin/node"
+ln -s "$rd_home/opt/node/bin/node" "$rd_bin/node"
+# a chain of relative links
+rd_tool "$rd_home/opt/gh/v1/gh"
+ln -s v1/gh "$rd_home/opt/gh/current"
+ln -s ../opt/gh/current "$rd_bin/gh"
+# a tool found in a directory whose name holds pattern characters
+rd_tool "$rd_pat/brew"
+# a link into a secret directory and links to secret-like file names
+rd_tool "$rd_home/$SEC_SSH/docker-bin"
+ln -s "$rd_home/$SEC_SSH/docker-bin" "$rd_bin/docker"
+rd_tool "$rd_home/opt/certs/$SEC_PEM"
+ln -s "$rd_home/opt/certs/$SEC_PEM" "$rd_bin/tmux"
+rd_tool "$rd_home/opt/certs/$SEC_KEY"
+ln -s "$rd_home/opt/certs/$SEC_KEY" "$rd_bin/sbx"
+# a middle hop in a secret directory, with a harmless target
+rd_tool "$rd_home/opt/sc/shellcheck"
+mkdir -p "$rd_home/$SEC_AWS"
+ln -s "$rd_home/opt/sc/shellcheck" "$rd_home/$SEC_AWS/hop"
+ln -s "$rd_home/$SEC_AWS/hop" "$rd_bin/shellcheck"
+# a symlinked directory that resolves into a secret directory
+rd_tool "$rd_home/$SEC_KUBE/adb"
+ln -s "$rd_home/$SEC_KUBE" "$rd_home/opt/alias"
+ln -s "$rd_home/opt/alias/adb" "$rd_bin/adb"
+# two tools that share one target
+rd_tool "$rd_home/opt/shared/multi"
+ln -s "$rd_home/opt/shared/multi" "$rd_bin/timeout"
+ln -s "$rd_home/opt/shared/multi" "$rd_bin/shasum"
+
+gd_pass "a gradlew project for the tool read entries" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
+rd_base="$RC_SETTINGS"
+rd_save_home="$HOME"
+rd_save_path="$PATH"
+export HOME="$rd_home"
+PATH="$rd_bin:$rd_pat:/bin:$PATH"
+hash -r
+gd_web_call card
+rd_card="$GD_VAL"
+gd_web_call build
+rd_build="$GD_VAL"
+gd_web_call
+rd_none="$GD_VAL"
+gd_web_call task
+rd_task="$GD_VAL"
+export HOME="$rd_save_home"
+PATH="$rd_save_path"
+hash -r
+
+rd_list="$(printf '%s' "$rd_card" | jq -r '.sandbox.filesystem.allowRead[]?' 2>/dev/null || true)"
+# rd_count PATH: how many entries of the read list are exactly PATH
+rd_count() { printf '%s\n' "$rd_list" | grep -cxF -- "$1" || true; }
+
+t_assert_eq 1 "$(rd_count "$rd_bin/node")" "ending1: a tool link is listed"
+t_assert_eq 1 "$(rd_count "$rd_home/opt/node/bin/node")" "ending1: the link target is listed"
+t_assert_eq 1 "$(rd_count "$rd_bin/gh")" "ending1: the first link of a relative chain is listed"
+t_assert_eq 1 "$(rd_count "$rd_home_real/opt/gh/current")" "ending1: the relative hop is resolved and listed"
+t_assert_eq 1 "$(rd_count "$rd_home_real/opt/gh/v1/gh")" "ending1: the target of a relative chain is listed"
+t_assert_eq 1 "$(rd_count "$rd_home_real/opt/shared/multi")" "ending1: a shared target is listed once"
+t_assert_eq 0 "$(printf '%s' "$rd_card" | jq -r '.sandbox.filesystem.allowRead // [] | length - (unique | length)' 2>/dev/null || true)" "ending1: the read list has no duplicate"
+t_assert_not_contains "$rd_list" "pkg[1]" "ending1: a path with pattern characters is not listed"
+for e in docker tmux sbx shellcheck adb; do
+  t_assert_eq 0 "$(rd_count "$rd_bin/$e")" "ending1: the link of $e is not listed when it leads to a secret location"
+done
+for e in "$SEC_SSH/" "$SEC_PEM" "$SEC_KEY" "$SEC_AWS/" "opt/sc/shellcheck" "$SEC_KUBE/" "opt/alias/"; do
+  t_assert_not_contains "$rd_list" "$rd_home/$e" "ending1: no entry under $e"
+  t_assert_not_contains "$rd_list" "$rd_home_real/$e" "ending1: no resolved entry under $e"
+done
+t_assert_not_contains "$rd_list" "$SEC_PEM" "ending1: no entry names the certificate file"
+t_assert_not_contains "$rd_list" "$SEC_KEY" "ending1: no entry names the key file"
+rd_bad=""
+while IFS= read -r e; do
+  [ -n "$e" ] || continue
+  if [ -d "$e" ] || [ ! -f "$e" ]; then rd_bad="$rd_bad $e"; fi
+done <<<"$rd_list"
+t_assert_eq "" "$rd_bad" "ending1: no entry is a directory or a missing file"
+t_assert_eq 0 "$(rd_count /bin/bash)" "ending1: a tool outside the hidden roots is not listed"
+t_assert_eq "$(printf '%s' "$rd_base" | jq -S -c 'del(.permissions.allow, .sandbox.filesystem.allowRead)')" "$(printf '%s' "$rd_card" | jq -S -c 'del(.permissions.allow, .sandbox.filesystem.allowRead)')" "ending1: a card value changes nothing else"
+t_assert_eq "$rd_base" "$rd_build" "ending1: a build launch gets the guarded value unchanged"
+t_assert_eq "$rd_base" "$rd_none" "ending1: a launch without a kind gets the guarded value unchanged"
+t_assert_eq 0 "$(printf '%s' "$rd_task" | jq -e '.sandbox.filesystem | has("allowRead") | not' >/dev/null && echo 0 || echo 1)" "ending1: a task launch gets no read entry"
+t_assert_eq "$rd_base" "$RC_SETTINGS" "ending1: RC_SETTINGS is byte-identical after a card call"
+
+# the secret filter, name by name
+for e in "/h/$SEC_ENV" "/h/${SEC_ENV}.local" "/h/a/$SEC_PEM" "/h/a/$SEC_KEY" "/h/a/$SEC_JKS" "/h/$SEC_RSA" "/h/${SEC_RSA}.pub" \
+  "/h/$SEC_DIR/t" "/h/$SEC_KEYS/t" "/h/$SEC_SSH/t" "/h/$SEC_AWS/t" "/h/$SEC_KUBE/t" "/h/$SEC_GPG/t" "/h/$SEC_GH/t" "/H/.SSH/t"; do
+  t_assert_exit 0 rc__card_secret_path "$e"
+done
+for e in /h/bin/node /h/.config/ghostty/t "/h/${SEC_DIR}-tool/t" "/h/${SEC_SSH}x/t" /h/pemtool/t; do
+  t_assert_exit 1 rc__card_secret_path "$e"
+done
+
+# the reader of a refused session preflight
+rd_refusal='Shell command failed for pattern "harness-preflight --stage prepare": [stderr]
+first cause line
+harness-preflight: run /harness:setup'
+# rd_result NUM_TURNS TEXT: one result event
+rd_result() { jq -nc --argjson n "$1" --arg r "$2" '{type: "result", subtype: "success", is_error: false, num_turns: $n, result: $r}'; }
+# rd_read: runs the reader on the scratch stream, keeps its status in RD_RC and its output in RD_OUT
+rd_read() {
+  RD_RC=0
+  RD_OUT="$(rc_preflight_refusal "$rd/stream.jsonl" 2>/dev/null)" || RD_RC=$?
+}
+{
+  printf '%s\n' '{"type":"system","subtype":"init","session_id":"s"}' 'not json'
+  rd_result 0 "$rd_refusal"
+} >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 first cause line" "$RD_RC $RD_OUT" "ending1: the message is the first line after the stderr marker"
+rd_result 0 "${rd_refusal//$'\n'/$'\r\n'}" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 first cause line" "$RD_RC $RD_OUT" "ending1: carriage returns are removed"
+rd_result 0 'Shell command failed for pattern "x": boom
+other line
+harness-preflight: run /harness:setup' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 harness-preflight: run /harness:setup" "$RD_RC $RD_OUT" "ending1: without the marker the harness-preflight line is the message"
+rd_result 3 "$rd_refusal" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a session that ran turns is not a refusal"
+rd_result 0 "I saw: $rd_refusal" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: another result text is not a refusal"
+rd_result 0 'Shell command failed for pattern "other-command": [stderr]
+boom' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: another failed command is not a preflight refusal"
+{
+  rd_result 0 "$rd_refusal"
+  rd_result 2 "done"
+} >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: only the last result event counts"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s"}' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a stream without a result is not a refusal"
+rm -f "$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a missing stream is not a refusal"
+
+# the state of the last turn of a stream: open, held (a background task is listed) or final
+ts="$work/turn"
+mkdir -p "$ts"
+TS_INIT='{"type":"system","subtype":"init","session_id":"s"}'
+TS_RESULT='{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+TS_BUSY='{"type":"system","subtype":"background_tasks_changed","tasks":[{"type":"local_agent"}]}'
+TS_IDLE='{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+# ts_read LINE...: writes the lines as the scratch stream and prints the state the reader gives
+ts_read() {
+  printf '%s\n' "$@" >"$ts/stream.jsonl"
+  rc_turn_state "$ts/stream.jsonl" 2>/dev/null || true
+}
+t_assert_eq final "$(ts_read "$TS_RESULT")" "ending5: a result closes the turn"
+t_assert_eq final "$(ts_read "$TS_INIT" "$TS_RESULT" 'not json' '7' '{"type":"rate_limit_event"}')" "ending5: other lines do not open the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"assistant","message":{}}')" "ending5: an assistant event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"user","message":{}}')" "ending5: a user event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" "$TS_INIT")" "ending5: a new init event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"system","subtype":"task_started"}')" "ending5: a started task opens the turn"
+t_assert_eq held "$(ts_read "$TS_INIT" "$TS_BUSY" "$TS_RESULT")" "ending5: a listed background task holds a closed turn"
+t_assert_eq held "$(ts_read "$TS_RESULT" "$TS_BUSY")" "ending5: a task listed after the result holds it"
+t_assert_eq final "$(ts_read "$TS_BUSY" "$TS_RESULT" "$TS_INIT" "$TS_IDLE" "$TS_RESULT")" "ending5: an emptied list after a new result is final"
+t_assert_eq open "$(ts_read "$TS_INIT" "$TS_IDLE")" "ending5: a stream without a result is open"
+rm -f "$ts/stream.jsonl"
+t_assert_eq open "$(rc_turn_state "$ts/stream.jsonl" 2>/dev/null || true)" "ending5: a missing stream is open"
+
+# cut work: a turn that ended while work was still running
+cw="$work/cut"
+mkdir -p "$cw"
+CW_KILLED='{"type":"system","subtype":"task_updated","patch":{"status":"killed"}}'
+CW_STOPPED='{"type":"system","subtype":"task_updated","patch":{"status":"stopped"}}'
+CW_DONE='{"type":"system","subtype":"task_updated","patch":{"status":"completed"}}'
+CW_SUBKILL='{"type":"result","subtype":"success","is_error":false,"result":"ok","subagent_stats":{"killed":{"system":1}}}'
+CW_NOKILL='{"type":"result","subtype":"success","is_error":false,"result":"ok","subagent_stats":{"killed":{"system":0}}}'
+# cw_read LINE...: writes the lines as the scratch stream and prints yes when the reader reports cut work
+cw_read() {
+  printf '%s\n' "$@" >"$cw/stream.jsonl"
+  if rc_cut_work "$cw/stream.jsonl" 2>/dev/null; then echo yes; else echo no; fi
+}
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_KILLED" "$TS_RESULT")" "ending2: a killed task is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_STOPPED" "$TS_RESULT")" "ending2: a stopped task is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_SUBKILL")" "ending2: a subagent stopped by the system is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" 'not json' '7' "$TS_BUSY" "$TS_RESULT")" "ending2: a task still listed at the end is cut work"
+t_assert_eq yes "$(cw_read "$CW_KILLED" "$TS_IDLE" "$TS_RESULT" "$TS_INIT" "$TS_RESULT")" "ending2: a killed task counts after later turns"
+t_assert_eq no "$(cw_read "$TS_INIT" "$CW_DONE" "$TS_RESULT")" "ending2: a completed task is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$TS_BUSY" "$TS_IDLE" "$TS_RESULT")" "ending2: an emptied task list is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$TS_RESULT")" "ending2: a plain result is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$CW_NOKILL")" "ending2: a zero killed count is not cut work"
+rm -f "$cw/stream.jsonl"
+t_assert_eq no "$(if rc_cut_work "$cw/stream.jsonl" 2>/dev/null; then echo yes; else echo no; fi)" "ending2: a missing stream has no cut work"
 
 t_assert_eq "" "$(cat "$gd/launch.log")" "no guard case started a claude launch"
 

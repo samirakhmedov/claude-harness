@@ -5,7 +5,8 @@ set -euo pipefail
 # with one file per card id holding space separated words), STUB_PBIN (plugin bin directory).
 # Words: merge (create the task, commit in its worktree, run harness-merge, mark the task done), bad (the
 # commit adds bad.txt, which the smoke command of the test rejects), fail (result event of an unclassified
-# failure, exit 1), nodone (ok result, no merge), parked (append to PARKED.md, ok result), limit, auth,
+# failure, exit 1), nodone (ok result, no merge), parked (append the `inbox <ID>-Q1` line that harness-inbox
+# writes for a blocking question to PARKED.md, ok result), limit, auth,
 # cost=N (total_cost_usd), advance=N (move the fake clock file forward by N seconds), holdwait (before
 # anything else, wait up to 10 seconds for a `WAIT lane` line in the night report, so another lane is
 # provably idle while this card is in flight).
@@ -61,6 +62,26 @@ set -euo pipefail
 # word, hang included, and STUB_TRANSCRIPT_DIR is required when the word is used.
 # Argv record: every launch writes its arguments, one token per line, to `$STUB_ROOT/argv/<ID>.<n>`, where n
 # is one more than the number of files already recorded for that card id (1, 2, 3, ...).
+# Environment record: every launch also writes the line `HARNESS_HOME=<value or unset>` to
+# `$STUB_ROOT/env/<ID>.<n>`, with the same `<n>` as the argv record. Its second line is `RESUME=<sid or none>`,
+# the value after --resume.
+# Words for a turn that ends with work still running: cut (a launch without --resume prints a non-empty
+# background_tasks_changed line, a task_updated line with patch.status killed, an empty
+# background_tasks_changed line and a success result with subagent_stats.killed.system 1, appends to PARKED.md
+# first when parked is also set, and exits 0 without a merge; a launch with --resume runs the other words),
+# cutalways (every launch is cut) and resumecost=N (total_cost_usd of a launch with --resume).
+# The word refused plays a refused session preflight: after the init line one result event with num_turns 0,
+# subtype success, is_error false, total_cost_usd 0 and the three-line refusal text of a failed `!` command as
+# its result, then exit 0 without a merge.
+# Words for a process that outlives a result event (every wait is the bounded loop of the hang word): linger
+# (after the final result of any path, stay alive until stopped; hang and bghang have no such final result),
+# bglive (print a background_tasks_changed line with one task and a result event, wait 2 seconds with
+# /bin/sleep, then print the init line and an empty background_tasks_changed line with one printf and continue
+# into the other words, so `merge bglive` merges in a second turn) and bghang (print the same task list and
+# result event, apply lateadvance=N to the fake clock, then stay alive until stopped).
+# Words for an owner gate (success result, exit 0, no merge): gatepark (append a `## <UTC timestamp> build`
+# heading and the line `Wave 0 parked at the risk gate` to PARKED.md) and gateboard (move the board card to
+# blocked with harness-board and write no PARKED.md).
 log="${STUB_LOG:?}"
 
 if [ "${1:-}" = auth ]; then
@@ -85,6 +106,7 @@ settings="unset"
 plugdir="unset"
 adddir="unset"
 flags=""
+resume=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = -p ]; then prompt="$a"; fi
@@ -93,6 +115,7 @@ for a in "$@"; do
   if [ "$prev" = --settings ]; then settings="$a"; fi
   if [ "$prev" = --plugin-dir ]; then plugdir="$a"; fi
   if [ "$prev" = --add-dir ]; then adddir="$a"; fi
+  if [ "$prev" = --resume ]; then resume="$a"; fi
   case "$a" in
     --*) flags="${flags:+$flags }$a" ;;
   esac
@@ -119,6 +142,8 @@ for argf in "${STUB_ROOT:?}/argv/$id."*; do
   if [ -e "$argf" ]; then argn=$((argn + 1)); fi
 done
 printf '%s\n' "$@" >"${STUB_ROOT:?}/argv/$id.$argn"
+mkdir -p "${STUB_ROOT:?}/env"
+printf 'HARNESS_HOME=%s\nRESUME=%s\n' "${HARNESS_HOME-unset}" "${resume:-none}" >"${STUB_ROOT:?}/env/$id.$argn"
 
 words="merge"
 if [ -f "${STUB_SCEN:?}/$id" ]; then words="$(cat "$STUB_SCEN/$id")"; fi
@@ -128,7 +153,10 @@ hang=no child=no detach=no trapterm=no lateadvance=0
 wtdirty=no wtoutside=no wtempty=no wtnull=no wtunset=no wtlink=no wtdots=no
 denycurl=no denywrite=no badutf8=no unpin=no
 denysys=no denyres=no denyclass=no denyunchecked=no transcript=no
-scratch=no scratchlink=no
+scratch=no scratchlink=no refused=no
+linger=no bglive=no bghang=no
+cut=no cutalways=no resumecost=""
+gatepark=no gateboard=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -164,11 +192,40 @@ for w in $words; do
     transcript) transcript=yes ;;
     scratch) scratch=yes ;;
     scratchlink) scratchlink=yes ;;
+    refused) refused=yes ;;
+    linger) linger=yes ;;
+    bglive) bglive=yes ;;
+    bghang) bghang=yes ;;
+    cut) cut=yes ;;
+    cutalways) cutalways=yes ;;
+    resumecost=*) resumecost="${w#resumecost=}" ;;
+    gatepark) gatepark=yes ;;
+    gateboard) gateboard=yes ;;
   esac
 done
+if [ -n "$resume" ] && [ -n "$resumecost" ]; then cost="$resumecost"; fi
 
 init='{"type":"system","subtype":"init","session_id":"sess-cards-1","model":"sonnet","plugins":[{"name":"harness","path":"plugins/harness","source":"harness@fixture-marketplace"}],"plugin_errors":[]}'
 emit_result() { printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","total_cost_usd":%s,"session_id":"sess-cards-1"}\n' "$1" "$2" "$3" "$cost"; }
+# stay_alive: the bounded wait of every word that keeps the process running (60 seconds)
+stay_alive() {
+  local n=0
+  while [ "$n" -lt 120 ]; do
+    /bin/sleep 0.5
+    n=$((n + 1))
+  done
+}
+# finish RC: ends a path that printed its final result; with the word linger the process stays alive first
+finish() {
+  if [ "$linger" = yes ]; then stay_alive; fi
+  exit "$1"
+}
+late_advance() {
+  if [ "$lateadvance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
+    now="$(cat "$HARNESS_RUN_CLOCK_FILE")"
+    printf '%s\n' $((now + lateadvance)) >"$HARNESS_RUN_CLOCK_FILE"
+  fi
+}
 
 if [ "$advance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
   now="$(cat "$HARNESS_RUN_CLOCK_FILE")"
@@ -193,6 +250,28 @@ if [ "$holdwait" = yes ]; then
   done
 fi
 
+if [ "$refused" = yes ]; then
+  text="$(printf '%s\n' 'Shell command failed for pattern "harness-preflight --stage prepare": [stderr]' \
+    'harness-doctor: capability file stale (the set of installed tools changed); run /harness:setup' \
+    'harness-preflight: the capability file is absent or stale; run /harness:setup')"
+  jq -nc --arg r "$text" '{type: "result", subtype: "success", is_error: false, num_turns: 0, result: $r, total_cost_usd: 0, session_id: "sess-cards-1"}'
+  finish 0
+fi
+
+if [ "$bglive" = yes ] || [ "$bghang" = yes ]; then
+  printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"type":"local_agent"}]}'
+  emit_result success false "the turn ended with a background task"
+fi
+if [ "$bghang" = yes ]; then
+  late_advance
+  stay_alive
+  exit 0
+fi
+if [ "$bglive" = yes ]; then
+  /bin/sleep 2
+  printf '%s\n%s\n' "$init" '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+fi
+
 if [ "$hang" = yes ]; then
   pids="$root/pids"
   mkdir -p "$pids"
@@ -211,29 +290,34 @@ if [ "$hang" = yes ]; then
     done
   fi
   printf 'ready\n' >"$pids/$id.ready"
-  if [ "$lateadvance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
-    now="$(cat "$HARNESS_RUN_CLOCK_FILE")"
-    printf '%s\n' $((now + lateadvance)) >"$HARNESS_RUN_CLOCK_FILE"
-  fi
-  n=0
-  while [ "$n" -lt 120 ]; do
-    /bin/sleep 0.5
-    n=$((n + 1))
-  done
+  late_advance
+  stay_alive
   exit 0
+fi
+
+if [ "$cutalways" = yes ] || { [ "$cut" = yes ] && [ -z "$resume" ]; }; then
+  if [ "$parked" = yes ]; then
+    mkdir -p "$td/execution/unattended"
+    printf 'inbox %s-Q1\n' "$id" >>"$td/execution/unattended/PARKED.md"
+  fi
+  printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"type":"local_agent"}]}' \
+    '{"type":"system","subtype":"task_updated","patch":{"status":"killed"}}' \
+    '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"running in the background","total_cost_usd":%s,"session_id":"sess-cards-1","subagent_stats":{"killed":{"system":1}}}\n' "$cost"
+  finish 0
 fi
 
 if [ "$limit" = yes ]; then
   emit_result error_during_execution true "You've hit your session limit · resets 3pm"
-  exit 1
+  finish 1
 fi
 if [ "$auth" = yes ]; then
   emit_result error_during_execution true "Failed to authenticate. Please run /login"
-  exit 1
+  finish 1
 fi
 if [ "$fail" = yes ]; then
   emit_result error_during_execution true "The card stopped for a reason nobody classified"
-  exit 1
+  finish 1
 fi
 if [ "$denycurl" = yes ] || [ "$denywrite" = yes ]; then
   denials='[]'
@@ -252,7 +336,7 @@ if [ "$denycurl" = yes ] || [ "$denywrite" = yes ]; then
   jq -nc --argjson d "$denials" '{type: "assistant", message: {role: "assistant", content: [$d[] | {type: "tool_use", id: .id, name: .name, input: .input}]}}'
   jq -nc --argjson d "$denials" '$d[] | {type: "system", subtype: "permission_denied", tool_name: .name, tool_use_id: .id, decision_reason_type: "mode"}'
   jq -nc --argjson d "$denials" --argjson cost "$cost" '{type: "result", subtype: "success", is_error: false, result: "card finished with denials", total_cost_usd: $cost, session_id: "sess-cards-1", permission_denials: [$d[] | {tool_name: .name, tool_use_id: .id, tool_input: .input}]}'
-  exit 0
+  finish 0
 fi
 if [ "$denysys" = yes ] || [ "$denyres" = yes ] || [ "$denyclass" = yes ] || [ "$denyunchecked" = yes ]; then
   tid=toolu_cards_n1
@@ -272,13 +356,24 @@ if [ "$denysys" = yes ] || [ "$denyres" = yes ] || [ "$denyclass" = yes ] || [ "
     denials="$(jq -nc --arg id "$tid" --argjson i "$tin" '[{tool_name: "Bash", tool_use_id: $id, tool_input: $i, auto_mode_unchecked: "no_verdict"}]')"
   fi
   jq -nc --argjson d "$denials" --argjson cost "$cost" '{type: "result", subtype: "success", is_error: false, result: "card finished with denials", total_cost_usd: $cost, session_id: "sess-cards-1", permission_denials: $d}'
-  exit 0
+  finish 0
 fi
 if [ "$parked" = yes ]; then
   mkdir -p "$td/execution/unattended"
-  printf 'blocking question\n' >>"$td/execution/unattended/PARKED.md"
+  printf 'inbox %s-Q1\n' "$id" >>"$td/execution/unattended/PARKED.md"
   emit_result success false "needs owner"
-  exit 0
+  finish 0
+fi
+if [ "$gatepark" = yes ]; then
+  mkdir -p "$td/execution/unattended"
+  printf '## %s build\nWave 0 parked at the risk gate\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$td/execution/unattended/PARKED.md"
+  emit_result success false "parked at the risk gate"
+  finish 0
+fi
+if [ "$gateboard" = yes ]; then
+  HARNESS_PROJECT_ROOT="$root" "${STUB_PBIN:?}/harness-board" move "$id" blocked --note "owner gate" >/dev/null
+  emit_result success false "parked at an owner gate"
+  finish 0
 fi
 if [ "$merge" = yes ]; then
   wt="$root/.worktrees/$id"
@@ -350,9 +445,9 @@ if [ "$merge" = yes ]; then
     fi
   else
     emit_result error_during_execution true "merge exit $mrc"
-    exit 1
+    finish 1
   fi
 fi
 emit_result success false "card finished"
 if [ "$badutf8" = yes ]; then printf '\377\376\n'; fi
-exit 0
+finish 0
