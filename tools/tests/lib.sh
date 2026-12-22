@@ -5,6 +5,8 @@
 # t_tmpdir registers every directory it creates in a registry file (so it also works from a
 # command substitution) and the EXIT trap removes only those directories, and only when the
 # name carries the harness-t. prefix. Tests must not install their own EXIT trap.
+# A removal the host refuses leaves the files behind and does not change the verdict; the trap prints nothing then,
+# because the runner shows the last output line of a test as its summary.
 # The probes t_can_ps and t_can_bind try the operation itself and read no variable. A test uses them and t_defer as
 # `if t_can_x; then <asserts>; else t_defer <what> <exact command>; fi`. t_defer must run in the sourcing shell with
 # stdout not captured, otherwise the count is lost or the runner never sees the line.
@@ -29,7 +31,7 @@ t__cleanup() {
       *) echo "t_tmpdir: refusing to remove $p (missing harness-t. prefix)" >&2; continue ;;
     esac
     [ -d "$p" ] && [ ! -L "$p" ] || continue
-    rm -rf "$p"
+    rm -rf "$p" 2>/dev/null || true
   done <"$T_REG"
   rm -f "$T_REG"
 }

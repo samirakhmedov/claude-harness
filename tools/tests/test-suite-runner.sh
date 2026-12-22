@@ -5,6 +5,7 @@
 # planted test files in scratch. The probes only ever reach stub `ps` and `python3` executables, so no case calls the
 # real ps or opens a socket. HOME and HARNESS_HOME are scratch.
 # Quarantine cases run on a scratch copy of the repository layout with a planted quarantine-<name>.sh.
+# One runner case puts a stub rm on the PATH of its child run: a refused scratch removal changes no verdict.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -127,6 +128,39 @@ ran 2 file(s), 0 failed
 EOF
 assert_same "$d/want" "$d/out" "output with hand-printed lines"
 t_assert_eq 0 "$rc" "hand-printed lines do not change the exit status"
+
+# ---- a removal the host refuses leaves the files and does not change the verdict
+# The stub refuses the recursive removal of a directory that holds a file named refused, with the message of a real rm,
+# and hands every other call to /bin/rm. Only the child run sees it; its TMPDIR lies in the suite directory, so the
+# cleanup of this shell removes what the child leaves.
+d="$(new_suite)"
+mkdir -p "$d/bin" "$d/tmp"
+cat >"$d/bin/rm" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = -rf ] && [ -e "$2/refused" ]; then
+  echo "rm: $2: Operation not permitted" >&2
+  exit 1
+fi
+exec /bin/rm "$@"
+EOF
+chmod +x "$d/bin/rm"
+# shellcheck disable=SC2016 # the planted file expands this, not this shell
+two_dirs='kept="$(t_tmpdir)"; : >"$kept/refused"; t_tmpdir >/dev/null'
+plant "$d" a-kept "$two_dirs; $clean"
+plant "$d" b-failed "$two_dirs; $failing"
+rc=0
+env PATH="$d/bin:$PATH" TMPDIR="$d/tmp" HARNESS_TEST_ONLY='' "${BASH:-bash}" "$d/run.sh" >"$d/out" 2>&1 || rc=$?
+cat >"$d/want" <<'EOF'
+PASS test-a-kept.sh (PASS 1 / FAIL 0)
+FAIL test-b-failed.sh (exit 1)
+    FAIL: assert_eq: expected [a] got [b]
+    PASS 0 / FAIL 1
+ran 2 file(s), 1 failed
+EOF
+assert_same "$d/want" "$d/out" "output when a removal is refused"
+t_assert_eq 1 "$rc" "a refused removal does not hide a failed assertion"
+left="$(find "$d/tmp" -maxdepth 1 -type d -name 'harness-t.*' | grep -c '' || true)"
+t_assert_eq 2 "$((left))" "only the refused directory of each file is left"
 
 # ---- t_defer
 # child <script>: runs the script in a child shell that sources lib.sh, then prints pass, fail and deferred counts.

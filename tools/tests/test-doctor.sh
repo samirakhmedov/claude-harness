@@ -128,7 +128,12 @@ t_assert_eq 15 "$(jqf "$p1" '.tools | length')" "core tool count"
 t_assert_eq true "$(jqf "$p1" '.tools.git.present')" "git present"
 t_assert_eq 27.0.1 "$(jqf "$p1" '.tools.docker.version')" "fake docker version"
 t_assert_eq false "$(jqf "$p1" '.capabilities.docker_daemon')" "fake docker daemon down"
-t_assert_eq true "$(jqf "$p1" '.capabilities.loopback_ephemeral')" "loopback probe"
+if t_can_bind; then
+  t_assert_eq true "$(jqf "$p1" '.capabilities.loopback_ephemeral')" "loopback probe"
+else
+  t_assert_eq false "$(jqf "$p1" '.capabilities.loopback_ephemeral')" "loopback probe where binding is refused"
+  t_defer "assert that the doctor reports loopback_ephemeral true" "HARNESS_TEST_ONLY=test-doctor bash tools/tests/run.sh"
+fi
 t_assert_eq null "$(jqf "$p1" '.capabilities.network_github')" "network not probed without --net"
 t_assert_eq null "$(jqf "$p1" '.capabilities.git_ssh_github')" "ssh not probed without --net"
 t_assert_eq unknown "$(jqf "$p1" '.claude.plugin_version')" "plugin version unknown without --plugin-root"
