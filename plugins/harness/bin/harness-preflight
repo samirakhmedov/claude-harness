@@ -21,6 +21,8 @@ set -euo pipefail
 #   5. only with --task: isolation. Stage prepare with --ensure-isolation creates the task directory,
 #      the worktree .worktrees/<TASK_ID> (git repository with a commit) or records in-place, writes
 #      state.json and the prepare step records; every other stage validates the recorded worktree  exit 13
+#      No worktree is created while an approved direction page of the root checkout is untracked or differs
+#      from HEAD (exit 13).
 #   6. drift warnings (plugin version differs from state, session model differs from the ladder tier);
 #      they never fail
 # Without --task the stage runs checks 1-3 only and prints an empty TASK_ID= (decision D-1: injection
@@ -445,6 +447,20 @@ EOF
 }
 
 # ---- check 5: isolation creation (stage prepare only) -------------------------------------------------------------
+# The worktree is made from a commit, so an uncommitted approved direction page would be missing from it.
+require_committed_pages() {
+  local out rc=0
+  local call=("$SELF_ROOT/bin/harness-direction" applicable --tree "$ROOT" --task-dir "$TASK_DIR" --uncommitted)
+  out="$("${call[@]}" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    out="$("${call[@]}" 2>&1 || true)"
+    fail 13 "no worktree created: cannot check that the approved direction pages are committed: ${out%%$'\n'*}"
+  fi
+  if [ -n "$out" ]; then
+    fail 13 "no worktree created: commit these approved direction pages, then run again: ${out//$'\n'/, }"
+  fi
+}
+
 ensure_isolation() {
   local wt mode branch_ok cur out rc=0
   if [ ! -d "$ROOT/.tasks" ]; then fail 13 "$ROOT/.tasks does not exist"; fi
@@ -466,6 +482,7 @@ ensure_isolation() {
       if [ -d "$wt" ]; then
         git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || fail 13 "$wt exists but is not a git worktree"
       else
+        require_committed_pages
         branch_ok=0
         if git -C "$ROOT" show-ref --verify -q "refs/heads/$TASK"; then branch_ok=1; fi
         rc=0
@@ -493,7 +510,7 @@ ensure_isolation() {
   for sid in prepare.preflight prepare.isolation; do
     if ! "$SELF_ROOT/bin/harness-state" get "$TASK_DIR" "steps.$sid" >/dev/null 2>&1; then
       rc=0
-      "$SELF_ROOT/bin/harness-state" step "$TASK_DIR" "$sid" done --stage prepare --plugin-root "$PLUGIN_ROOT" \
+      "$SELF_ROOT/bin/harness-state" step "$TASK_DIR" "$sid" "done" --stage prepare --plugin-root "$PLUGIN_ROOT" \
         --reason "recorded by harness-preflight" >/dev/null || rc=$?
       if [ "$rc" -ne 0 ]; then fail 13 "harness-state could not record step $sid"; fi
     fi
