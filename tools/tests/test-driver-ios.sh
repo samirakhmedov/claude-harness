@@ -10,6 +10,8 @@ here="$(cd "$here" && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
 . "$here/lib.sh"
+# shellcheck source=plugins/harness/lib/portable.sh
+. "$root/plugins/harness/lib/portable.sh"
 
 PT="$root/plugins/harness-testing"
 SUITE="$PT/bin/harness-driver-check"
@@ -66,6 +68,32 @@ calls() { # state-dir: the xcrun stub call log
   cat "$1/xcrun-stub.calls" 2>/dev/null || true
 }
 
+# only_serve_failed <output> <status>: the suite failed on the one check that needs a listener.
+only_serve_failed() {
+  local notok
+  notok="$(printf '%s\n' "$1" | grep '^not ok' || true)"
+  t_assert_eq 1 "$2" "conformance fails without a listener"
+  t_assert_eq 1 "$(printf '%s\n' "$notok" | grep -c '^not ok' || true)" "one failed conformance check"
+  t_assert_contains "$notok" "C6 serve prints one http:// or file:// URL" "the failed check is serve"
+  t_assert_contains "$1" "# fail 1" "the suite summary counts one failure"
+}
+
+# plant [word]: starts a sleeping process that is not a child of this shell and prints its pid.
+plant() {
+  local ready i=0
+  ready="$(mktemp "$work/ready.XXXXXX")"
+  python3 -I -c 'import os, sys, time; os.unlink(sys.argv[1]); time.sleep(60)' "$ready" "$@" >/dev/null 2>&1 </dev/null &
+  while [ -e "$ready" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  printf '%s\n' "$!"
+}
+
+pid_state() {
+  if kill -0 "$1" 2>/dev/null; then printf 'alive\n'; else printf 'gone\n'; fi
+}
+
 # the stub must win over the real xcrun on the scratch PATH
 t_assert_eq "$STUBS/xcrun" "$(PATH="$STUBS:$PATH" command -v xcrun)" "stub xcrun comes first on PATH"
 
@@ -76,8 +104,13 @@ t_assert_exit 0 python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])
 # ---- conformance suite: usable run (the faked Darwin makes detect usable on any host)
 RC=0
 OUT="$(HARNESS_FAKE_UNAME_S=Darwin "$BASH_BIN" "$SUITE" "$DDIR" --stubs "$STUBS" --expect-usable 2>&1)" || RC=$?
-t_assert_eq 0 "$RC" "conformance passes with --expect-usable"
-t_assert_contains "$OUT" "# fail 0" "conformance has no failed check"
+if t_can_bind; then
+  t_assert_eq 0 "$RC" "conformance passes with --expect-usable"
+  t_assert_contains "$OUT" "# fail 0" "conformance has no failed check"
+else
+  only_serve_failed "$OUT" "$RC"
+  t_defer "driver conformance needs a loopback listener" "HARNESS_TEST_ONLY=test-driver-ios bash tools/tests/run.sh"
+fi
 t_assert_contains "$OUT" "C4 undeclared op ui exits 3" "conformance: ui is undeclared"
 t_assert_contains "$OUT" "C6 attach of a listed id exits 0" "conformance: usable checks ran"
 t_assert_contains "$OUT" "C6 shot creates a non-empty file" "conformance: shot ran"
@@ -336,31 +369,124 @@ t_assert_eq 10 "$RC" "logs of a shut down simulator exits 10"
 mkdir -p "$work/site"
 printf '<html>ios-serve-test</html>\n' >"$work/site/index.html"
 drv "$st" -- serve "$SIM_BOOTED" "$work/site"
-t_assert_eq 0 "$RC" "serve exits 0"
-url="$OUT"
-case "$url" in
-  http://127.0.0.1:*/) t_assert_eq 1 1 "serve prints a loopback URL" ;;
-  *) t_assert_eq "http://127.0.0.1:<port>/" "$url" "serve prints a loopback URL" ;;
-esac
-page="$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode())' "$url" 2>&1 || true)"
-t_assert_contains "$page" "ios-serve-test" "the served page is reachable"
-pid="$(cat "$st/serve/$SIM_BOOTED.pid")"
-t_assert_exit 0 kill -0 "$pid"
-drv "$st" -- release "$SIM_BOOTED"
-t_assert_eq 0 "$RC" "release stops the server"
-tries=0
-while [ "$tries" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
-  sleep 0.1
-  tries=$((tries + 1))
-done
-t_assert_exit 1 kill -0 "$pid"
-t_assert_eq 0 "$([ -e "$st/serve/$SIM_BOOTED.pid" ] && echo 1 || echo 0)" "release removed the pid file"
+if t_can_bind; then
+  t_assert_eq 0 "$RC" "serve exits 0"
+  url="$OUT"
+  case "$url" in
+    http://127.0.0.1:*/) t_assert_eq 1 1 "serve prints a loopback URL" ;;
+    *) t_assert_eq "http://127.0.0.1:<port>/" "$url" "serve prints a loopback URL" ;;
+  esac
+  page="$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode())' "$url" 2>&1 || true)"
+  t_assert_contains "$page" "ios-serve-test" "the served page is reachable"
+  pid="$(cat "$st/serve/$SIM_BOOTED.pid")"
+  t_assert_exit 0 kill -0 "$pid"
+  drv "$st" -- release "$SIM_BOOTED"
+  t_assert_eq 0 "$RC" "release stops the server"
+  tries=0
+  while [ "$tries" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  t_assert_exit 1 kill -0 "$pid"
+  t_assert_eq 0 "$([ -e "$st/serve/$SIM_BOOTED.pid" ] && echo 1 || echo 0)" "release removed the pid file"
+else
+  t_assert_eq 1 "$RC" "serve fails without a listener"
+  t_assert_eq "" "$OUT" "serve without a listener prints no URL"
+  t_assert_eq 0 "$([ -e "$st/serve/$SIM_BOOTED.pid" ] && echo 1 || echo 0)" "serve without a listener leaves no pid file"
+  drv "$st" -- release "$SIM_BOOTED"
+  t_assert_eq 0 "$RC" "release without a server exits 0"
+  t_defer "serve needs a loopback listener" "HARNESS_TEST_ONLY=test-driver-ios bash tools/tests/run.sh"
+fi
 drv "$st" -- serve "$REAL_ON" "$work/site"
 t_assert_eq 3 "$RC" "serve on a real device exits 3"
 drv "$st" -- serve "$SIM_BOOTED" "$work/missing-dir"
 t_assert_eq 2 "$RC" "serve of a missing directory exits 2"
 drv "$st" -- serve "$SIM_FREE" "$work/site"
 t_assert_eq 10 "$RC" "serve on a shut down simulator exits 10"
+
+# ---- devicectl writes to a file: the list arrives with /dev/stdout refused and nothing is left behind
+mkdir -p "$work/nostdout" "$work/tmp-empty"
+# shellcheck disable=SC2016 # literal text of the generated stub
+{
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  printf 'for a in "$@"; do [ "$a" != /dev/stdout ] || exit 1; done\n'
+  printf 'if [ "${1:-} ${2:-}" = "devicectl list" ]; then printf "devicectl-noise\\n"; fi\n'
+  printf 'exec "%s/xcrun" "$@"\n' "$STUBS"
+} >"$work/nostdout/xcrun"
+chmod +x "$work/nostdout/xcrun"
+t_assert_exit 1 "$work/nostdout/xcrun" devicectl list devices -j /dev/stdout
+
+stn="$(newstate)"
+drv "$stn" PATH="$work/nostdout:$STUBS:$PATH" TMPDIR="$work/tmp-empty" -- list
+t_assert_eq 0 "$RC" "devicectl: list exits 0 with /dev/stdout refused"
+t_assert_contains "$OUT" "$REAL_ON	online	real" "devicectl: connected real device listed"
+t_assert_contains "$OUT" "$REAL_OFF	offline	real" "devicectl: unavailable real device listed"
+t_assert_not_contains "$OUT" "devicectl-noise" "devicectl: its table output is discarded"
+t_assert_contains "$(calls "$stn")" "devicectl list devices -j " "devicectl: the call reached the stub"
+t_assert_eq "" "$(find "$stn" -name '*devicectl*')" "devicectl: no temporary file is left in the state directory"
+t_assert_eq "" "$(find "$work/tmp-empty" -mindepth 1)" "devicectl: no temporary file is left in TMPDIR"
+
+stn="$(newstate)"
+drv "$stn" PATH="$work/nostdout:$STUBS:$PATH" TMPDIR="$work/tmp-empty" HARNESS_STUB_DEVICECTL_FAIL=1 -- list
+t_assert_eq 0 "$RC" "devicectl: list exits 0 when the call fails"
+t_assert_not_contains "$OUT" "real" "devicectl: a failed call lists no real device"
+t_assert_contains "$ERR" "devicectl unavailable" "devicectl: list says real devices are not listed"
+t_assert_eq "" "$(find "$stn" -name '*devicectl*')" "devicectl: a failed call leaves nothing in the state directory"
+
+# detect may run without a state directory: the file then lives under TMPDIR
+drv "" PATH="$work/nostdout:$STUBS:$PATH" TMPDIR="$work/tmp-empty" -- detect
+t_assert_eq 0 "$RC" "devicectl: detect exits 0 without a state directory"
+t_assert_contains "$(jfield "$OUT" reason)" "real devices: 2" "devicectl: detect counts them without a state directory"
+t_assert_eq "" "$(find "$work/tmp-empty" -mindepth 1)" "devicectl: detect leaves nothing in TMPDIR"
+
+# ---- a release signals a recorded pid only while its command line still names the server
+mkdir -p "$work/refused-ps" "$work/blind"
+printf '#!/bin/sh\nexit 1\n' >"$work/refused-ps/ps"
+cp "$work/refused-ps/ps" "$work/blind/ps"
+printf '#!/bin/sh\nprintf "Unknown\\n"\n' >"$work/blind/uname"
+chmod +x "$work/refused-ps/ps" "$work/blind/ps" "$work/blind/uname"
+
+PID=""
+stp=""
+# plant_record [word]: a fresh state directory with a planted process recorded as the server.
+plant_record() {
+  stp="$(newstate)"
+  PID="$(plant ${1+"$1"})"
+  mkdir -p "$stp/serve"
+  printf '%s\n' "$PID" >"$stp/serve/$SIM_BOOTED.pid"
+}
+
+plant_record
+t_assert_contains "$(PATH="$work/refused-ps:$PATH" h_proc cmdline "$PID")" "time.sleep" "the planted command line is readable"
+drv "$stp" PATH="$work/refused-ps:$STUBS:$PATH" -- release "$SIM_BOOTED"
+sleep 0.5
+t_assert_eq 0 "$RC" "another command: release exits 0"
+t_assert_eq alive "$(pid_state "$PID")" "another command: serve pid stays alive"
+t_assert_eq 0 "$([ -e "$stp/serve/$SIM_BOOTED.pid" ] && echo 1 || echo 0)" "another command: the pid file is removed"
+kill "$PID" 2>/dev/null || true
+
+plant_record http.server
+rc=0
+PATH="$work/blind:$PATH" h_proc cmdline "$PID" >/dev/null 2>&1 || rc=$?
+t_assert_eq 1 "$rc" "the stubs make the planted command line unreadable"
+drv "$stp" PATH="$work/blind:$STUBS:$PATH" -- release "$SIM_BOOTED"
+sleep 0.5
+t_assert_eq 0 "$RC" "unreadable command line: release exits 0"
+t_assert_eq alive "$(pid_state "$PID")" "unreadable command line: serve pid stays alive"
+t_assert_eq 0 "$([ -e "$stp/serve/$SIM_BOOTED.pid" ] && echo 1 || echo 0)" "unreadable command line: the pid file is removed"
+kill "$PID" 2>/dev/null || true
+
+# the control: the same read lets a release stop a process whose command line holds the guard word
+plant_record http.server
+drv "$stp" PATH="$work/refused-ps:$STUBS:$PATH" -- release "$SIM_BOOTED"
+t_assert_eq 0 "$RC" "matching command line: release exits 0"
+tries=0
+while [ "$tries" -lt 30 ] && kill -0 "$PID" 2>/dev/null; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+t_assert_eq gone "$(pid_state "$PID")" "matching command line: serve pid is stopped"
+kill "$PID" 2>/dev/null || true
 
 # ---- the driver never touches a real device or simulator in these tests: every xcrun call went to the stub
 t_assert_contains "$(calls "$st")" "--find simctl" "calls went through the stub xcrun"
