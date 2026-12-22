@@ -1,0 +1,238 @@
+{
+  "schema": 1,
+  "aspects": [
+    {
+      "id": "product-and-scope",
+      "title": "Product and scope",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of product-and-scope",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "architecture-and-stack",
+      "title": "Architecture and stack",
+      "level": "ask",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of architecture-and-stack",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "data",
+      "title": "Data",
+      "level": "ask",
+      "decision_points": [
+        {
+          "id": "store",
+          "title": "Data store"
+        },
+        {
+          "id": "naming",
+          "title": "Naming",
+          "level": "decide-and-report"
+        }
+      ],
+      "page_template": "Template of data",
+      "checks": [
+        {
+          "check": "schema review",
+          "enforcer": null
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "interfaces-and-contracts",
+      "title": "Interfaces and contracts",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of interfaces-and-contracts",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "design-and-user-experience",
+      "title": "Design and user experience",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of design-and-user-experience",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "quality-and-testing",
+      "title": "Quality and testing",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of quality-and-testing",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "security-and-privacy",
+      "title": "Security and privacy",
+      "level": "ask",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of security-and-privacy",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "build-release-and-operations",
+      "title": "Build, release and operations",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of build-release-and-operations",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "performance-and-resources",
+      "title": "Performance and resources",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of performance-and-resources",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "dependencies-and-tools",
+      "title": "Dependencies and tools",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of dependencies-and-tools",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "documentation",
+      "title": "Documentation",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "layout",
+          "title": "Layout"
+        }
+      ],
+      "page_template": "Template of documentation",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    },
+    {
+      "id": "code-style",
+      "title": "Code style",
+      "level": "decide-and-report",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of code-style",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 120
+    }
+  ]
+}

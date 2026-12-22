@@ -1,0 +1,709 @@
+# shellcheck shell=bash
+# Page module of harness-direction: the parser of a direction page and the page lint. Writes no file and calls
+# no network or model. Sourced by bin/harness-direction and by other direction modules; never executed. Bash 3.2
+# compatible, Python 3.11 standard library only.
+#
+# Functions:
+#   direction_page_py
+#       prints the shared Python (read, parser, glob check, secret scans, path-like token test) for a module to
+#       put before its own program.
+#   direction_page_parse <page file>
+#       stdout: {"schema": 1, "page": {the seven frontmatter keys}, "entries": [{id, section, line, end_line,
+#       state, level, source, proposal, rule, by, record, check, superseded, field, value}]}. section is
+#       direction, decision-points or rules; absent values are null; governs and value are decoded JSON. Returns
+#       1 with nothing on stdout for a page-format, page-value, page-census-field, page-secret or
+#       page-secret-path problem; the other rules do not stop the parser.
+#   direction_page_lint <tree> <page file> <pages dir> [<previous page file>]
+#       loads the aspect data of <tree> and reports every finding; nothing on stdout. <pages dir> is the
+#       directory that holds decisions/. An empty or absent fourth argument means no previous version.
+#   direction_page <original arguments>
+#       the module entry; serves no subcommand yet, returns 1 and writes nothing.
+#
+# Exit codes: 0 clean, 1 findings (direction_page: a subcommand that is not built), 2 usage or missing or
+# unreadable input. A finding is one stderr line:
+#   harness-direction: page: <file>:<line>: <rule>: <fixed message>
+# Rules: page-size, page-aspect, page-format, page-state, page-statement-mark, page-duplicate-id, page-value,
+# page-census-field, page-secret, page-secret-path, page-superseded-deleted, page-supersedes-missing.
+# Environment: HARNESS_DIRECTION_SELF_ROOT (plugin root, required). HARNESS_DIRECTION_DATA_ROOT is read by the
+# aspects loader only.
+# Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT. Python runs
+# through retro_py and files are opened with open_ro, both from lib/retro-common.sh.
+#
+# Page: <pages dir>/<aspect-id>.md, where the default pages dir is docs/direction/. An approved entry is cited
+# as <aspect-id>#<entry-id>.
+#
+# Frontmatter: the first line is ---, then one "key: value" line per key at column 0, then ---. No quotes around
+# a value, no repeated key, no unknown key, no byte order mark.
+#   aspect      the aspect id; equals the file stem
+#   level       ask or decide-and-report
+#   approval    draft, approved or not-applicable
+#   reason      required (non-empty) when approval is not-applicable, else optional
+#   specialist  the specialist that serves the aspect, or none
+#   governs     one-line JSON array of path globs, may be []. A glob has no comma, brace, backslash, control
+#               character, leading slash or .. segment.
+#   drafted_by  who drafted the page
+# Required: aspect, level, approval, specialist, governs, drafted_by.
+#
+# Body: one "# " title and blank lines before the first ##. The only ## headings are "## Direction",
+# "## Decision points" and "## Rules", each at most once. "### <entry-id>" opens an entry inside a section; ids
+# match [a-z][a-z0-9-]* and are unique in the page. In ## Direction no text stands before the first entry.
+# Fenced code is body text.
+#
+# Field block: after the entry heading (blank lines allowed), consecutive "- <key>: <text>" lines.
+#   source      where the statement comes from; a ## Direction entry needs source or proposal
+#   proposal    yes
+#   state       decided, fact, inferred or open; required in ## Decision points
+#   level       ask or decide-and-report, optional
+#   rule        the rule text
+#   by          owner or agent
+#   record      the record file stem
+#   check       a check name or "none exists yet"; required in ## Rules
+#   superseded  the replacing entry id or record stem; its presence marks the entry superseded
+#   field       the compared field, always together with value
+#   value       one line of JSON
+# A body line which starts at column 0 with "- <known key>:" outside the field block is refused, so an option
+# list in an open point indents such lines.
+#
+# Census fields: languages, top_level_dirs, dependencies, frameworks, modules, build_plugins, build_settings,
+# platform_targets, tests, ci. A fact entry names one of them; the other states may also name layers.
+# build_settings and platform_targets take objects with exactly name and value; layers takes objects with
+# exactly name, paths (globs) and imports (layer names of the same value); the other fields take unique
+# non-empty strings.
+#
+# One example per kind:
+#   - field: dependencies
+#   - value: ["org.slf4j:slf4j-api", "@angular/core"]
+#
+#   - field: modules
+#   - value: [":app", ":core-lib"]
+#
+#   - field: top_level_dirs
+#   - value: ["app", "docs"]
+#
+#   - field: languages
+#   - value: ["Kotlin", "Shell"]
+#
+#   - field: build_plugins
+#   - value: ["com.android.application"]
+#
+#   - field: platform_targets
+#   - value: [{"name": "minSdk", "value": "24"}]
+#
+#   - field: layers
+#   - value: [{"name": "domain", "paths": ["app/domain/**"], "imports": []}]
+#
+# A fact entry (the whole field block):
+#   - state: fact
+#   - field: frameworks
+#   - value: ["Jetpack Compose"]
+#
+# Decision record: <pages dir>/decisions/<aspect-id>-<key>.md, where <key> is the inbox question id, else
+# <task id>-<entry-id>. The record link is the frontmatter key of the record written "supersedes: <record stem>",
+# one per record, omitted when nothing is superseded. A supersedes line in a record body is not read.
+
+direction_page_py() {
+  cat <<'PYEOF'
+PAGE_LIMIT = 1048576
+PAGE_HEAD_KEYS = ("aspect", "level", "approval", "reason", "specialist", "governs", "drafted_by")
+PAGE_REQUIRED_KEYS = ("aspect", "level", "approval", "specialist", "governs", "drafted_by")
+PAGE_LEVELS = ("ask", "decide-and-report")
+PAGE_APPROVALS = ("draft", "approved", "not-applicable")
+PAGE_STATES = ("decided", "fact", "inferred", "open")
+PAGE_TAKERS = ("owner", "agent")
+PAGE_SECTIONS = {"## Direction": "direction", "## Decision points": "decision-points", "## Rules": "rules"}
+PAGE_FIELD_KEYS = (
+    "source", "proposal", "state", "level", "rule", "by", "record", "check", "superseded", "field", "value",
+)
+PAGE_STRING_FIELDS = (
+    "languages", "top_level_dirs", "dependencies", "frameworks", "modules", "build_plugins", "tests", "ci",
+)
+PAGE_PAIR_FIELDS = ("build_settings", "platform_targets")
+PAGE_CENSUS_FIELDS = PAGE_STRING_FIELDS + PAGE_PAIR_FIELDS
+PAGE_PARSE_RULES = ("page-format", "page-value", "page-census-field", "page-secret", "page-secret-path")
+PAGE_ID = re.compile(r"[a-z][a-z0-9-]*")
+PAGE_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PAGE_HEAD_LINE = re.compile(r"([a-z_]+):(.*)")
+PAGE_FIELD_LINE = re.compile(r"- ([a-z_]+):(?:[ \t]+(.*))?")
+PAGE_KNOWN_FIELD = re.compile(r"- (?:%s):" % "|".join(PAGE_FIELD_KEYS))
+PAGE_FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})")
+PAGE_WORD_SPLIT = re.compile(r"""[\s`"'()\[\]{}<>,;|=:]+""")
+PAGE_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# The two bare prefixes are written split so that this source does not match itself.
+PAGE_SECRETS = tuple(re.compile(pattern) for pattern in (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"AKIA[0-9A-Z]{16}",
+    r"ghp_[A-Za-z0-9]{20,}",
+    "github_" "pat_",
+    "glpat" "-",
+    r"xox[abp]-",
+    r"sk-[A-Za-z0-9]{20,}",
+    r"""(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['"][^'"]{8,}['"]""",
+))
+
+
+class PageInputError(Exception):
+    pass
+
+
+def page_read(path, what):
+    try:
+        with open_ro(path) as fh:
+            data = fh.read(PAGE_LIMIT + 1)
+    except (OSError, RetroRefused):
+        raise PageInputError("cannot read %s" % what)
+    if len(data) > PAGE_LIMIT:
+        raise PageInputError("%s is longer than %d bytes" % (what, PAGE_LIMIT))
+    return data
+
+
+def page_lines(text):
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def page_head_end(lines):
+    """Index of the closing --- of a head that opens on the first line, else None."""
+    for index in range(1, len(lines)):
+        if lines[index].strip(" \t") == "---":
+            return index
+    return None
+
+
+def page_unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def page_constant(name):
+    raise ValueError(name)
+
+
+def page_decode(text):
+    """Returns (ok, value) for one line of strict JSON."""
+    try:
+        return True, json.loads(text, object_pairs_hook=page_unique_keys, parse_constant=page_constant)
+    except (ValueError, RecursionError):
+        return False, None
+
+
+def page_strings(value):
+    """Every string of a decoded value, object keys included."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+
+
+def page_glob_ok(glob):
+    if not isinstance(glob, str) or not glob or glob.startswith("/"):
+        return False
+    if any(char in glob for char in ",{}\\") or PAGE_CONTROL.search(glob):
+        return False
+    return ".." not in glob.split("/")
+
+
+def page_filled(value):
+    return isinstance(value, str) and value != ""
+
+
+def page_value_ok(field, value):
+    """The shape of the value of a known field."""
+    if not isinstance(value, list):
+        return False
+    if field in PAGE_STRING_FIELDS:
+        return all(page_filled(item) for item in value) and len(set(value)) == len(value)
+    if field in PAGE_PAIR_FIELDS:
+        return all(
+            isinstance(item, dict) and set(item) == {"name", "value"}
+            and page_filled(item["name"]) and isinstance(item["value"], str)
+            for item in value
+        )
+    names = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"name", "paths", "imports"}:
+            return False
+        paths = item["paths"]
+        if not page_filled(item["name"]) or not isinstance(paths, list) or not paths:
+            return False
+        if not all(page_glob_ok(path) for path in paths) or not isinstance(item["imports"], list):
+            return False
+        names.append(item["name"])
+    declared = set(names)
+    if len(declared) != len(names):
+        return False
+    return all(isinstance(name, str) and name in declared for item in value for name in item["imports"])
+
+
+def page_declared_paths(field, value):
+    """The strings of a value that are paths as a whole."""
+    if not isinstance(value, list):
+        return []
+    if field == "top_level_dirs":
+        return value
+    paths = []
+    if field == "layers":
+        for item in value:
+            if isinstance(item, dict) and isinstance(item.get("paths"), list):
+                paths.extend(item["paths"])
+    return paths
+
+
+def page_has_secret(text):
+    return any(pattern.search(text) for pattern in PAGE_SECRETS)
+
+
+def page_names_secret_path(text):
+    # Only a path-like token is tested: a plain word such as a directory name in prose is not a path.
+    for word in PAGE_WORD_SPLIT.split(text):
+        word = word.rstrip(".!?").strip("*_")
+        path_like = "/" in word or word.startswith((".", "~", "id_rsa")) or word.lower().endswith(SECRET_EXT)
+        if path_like and secret_path(word):
+            return True
+    return False
+
+
+def page_finding(path, line, rule, message):
+    shown = "<page>" if page_has_secret(path) else short(path)
+    return "harness-direction: page: %s:%d: %s: %s\n" % (shown, line, rule, message)
+
+
+def page_head(lines, report):
+    """Returns (page, line of each key, index of the first body line or None)."""
+    page = dict.fromkeys(PAGE_HEAD_KEYS)
+    at = {}
+    if not lines or lines[0].strip(" \t") != "---":
+        report(1, "page-format", "the first line does not open the frontmatter")
+        return page, at, None
+    end = page_head_end(lines)
+    if end is None:
+        report(1, "page-format", "the frontmatter is not closed")
+        return page, at, None
+    for index in range(1, end):
+        line = lines[index]
+        number = index + 1
+        if not line.strip(" \t"):
+            continue
+        match = PAGE_HEAD_LINE.fullmatch(line)
+        if match is None:
+            report(number, "page-format", "a frontmatter line is not 'key: value' at column 0")
+            continue
+        key = match.group(1)
+        if key not in PAGE_HEAD_KEYS:
+            report(number, "page-format", "unknown frontmatter key")
+            continue
+        if key in at:
+            report(number, "page-format", "repeated frontmatter key: %s" % key)
+        # Only spaces and tabs are stripped: the reader of `applicable` keeps every other Unicode space.
+        value = match.group(2).strip(" \t")
+        if value.startswith(('"', "'")):
+            report(number, "page-format", "quoted frontmatter value: %s" % key)
+        page[key] = value
+        at[key] = number
+    close = end + 1
+    for key in PAGE_REQUIRED_KEYS:
+        if key not in at:
+            report(close, "page-format", "missing frontmatter key: %s" % key)
+    if page["aspect"] == "":
+        report(at["aspect"], "page-format", "aspect is empty")
+    if page["level"] is not None and page["level"] not in PAGE_LEVELS:
+        report(at["level"], "page-format", "level must be ask or decide-and-report")
+    if page["approval"] is not None and page["approval"] not in PAGE_APPROVALS:
+        report(at["approval"], "page-format", "approval must be draft, approved or not-applicable")
+    if page["approval"] == "not-applicable" and not page["reason"]:
+        report(at["approval"], "page-format", "approval not-applicable needs a reason")
+    if page["governs"] is not None:
+        ok, globs = page_decode(page["governs"])
+        page["governs"] = globs
+        if not ok or not isinstance(globs, list) or not all(page_glob_ok(glob) for glob in globs):
+            report(at["governs"], "page-format", "governs is not a one-line JSON array of valid globs")
+    return page, at, close
+
+
+def page_body(lines, start, report):
+    """Returns (entries, for each entry the line of each of its field keys)."""
+    entries = []
+    places = []
+    seen = set()
+    section = None
+    started = False
+    titled = False
+    entry = None
+    block = False
+    block_started = False
+    fence = None
+
+    def close(last):
+        if entry is not None:
+            entry["end_line"] = last
+
+    for index in range(start, len(lines)):
+        number = index + 1
+        line = lines[index]
+        if fence is not None:
+            match = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if line.startswith("## "):
+            close(number - 1)
+            entry = None
+            block = False
+            started = True
+            section = PAGE_SECTIONS.get(line.rstrip(" \t"))
+            if section is None:
+                report(number, "page-format", "the only ## headings are Direction, Decision points and Rules")
+            elif section in seen:
+                report(number, "page-format", "repeated section heading")
+            else:
+                seen.add(section)
+            continue
+        if line.startswith("### "):
+            close(number - 1)
+            entry = None
+            block = False
+            if section is None:
+                report(number, "page-format", "an entry heading outside a section")
+                continue
+            ident = line[4:].strip(" \t")
+            if not PAGE_ID.fullmatch(ident):
+                report(number, "page-format", "an entry id must match [a-z][a-z0-9-]*")
+            entry = dict.fromkeys(("id", "section", "line", "end_line") + PAGE_FIELD_KEYS)
+            entry.update(id=ident, section=section, line=number)
+            entries.append(entry)
+            places.append({})
+            block = True
+            block_started = False
+            continue
+        opening = PAGE_FENCE.match(line)
+        if opening:
+            fence = (opening.group(1)[0], len(opening.group(1)), number)
+        blank = not line.strip(" \t")
+        if block:
+            if blank and not block_started:
+                continue
+            match = PAGE_FIELD_LINE.fullmatch(line)
+            if match:
+                block_started = True
+                key = match.group(1)
+                if key not in PAGE_FIELD_KEYS:
+                    report(number, "page-format", "unknown field key")
+                elif key in places[-1]:
+                    report(number, "page-format", "repeated field key: %s" % key)
+                else:
+                    entry[key] = (match.group(2) or "").strip(" \t")
+                    places[-1][key] = number
+                continue
+            block = False
+        if PAGE_KNOWN_FIELD.match(line):
+            report(number, "page-format", "a field line outside the field block of an entry")
+        elif not started:
+            if line.startswith("# ") and not titled:
+                titled = True
+            elif not blank:
+                report(number, "page-format", "only one title stands before the first ## heading")
+        elif entry is None and section == "direction" and not blank:
+            report(number, "page-format", "text before the first entry of ## Direction")
+    if fence is not None:
+        report(fence[2], "page-format", "a code fence is not closed")
+    close(len(lines))
+    return entries, places
+
+
+def page_check_entry(entry, at, report, secrets, paths):
+    head = entry["line"]
+    state = entry["state"]
+    if state is None:
+        if entry["section"] == "decision-points":
+            report(head, "page-state", "a decision point needs a state")
+    elif state not in PAGE_STATES:
+        report(at["state"], "page-state", "state must be decided, fact, inferred or open")
+    if entry["proposal"] is not None and entry["proposal"] != "yes":
+        report(at["proposal"], "page-format", "proposal must be yes")
+    if entry["level"] is not None and entry["level"] not in PAGE_LEVELS:
+        report(at["level"], "page-format", "level must be ask or decide-and-report")
+    if entry["by"] is not None and entry["by"] not in PAGE_TAKERS:
+        report(at["by"], "page-format", "by must be owner or agent")
+    if entry["record"] is not None and not PAGE_STEM.fullmatch(entry["record"]):
+        report(at["record"], "page-format", "record must be a record file stem")
+    if entry["superseded"] == "":
+        report(at["superseded"], "page-format", "superseded is empty")
+    if entry["section"] == "rules" and not entry["check"]:
+        report(at.get("check", head), "page-format", "a rule needs a check or 'none exists yet'")
+
+    field = entry["field"]
+    text = entry["value"]
+    ok, value = (False, None) if text is None else page_decode(text)
+    entry["value"] = value
+    where = at.get("value", at.get("field", head))
+    for item in page_strings(value):
+        if page_has_secret(item):
+            secrets.add(where)
+        if page_names_secret_path(item):
+            paths.add(where)
+    if any(secret_path(path) for path in page_declared_paths(field, value)):
+        paths.add(where)
+
+    if state == "fact" and field is None:
+        report(head, "page-census-field", "a fact entry needs a census field")
+    elif state == "fact" and field not in PAGE_CENSUS_FIELDS:
+        report(at["field"], "page-census-field", "the field of a fact entry is not a census field")
+        if not ok:
+            report(where, "page-value", "value is missing or is not JSON")
+    elif field is None and text is None:
+        return
+    elif field is None or text is None:
+        report(where, "page-value", "field and value stand only together")
+    elif field != "layers" and field not in PAGE_CENSUS_FIELDS:
+        report(at["field"], "page-value", "unknown field")
+    elif not ok:
+        report(where, "page-value", "value is not JSON")
+    elif not page_value_ok(field, value):
+        report(where, "page-value", "value does not have the shape of its field")
+
+
+def page_parse(data):
+    """Returns (page, entries, problems as (line, rule, message), line of each frontmatter key)."""
+    problems = []
+
+    def report(line, rule, message):
+        problems.append((line, rule, message))
+
+    try:
+        text = data.decode("utf-8")
+        readable = True
+    except UnicodeDecodeError as exc:
+        report(data.count(b"\n", 0, exc.start) + 1, "page-format", "the page is not UTF-8 text")
+        text = data.decode("utf-8", "replace")
+        readable = False
+    if text.startswith("\ufeff"):
+        report(1, "page-format", "the page starts with a byte order mark")
+        text = text[1:]
+    lines = page_lines(text)
+
+    secrets = set()
+    paths = set()
+    for number, line in enumerate(lines, 1):
+        if page_has_secret(line):
+            secrets.add(number)
+        if page_names_secret_path(line):
+            paths.add(number)
+
+    page = dict.fromkeys(PAGE_HEAD_KEYS)
+    head_at = {}
+    entries = []
+    if readable:
+        page, head_at, body = page_head(lines, report)
+        if page["governs"] is not None:
+            where = head_at["governs"]
+            if any(page_has_secret(item) for item in page_strings(page["governs"])):
+                secrets.add(where)
+            if isinstance(page["governs"], list) and any(secret_path(glob) for glob in page["governs"]):
+                paths.add(where)
+        if body is not None:
+            entries, places = page_body(lines, body, report)
+            for entry, at in zip(entries, places):
+                page_check_entry(entry, at, report, secrets, paths)
+
+    for number in sorted(secrets):
+        report(number, "page-secret", "a secret-shaped string")
+    for number in sorted(paths):
+        report(number, "page-secret-path", "a path that must not be read")
+    problems.sort(key=lambda problem: problem[0])
+    return page, entries, problems, head_at
+PYEOF
+}
+
+direction_page_parse() {
+  if [ $# -ne 1 ]; then
+    echo "harness-direction: page: parse: expected <page file>" >&2
+    return 2
+  fi
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  local py="" rc=0
+  IFS= read -r -d '' py <<'PYEOF' || true
+def main(path):
+    page, entries, problems, _ = page_parse(page_read(path, "the page"))
+    blocking = [problem for problem in problems if problem[1] in PAGE_PARSE_RULES]
+    if blocking:
+        for line, rule, message in blocking:
+            sys.stderr.write(page_finding(path, line, rule, message))
+        return 1
+    sys.stdout.write(json.dumps({"schema": 1, "page": page, "entries": entries}, indent=2) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+# Python exits 1 on a traceback, which would read as findings.
+try:
+    sys.exit(main(sys.argv[1]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: page: %s\n" % exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: page: cannot read an input or write the result\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: page: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$py" "$@" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: page: the parser failed with status $rc" >&2
+  return 2
+}
+
+# Callers use `||`, where `set -e` is off, so every command is checked here.
+direction_page_lint() {
+  if [ $# -lt 3 ] || [ $# -gt 4 ]; then
+    echo "harness-direction: page: lint: expected <tree> <page file> <pages dir> [<previous page file>]" >&2
+    return 2
+  fi
+  local tree="$1" page="$2" pages="$3" previous="${4:-}"
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
+  local aspects="" py="" rc=0
+  aspects="$(direction_aspects_load "$tree")" || return 2
+  IFS= read -r -d '' py <<'PYEOF' || true
+def is_record_file(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def broken_links(pages, aspect):
+    """(record path, line) for every supersedes link of the aspect's records that names no record."""
+    found = []
+    # An aspect that is not an id must not become part of a file name.
+    if not PAGE_ID.fullmatch(aspect or ""):
+        return found
+    folder = os.path.join(pages, "decisions")
+    try:
+        os.lstat(folder)
+    except FileNotFoundError:
+        return found
+    for name in sorted(os.listdir(folder)):
+        if not (name.startswith(aspect + "-") and name.endswith(".md")):
+            continue
+        path = os.path.join(folder, name)
+        data = page_read(path, "a decision record")
+        try:
+            lines = page_lines(data.decode("utf-8-sig"))
+        except UnicodeDecodeError:
+            raise PageInputError("a decision record is not UTF-8")
+        if not lines or lines[0].strip(" \t") != "---":
+            continue
+        end = page_head_end(lines)
+        if end is None:
+            raise PageInputError("a decision record has an unclosed frontmatter")
+        for index in range(1, end):
+            if not lines[index].startswith("supersedes:"):
+                continue
+            stem = lines[index][len("supersedes:"):].strip(" \t")
+            if PAGE_STEM.fullmatch(stem) and is_record_file(os.path.join(folder, stem + ".md")):
+                continue
+            found.append((path, index + 1))
+    return found
+
+
+def main(path, pages, previous):
+    if not os.path.isdir(pages):
+        raise PageInputError("the pages directory is not a directory")
+    doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    limits = {aspect["id"]: aspect["page_size_limit"] for aspect in doc["aspects"]}
+    data = page_read(path, "the page")
+    page, entries, problems, head_at = page_parse(data)
+    old = []
+    if previous:
+        _, old, broken, _ = page_parse(page_read(previous, "the previous page"))
+        if any(rule == "page-format" for _, rule, _ in broken):
+            raise PageInputError("the previous page does not parse")
+
+    # A missing, empty or quoted aspect is a format finding already.
+    aspect = page["aspect"]
+    if aspect and not aspect.startswith(('"', "'")):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if aspect not in limits or aspect != stem:
+            message = "aspect is not in the aspect data or differs from the file name"
+            problems.append((head_at["aspect"], "page-aspect", message))
+        if aspect in limits:
+            count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            if count > limits[aspect]:
+                message = "more lines than the page_size_limit of the aspect"
+                problems.append((limits[aspect] + 1, "page-size", message))
+
+    first_lines = {}
+    marked = set()
+    for entry in entries:
+        ident = entry["id"]
+        if entry["section"] == "direction" and not entry["source"] and entry["proposal"] is None:
+            problems.append((entry["line"], "page-statement-mark", "a statement needs source or proposal"))
+        if ident in first_lines:
+            problems.append((entry["line"], "page-duplicate-id", "repeated entry id"))
+        else:
+            first_lines[ident] = entry["line"]
+        if entry["superseded"] is not None:
+            marked.add(ident)
+    for ident in dict.fromkeys(entry["id"] for entry in old if entry["superseded"] is not None):
+        if ident not in marked:
+            message = "a superseded entry of the previous page is missing or no longer marked"
+            problems.append((first_lines.get(ident, 1), "page-superseded-deleted", message))
+
+    problems.sort(key=lambda problem: problem[0])
+    findings = [page_finding(path, line, rule, message) for line, rule, message in problems]
+    for record, line in broken_links(pages, aspect):
+        message = "supersedes names no record"
+        findings.append(page_finding(record, line, "page-supersedes-missing", message))
+    for finding in findings:
+        sys.stderr.write(finding)
+    return 1 if findings else 0
+
+
+# Python exits 1 on a traceback, which would read as findings.
+try:
+    sys.exit(main(*sys.argv[1:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: page: %s\n" % exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: page: cannot read an input\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: page: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$py" "$page" "$pages" "$previous" <<<"$aspects" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: page: the lint failed with status $rc" >&2
+  return 2
+}
+
+direction_page() {
+  local what="${1:-}"
+  if [ "$what" = page ]; then
+    what="page write"
+  fi
+  printf 'harness-direction: page: %s is not built yet\n' "$what" >&2
+  return 1
+}
