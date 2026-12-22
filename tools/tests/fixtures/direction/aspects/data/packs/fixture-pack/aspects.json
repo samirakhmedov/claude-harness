@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "aspects": [
+    {
+      "id": "devices",
+      "title": "Devices",
+      "level": "ask",
+      "decision_points": [
+        {
+          "id": "choice",
+          "title": "Choice"
+        }
+      ],
+      "page_template": "Template of devices",
+      "checks": [
+        {
+          "check": "review",
+          "enforcer": "fixture-tool"
+        }
+      ],
+      "page_size_limit": 23
+    }
+  ],
+  "additions": [
+    {
+      "aspect": "data",
+      "decision_points": [
+        {
+          "id": "on-device",
+          "title": "On-device store"
+        }
+      ],
+      "checks": [
+        {
+          "check": "layer rule",
+          "enforcer": "fixture-tool",
+          "tool": {
+            "any": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

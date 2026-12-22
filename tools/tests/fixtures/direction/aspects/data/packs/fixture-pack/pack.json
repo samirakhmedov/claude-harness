@@ -1,0 +1,1 @@
+{"name": "fixture-pack", "detect": "test -f fixture-pack.marker", "probes": []}
