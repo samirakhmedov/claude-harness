@@ -5,6 +5,9 @@
 # t_tmpdir registers every directory it creates in a registry file (so it also works from a
 # command substitution) and the EXIT trap removes only those directories, and only when the
 # name carries the harness-t. prefix. Tests must not install their own EXIT trap.
+# The probes t_can_ps and t_can_bind try the operation itself and read no variable. A test uses them and t_defer as
+# `if t_can_x; then <asserts>; else t_defer <what> <exact command>; fi`. t_defer must run in the sourcing shell with
+# stdout not captured, otherwise the count is lost or the runner never sees the line.
 set -euo pipefail
 # A test never resolves the default data directory under the real state directory.
 unset XDG_STATE_HOME
@@ -14,6 +17,7 @@ unset HARNESS_CARD_GIT HARNESS_CARD_ROOT HARNESS_CARD_ID
 
 T_PASS=0
 T_FAIL=0
+T_DEFER=0
 T_REG="$(mktemp "${TMPDIR:-/tmp}/harness-t-reg.XXXXXX")"
 
 t__cleanup() {
@@ -83,9 +87,51 @@ t_tmpdir() {
   printf '%s\n' "$d"
 }
 
-# t_summary: prints "PASS n / FAIL m" and exits non-zero when anything failed.
+# The two probes also return non-zero when their tool is missing. The caller checks `command -v ps` or
+# `command -v python3` and passes the tool name to t_defer only when the tool is absent. Neither probe caches its
+# result, so every call tries the operation again.
+
+# t_can_ps: succeeds when this session may run ps.
+t_can_ps() { ps -axo pid=,pgid=,stat= >/dev/null 2>&1; }
+
+# t_can_bind: succeeds when this session may bind and listen on a loopback port.
+t_can_bind() {
+  python3 -I -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+s.close()' >/dev/null 2>&1
+}
+
+# t_port: prints a port number for a caller that opens no listener; two calls may print the same number.
+t_port() { echo "$((20000 + RANDOM % 10000))"; }
+
+# t_defer <what> <exact command> [<absent tool>]: prints one DEFERRED line and counts it, never as a pass. A named
+# tool that is present, or an empty argument, is a failed assertion and prints no line. Always returns 0.
+t_defer() {
+  local what="${1:-}" cmd="${2:-}" tool="${3:-}"
+  if [ -z "$what" ] || [ -z "$cmd" ]; then
+    t__fail "t_defer: needs <what> <exact command>"
+    return 0
+  fi
+  if [ -n "$tool" ]; then
+    if command -v "$tool" >/dev/null 2>&1; then
+      t__fail "t_defer: $tool is present, so [$what] is not deferred"
+      return 0
+    fi
+    echo "DEFERRED (tool-absent:$tool): $cmd"
+  else
+    echo "DEFERRED (owner-consent): $cmd # sandbox: $what"
+  fi
+  T_DEFER=$((T_DEFER + 1))
+}
+
+# t_summary: prints "PASS n / FAIL m", with " / DEFERRED k" only after a deferral, and exits non-zero when anything
+# failed.
 t_summary() {
-  echo "PASS $T_PASS / FAIL $T_FAIL"
+  local suffix=""
+  if [ "$T_DEFER" -gt 0 ]; then suffix=" / DEFERRED $T_DEFER"; fi
+  echo "PASS $T_PASS / FAIL $T_FAIL$suffix"
   if [ "$T_FAIL" -gt 0 ]; then exit 1; fi
   exit 0
 }
