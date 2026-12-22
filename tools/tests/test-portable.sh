@@ -221,7 +221,8 @@ bsd_ns="$(date +%s)000000000"
 if [[ $bsd_ns =~ ^[0-9]{19}$ ]]; then t__pass; else t__fail "seconds plus zero padding is not 19 digits: $bsd_ns"; fi
 
 # ---- h_exec_session, h_stop_group
-# This section uses no network and no model call: only local processes, ps and python3.
+# This section uses no network and no model call: only local processes and python3; the process table is read
+# through h_proc.
 mkdir -p "$work/home" "$work/harness-home"
 
 # poll_file <path>: bounded poll, 20 x 0.2 s, succeeds once the file is non-empty.
@@ -236,21 +237,32 @@ poll_file() {
 }
 # group_live <pgid>: prints the pids of live (not zombie) members of the group.
 group_live() {
-  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+  local rows
+  rows="$(h_proc list)" || return 1
+  printf '%s\n' "$rows" | awk -v g="$1" '$3 == g && $4 !~ /^Z/ { print $1 }'
 }
 # poll_group_gone <pgid>: bounded poll, 20 x 0.2 s, succeeds once no live member is left.
+# A failed listing fails at once: it is never read as an empty group.
 poll_group_gone() {
   local n=0
+  local live
   while [ "$n" -lt 20 ]; do
-    if [ -z "$(group_live "$1")" ]; then return 0; fi
+    live="$(group_live "$1")" || return 1
+    if [ -z "$live" ]; then return 0; fi
     sleep 0.2
     n=$((n + 1))
   done
   return 1
 }
-# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process. A failed listing is a failed
+# assertion and counts as live, so the cleanup still kills.
 pid_live() {
-  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+  local rows
+  if ! rows="$(h_proc list)"; then
+    t__fail "pid_live: process listing failed"
+    return 0
+  fi
+  printf '%s\n' "$rows" | awk -v p="$1" '$1 == p && $4 !~ /^Z/ { f = 1 } END { exit !f }'
 }
 
 # T1: the command leads a new session and process group; $! is the group id
@@ -258,7 +270,8 @@ pid_live() {
 ( HOME="$work/home" HARNESS_HOME="$work/harness-home" h_exec_session "$BASH_BIN" -c 'echo "$$" >"$1"; sleep 29' _ "$work/lead" ) &
 lead=$!
 if poll_file "$work/lead"; then
-  lead_pgid="$(ps -axo pid=,pgid= | awk -v p="$lead" '$1 == p { print $2 }')"
+  rows="$(h_proc list)" || rows=""
+  lead_pgid="$(printf '%s\n' "$rows" | awk -v p="$lead" '$1 == p { print $3 }')"
   t_assert_eq "$lead" "$lead_pgid" "leader pgid equals the background pid"
   t_assert_eq "$lead" "$(cat "$work/lead")" "leader runs under the background pid"
 else
@@ -391,7 +404,8 @@ t_assert_exit 2 h_stop_group abc 1
 t_assert_exit 2 h_stop_group 5 x
 t_assert_exit 2 h_stop_group
 t_assert_exit 2 h_stop_group 5
-own="$(ps -axo pid=,pgid= | awk -v p="$$" '$1 == p { print $2 }')"
+rows="$(h_proc list)" || rows=""
+own="$(printf '%s\n' "$rows" | awk -v p="$$" '$1 == p { print $3 }')"
 if [ -n "$own" ]; then
   rc=0
   err="$(h_stop_group "$own" 1 2>&1)" || rc=$?
@@ -416,5 +430,237 @@ out="$(PATH="$work/stubs:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-ho
 want="survivor pid=2000000001 ppid=1 pgid=2000000000"$'\n'"survivor pid=2000000003 ppid=1 pgid=2000000000"
 t_assert_eq "$want" "$out" "live rows are reported sorted"
 t_assert_not_contains "$out" 2000000002 "zombie row is not reported"
+
+# ---- h_proc
+# Every ps in this section is a stub found through PATH; only the last case also asks the system one.
+
+# row_of <rows> <pid>: prints the row of the pid from h_proc list output.
+row_of() {
+  printf '%s\n' "$1" | awk -v p="$2" '$1 == p { print }'
+}
+# unplant <pid>...: kills each planted pid and the group it leads, then reaps it when it is a child of
+# this shell, so no job notice is printed later. Empty arguments are skipped.
+unplant() {
+  local p
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    kill -KILL -- "-$p" 2>/dev/null || true
+    kill -KILL "$p" 2>/dev/null || true
+    { wait "$p"; } 2>/dev/null || true
+  done
+}
+
+mkdir -p "$work/refused" "$work/empty" "$work/failing" "$work/four" "$work/once"
+cat >"$work/refused/ps" <<'STUB_EOF'
+#!/bin/sh
+echo 'operation not permitted: ps' >&2
+exit 126
+STUB_EOF
+cat >"$work/empty/ps" <<'STUB_EOF'
+#!/bin/sh
+exit 0
+STUB_EOF
+cat >"$work/failing/ps" <<'STUB_EOF'
+#!/bin/sh
+printf '%s\n' '2000000001 1 2000000000 S'
+exit 1
+STUB_EOF
+# the first call answers, every later call fails
+cat >"$work/once/ps" <<'STUB_EOF'
+#!/bin/sh
+if [ -e "$0.called" ]; then exit 1; fi
+: >"$0.called"
+printf '%s\n' '2000000001 1 2000000000 S'
+STUB_EOF
+chmod +x "$work/refused/ps" "$work/empty/ps" "$work/failing/ps" "$work/once/ps"
+
+# A child with arguments. Its environment is emptied, so a failed assertion cannot print the session's one.
+env -i PATH="$PATH" python3 -I -c 'import sys, time; open(sys.argv[1], "w").write("ready"); time.sleep(60)' "$work/args.ready" "arg with space" --x=1 &
+args_pid=$!
+poll_file "$work/args.ready" || t__fail "child with arguments did not start"
+
+# A zombie: the parent never waits for its child.
+python3 -I -c 'import subprocess, sys, time; p = subprocess.Popen(["/usr/bin/true"]); open(sys.argv[1], "w").write(str(p.pid)); time.sleep(60)' "$work/zombie.pid" &
+zparent=$!
+zombie=""
+if poll_file "$work/zombie.pid"; then zombie="$(cat "$work/zombie.pid")"; else t__fail "zombie parent did not start"; fi
+
+# A child with an empty argv[0] and a one-variable environment.
+python3 -I -c 'import subprocess, sys; p = subprocess.Popen(["", "40"], executable="/bin/sleep", env={"PROBE_MARKER": "1"}); open(sys.argv[1], "w").write(str(p.pid)); p.wait()' "$work/empty0.pid" &
+eparent=$!
+empty0=""
+if poll_file "$work/empty0.pid"; then empty0="$(cat "$work/empty0.pid")"; else t__fail "empty argv0 child did not start"; fi
+
+# refused ps: the native way answers
+rows="$(PATH="$work/refused:$PATH" h_proc list)" || rows=""
+own_pgid="$(row_of "$rows" "$$" | awk '{ print $3 }')"
+got="$(row_of "$rows" "$args_pid" | awk '{ print $2, $3 }')"
+t_assert_eq "$$ $own_pgid" "$got" "refused ps: list has the planted child with its parent and group"
+out="$(PATH="$work/refused:$PATH" h_proc cmdline "$args_pid")" || out="cmdline failed"
+t_assert_contains "$out" "arg with space --x=1" "refused ps: cmdline keeps the arguments"
+out="$(PATH="$work/refused:$PATH" h_proc cmdline "$empty0")" || out="cmdline failed"
+t_assert_eq " 40" "$out" "refused ps: an empty argv0 returns the arguments only"
+t_assert_not_contains "$out" PROBE_MARKER "refused ps: no environment string is returned"
+state=""
+n=0
+while [ "$n" -lt 20 ]; do
+  rows="$(PATH="$work/refused:$PATH" h_proc list)" || rows=""
+  state="$(row_of "$rows" "$zombie" | awk '{ print substr($4, 1, 1) }')"
+  if [ "$state" = Z ]; then break; fi
+  sleep 0.2
+  n=$((n + 1))
+done
+t_assert_eq Z "$state" "refused ps: zombie is listed with state Z"
+
+# a pid that never existed and a reaped one
+true &
+reaped=$!
+{ wait "$reaped"; } 2>/dev/null || true
+for pid in 999999 "$reaped"; do
+  rc=0
+  out="$(h_proc cmdline "$pid")" || rc=$?
+  t_assert_eq 1 "$rc" "missing pid: cmdline exits 1"
+  t_assert_eq "" "$out" "missing pid: cmdline prints nothing"
+  rc=0
+  out="$(PATH="$work/refused:$PATH" h_proc cmdline "$pid")" || rc=$?
+  t_assert_eq 1 "$rc" "missing pid: cmdline exits 1"
+  t_assert_eq "" "$out" "missing pid: cmdline prints nothing"
+done
+
+# refused ps: a group with a member is stopped
+rm -f "$work/gc"
+( HOME="$work/home" HARNESS_HOME="$work/harness-home" h_exec_session "$BASH_BIN" "$work/stage.sh" "$work" ) &
+pgid=$!
+if poll_file "$work/gc"; then
+  rc=0
+  out="$(PATH="$work/refused:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" h_stop_group "$pgid" 2)" || rc=$?
+  t_assert_eq 0 "$rc" "refused ps: group stop exits 0"
+  t_assert_eq "" "$out" "refused ps: group stop prints no survivors"
+  rc=0
+  poll_group_gone "$pgid" || rc=$?
+  t_assert_eq 0 "$rc" "refused ps: group stop leaves no live member"
+else
+  t__fail "refused ps: stage did not start"
+fi
+unplant "$pgid"
+
+# every way refused: the ps stub and no native way
+rm -f "$work/t8.ready"
+( HOME="$work/home" HARNESS_HOME="$work/harness-home" h_exec_session "$BASH_BIN" "$work/stage8.sh" "$work" ) &
+pgid=$!
+if poll_file "$work/t8.ready"; then
+  (
+    # shellcheck disable=SC2329
+    h_os() { echo unknown; }
+    rc=0
+    PATH="$work/refused:$PATH" h_proc list >"$work/list.out" 2>/dev/null || rc=$?
+    echo "$rc" >"$work/list.rc"
+    rc=0
+    PATH="$work/refused:$PATH" h_proc cmdline "$args_pid" >"$work/cmdline.out" 2>/dev/null || rc=$?
+    echo "$rc" >"$work/cmdline.rc"
+    rc=0
+    PATH="$work/refused:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" h_stop_group "$pgid" 1 >"$work/stop.out" 2>"$work/stop.err" || rc=$?
+    echo "$rc" >"$work/stop.rc"
+  )
+  t_assert_eq "1:" "$(cat "$work/list.rc"):$(cat "$work/list.out")" "every way refused: list exits 1 with no output"
+  t_assert_eq "1:" "$(cat "$work/cmdline.rc"):$(cat "$work/cmdline.out")" "every way refused: cmdline exits 1 with no output"
+  t_assert_eq 1 "$(cat "$work/stop.rc")" "every way refused: h_stop_group exits 1"
+  t_assert_eq "" "$(cat "$work/stop.out")" "every way refused: h_stop_group prints nothing on stdout"
+  t_assert_contains "$(cat "$work/stop.err")" unknown "every way refused: h_stop_group says the state is unknown"
+  rc=0
+  poll_group_gone "$pgid" || rc=$?
+  t_assert_eq 0 "$rc" "every way refused: the group still gets TERM and KILL"
+else
+  t__fail "every way refused: TERM-ignoring stage did not start"
+fi
+unplant "$pgid"
+
+# a working ps is the first way: its values come back unchanged
+cat >"$work/four/ps" <<STUB_EOF
+#!/bin/sh
+if [ "\$1" = -axo ]; then
+  printf '%s\n' '$args_pid $$ $own_pgid S+'
+else
+  printf '%s\n' 'stub command line'
+fi
+STUB_EOF
+chmod +x "$work/four/ps"
+out="$(PATH="$work/four:$PATH" h_proc list)" || out="list failed"
+t_assert_eq "$args_pid $$ $own_pgid S+" "$out" "working stub ps: the four values come back unchanged"
+out="$(PATH="$work/four:$PATH" h_proc cmdline "$args_pid")" || out="cmdline failed"
+t_assert_eq "stub command line" "$out" "working stub ps: cmdline comes from ps"
+
+# an empty or failing ps answer is not an answer
+rows="$(PATH="$work/empty:$PATH" h_proc list)" || rows=""
+got="$(row_of "$rows" "$args_pid" | awk '{ print $1 }')"
+t_assert_eq "$args_pid" "$got" "empty ps answer falls through to the native way"
+out="$(PATH="$work/empty:$PATH" h_proc cmdline "$args_pid")" || out="cmdline failed"
+t_assert_contains "$out" "arg with space --x=1" "empty ps answer falls through to the native way"
+rows="$(PATH="$work/failing:$PATH" h_proc list)" || rows=""
+t_assert_eq "" "$(row_of "$rows" 2000000001)" "failing ps output is not used"
+got="$(row_of "$rows" "$args_pid" | awk '{ print $1 }')"
+t_assert_eq "$args_pid" "$got" "failing ps output is not used"
+
+# ps lists once and then fails: the stop must not read that as an empty group
+(
+  # shellcheck disable=SC2329
+  h_os() { echo unknown; }
+  rc=0
+  PATH="$work/once:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" h_stop_group 2000000000 0 >"$work/once.out" 2>/dev/null || rc=$?
+  echo "$rc" >"$work/once.rc"
+)
+t_assert_eq 1 "$(cat "$work/once.rc")" "ps that fails after the first table: the group state is unknown"
+t_assert_eq "" "$(cat "$work/once.out")" "ps that fails after the first table: the group state is unknown"
+
+# usage errors
+# usage_rc <args...>: prints the exit code of h_proc.
+usage_rc() {
+  local rc=0
+  h_proc "$@" >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+t_assert_eq 2 "$(usage_rc)" "h_proc usage errors exit 2"
+t_assert_eq 2 "$(usage_rc nope)" "h_proc usage errors exit 2"
+t_assert_eq 2 "$(usage_rc cmdline)" "h_proc usage errors exit 2"
+t_assert_eq 2 "$(usage_rc cmdline 0)" "h_proc usage errors exit 2"
+t_assert_eq 2 "$(usage_rc cmdline abc)" "h_proc usage errors exit 2"
+t_assert_eq 2 "$(usage_rc list extra)" "h_proc usage errors exit 2"
+
+# an unreadable PATH entry must not turn "not found" into "not executable"
+mkdir -p "$work/noaccess" "$work/pathbin"
+printf x >"$work/pathbin/harness-noexec-cmd"
+chmod 000 "$work/noaccess"
+rc=0
+( PATH="$work/noaccess:$work/pathbin:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" h_exec_session no-such-command-for-harness-test ) 2>/dev/null || rc=$?
+t_assert_eq 127 "$rc" "missing command behind an unreadable PATH entry maps to 127"
+rc=0
+(
+  # shellcheck disable=SC2329
+  h_have() { return 1; }
+  PATH="$work/noaccess:$work/pathbin:$PATH" h_timeout 5 no-such-command-for-harness-test
+) 2>/dev/null || rc=$?
+t_assert_eq 127 "$rc" "fallback missing command behind an unreadable PATH entry maps to 127"
+rc=0
+( PATH="$work/noaccess:$work/pathbin:$PATH" HOME="$work/home" HARNESS_HOME="$work/harness-home" h_exec_session harness-noexec-cmd ) 2>/dev/null || rc=$?
+t_assert_eq 126 "$rc" "non-executable command on PATH maps to 126"
+chmod 700 "$work/noaccess"
+
+# the native way agrees with the system ps, where this session may run it
+if t_can_ps; then
+  sys_rows="$(h_proc list)" || sys_rows=""
+  ref_rows="$(PATH="$work/refused:$PATH" h_proc list)" || ref_rows=""
+  sys="$(row_of "$sys_rows" "$args_pid" | awk '{ print $1, $2, $3 }')"
+  ref="$(row_of "$ref_rows" "$args_pid" | awk '{ print $1, $2, $3 }')"
+  t_assert_eq "$args_pid $$ $own_pgid" "$sys" "system ps: the planted child has its pid, parent and group"
+  t_assert_eq "$sys" "$ref" "system ps and native way agree on the planted child"
+  t_assert_eq Z "$(row_of "$sys_rows" "$zombie" | awk '{ print substr($4, 1, 1) }')" "system ps: zombie has state Z"
+  t_assert_eq Z "$(row_of "$ref_rows" "$zombie" | awk '{ print substr($4, 1, 1) }')" "native way: zombie has state Z"
+  out="$(h_proc cmdline "$args_pid")" || out="cmdline failed"
+  t_assert_contains "$out" "arg with space --x=1" "system ps: cmdline keeps the arguments"
+else
+  t_defer "h_proc against the system ps" "bash tools/tests/test-portable.sh"
+fi
+
+unplant "$args_pid" "$zparent" "$empty0" "$eparent"
 
 t_summary

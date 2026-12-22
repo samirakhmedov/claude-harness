@@ -167,7 +167,7 @@ h_timeout() {
     return $?
   fi
   python3 -I -c '
-import os, signal, subprocess, sys
+import os, shutil, signal, subprocess, sys
 secs = float(sys.argv[1])
 cmd = sys.argv[2:]
 try:
@@ -175,6 +175,9 @@ try:
 except FileNotFoundError:
     sys.exit(127)
 except PermissionError:
+    # An unreadable PATH entry turns "not found" into this error.
+    if os.sep not in cmd[0] and shutil.which(cmd[0], mode=os.F_OK) is None:
+        sys.exit(127)
     sys.exit(126)
 
 def stop(signum, frame):
@@ -217,7 +220,7 @@ h_exec_session() {
     return 2
   fi
   exec python3 -I -c '
-import os, signal, sys
+import os, shutil, signal, sys
 try:
     os.setsid()
 except PermissionError:
@@ -229,10 +232,210 @@ try:
 except FileNotFoundError:
     os._exit(127)
 except PermissionError:
+    # An unreadable PATH entry turns "not found" into this error.
+    if os.sep not in sys.argv[1] and shutil.which(sys.argv[1], mode=os.F_OK) is None:
+        os._exit(127)
     os._exit(126)
 except OSError:
     os._exit(126)
 ' "$@"
+}
+
+# h__proc_src: prints the Python definitions that h_proc and h_stop_group share. proc_table and
+# proc_cmdline ask ps first, else sysctl (macOS) or /proc (Linux). A way gives a full answer or
+# fails; partial answers are never merged.
+h__proc_src() {
+  cat <<'PY'
+import ctypes, errno, os, signal, struct, subprocess, sys, time
+
+CTL_KERN = 1
+KERN_ARGMAX = 8
+KERN_PROC = 14
+KERN_PROCARGS2 = 49
+KERN_PROC_ALL = 0
+KINFO_SIZE = 648
+KINFO_STAT = 36
+KINFO_PID = 40
+KINFO_PPID = 560
+KINFO_PGID = 564
+SZOMB = 5
+
+def ps_table():
+    p = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    if p.returncode != 0:
+        return None
+    rows = {}
+    for line in p.stdout.splitlines():
+        f = line.split()
+        if len(f) != 4:
+            continue
+        try:
+            rows[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+        except ValueError:
+            continue
+    return rows or None
+
+def ps_cmdline(pid):
+    p = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if p.returncode != 0:
+        return None
+    out = p.stdout
+    if out.endswith(b"\n"):
+        out = out[:-1]
+    return out.replace(b"\n", b" ") or None
+
+def sysctl(mib, buf, size):
+    # One read. size is a c_size_t with the buffer length. Returns 0 or the errno.
+    libc = ctypes.CDLL(None, use_errno=True)
+    name = (ctypes.c_int * len(mib))(*mib)
+    ctypes.set_errno(0)
+    if libc.sysctl(name, ctypes.c_uint(len(mib)), buf, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+        return 0
+    return ctypes.get_errno() or errno.EIO
+
+def darwin_table():
+    mib = (CTL_KERN, KERN_PROC, KERN_PROC_ALL)
+    # The first try and at most 5 retries: the table can grow between the two calls.
+    for attempt in range(6):
+        size = ctypes.c_size_t(0)
+        err = sysctl(mib, None, size)
+        if not err:
+            size = ctypes.c_size_t(size.value + 64 * KINFO_SIZE)
+            buf = ctypes.create_string_buffer(size.value)
+            err = sysctl(mib, buf, size)
+        if err != errno.ENOMEM:
+            break
+    if err or size.value % KINFO_SIZE:
+        return None
+    data = buf.raw[:size.value]
+    states = {SZOMB: "Z", 4: "T", 1: "I"}
+    rows = {}
+    for base in range(0, len(data), KINFO_SIZE):
+        pid = struct.unpack_from("=i", data, base + KINFO_PID)[0]
+        ppid = struct.unpack_from("=i", data, base + KINFO_PPID)[0]
+        pgid = struct.unpack_from("=i", data, base + KINFO_PGID)[0]
+        rows[pid] = (ppid, pgid, states.get(data[base + KINFO_STAT], "R"))
+    # The own record guards against a changed layout and a filtered answer.
+    own = rows.get(os.getpid())
+    if own is None or own[:2] != (os.getppid(), os.getpgrp()):
+        return None
+    return rows
+
+def darwin_cmdline(pid):
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    if sysctl((CTL_KERN, KERN_ARGMAX), ctypes.byref(argmax), size) or argmax.value <= 0:
+        return None
+    # Exactly this size: a smaller buffer gets the wrong bytes without an error.
+    buf = ctypes.create_string_buffer(argmax.value)
+    size = ctypes.c_size_t(argmax.value)
+    if sysctl((CTL_KERN, KERN_PROCARGS2, pid), buf, size):
+        return None
+    if not 4 <= size.value < argmax.value:
+        return None
+    data = buf.raw[:size.value]
+    argc = struct.unpack_from("=i", data, 0)[0]
+    end = data.find(b"\0", 4)
+    if argc < 1 or end < 0:
+        return None
+    # argv starts after exec_path, padded to 8 bytes. argv[0] can be empty, so NULs are not skipped.
+    start = 4 + ((end - 4 + 1 + 7) // 8) * 8
+    parts = data[start:].split(b"\0", argc)
+    if len(parts) <= argc:
+        return None
+    # What follows the argc strings is the environment: it never leaves this function.
+    return b" ".join(parts[:argc]).replace(b"\n", b" ") or None
+
+def linux_table():
+    rows = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, "rb") as f:
+                data = f.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        fields = data[data.rindex(b")") + 1:].split()
+        rows[int(name)] = (int(fields[1]), int(fields[2]), fields[0].decode("ascii"))
+    # pid 1 is missing when /proc hides the processes of other users.
+    own = rows.get(os.getpid())
+    if own is None or own[:2] != (os.getppid(), os.getpgrp()) or 1 not in rows:
+        return None
+    return rows
+
+def linux_cmdline(pid):
+    with open("/proc/%d/cmdline" % pid, "rb") as f:
+        data = f.read()
+    if not data:
+        return None
+    parts = data.split(b"\0")
+    if parts[-1] == b"":
+        parts.pop()
+    return b" ".join(parts).replace(b"\n", b" ") or None
+
+def first_answer(ways, args):
+    for way in ways:
+        if way is None:
+            continue
+        try:
+            answer = way(*args)
+        except Exception:
+            continue
+        if answer is not None:
+            return answer
+    return None
+
+def proc_table(osname):
+    native = {"darwin": darwin_table, "linux": linux_table}.get(osname)
+    return first_answer((ps_table, native), ())
+
+def proc_cmdline(pid, osname):
+    native = {"darwin": darwin_cmdline, "linux": linux_cmdline}.get(osname)
+    return first_answer((ps_cmdline, native), (pid,))
+PY
+}
+
+# h_proc list            prints "<pid> <ppid> <pgid> <state>" for every process, one per line
+# h_proc cmdline <pid>   prints the command line of the pid on one line, arguments joined by one space
+# Exit 0 answered; 1 no way gave an answer (nothing on stdout; this does not mean the pid is gone); 2 usage.
+# Only a leading `Z` of the state is contractual (zombie).
+h_proc() {
+  local ok=0
+  case "${1-}" in
+    list)
+      if [ $# -eq 1 ]; then ok=1; fi
+      ;;
+    cmdline)
+      if [ $# -eq 2 ]; then
+        case "${2-}" in
+          *[!0-9]*) ;;
+          *[1-9]*) ok=1 ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ "$ok" != 1 ]; then
+    echo "usage: h_proc list | h_proc cmdline <pid>" >&2
+    return 2
+  fi
+  python3 -I -c "$(h__proc_src)"'
+osname = sys.argv[1]
+if sys.argv[2] == "list":
+    rows = proc_table(osname)
+    if rows is None:
+        sys.exit(1)
+    for pid in sorted(rows):
+        ppid, pgid, state = rows[pid]
+        print("%d %d %d %s" % (pid, ppid, pgid, state))
+else:
+    pid = int(sys.argv[3])
+    # A larger number would be wrapped by ctypes into another pid.
+    out = proc_cmdline(pid, osname) if pid <= 2147483647 else None
+    if not out:
+        sys.exit(1)
+    sys.stdout.buffer.write(out + b"\n")
+' "$(h_os)" "$@"
 }
 
 # h_stop_group <pgid> <grace>: stop a process group and report what is still alive.
@@ -241,8 +444,11 @@ except OSError:
 #   survivor pid=<pid> ppid=<ppid> pgid=<pgid>
 # A survivor is a live (not zombie) process that was in the group or a descendant of a group member
 # at snapshot time, or that is in the group now. Survivors are reported, never killed. Diagnostics go
-# to stderr. Returns 0 even when survivors are printed, 2 for usage errors or a refused group
-# (0, 1 or the caller's own group).
+# to stderr. The process table comes from ps, else from sysctl (macOS) or /proc (Linux).
+# Returns 0 even when survivors are printed, 1 when the state is unknown because no way could list
+# the processes (the signals were still sent, nothing is claimed and nothing is printed on stdout),
+# 2 for usage errors or a refused group (0, 1 or the caller's own group).
+# A member that belongs to another sandbox cannot be signalled and is reported as a survivor.
 # Limitation: a descendant that already left the group AND whose parent already exited before this
 # call is not visible in a process table and is not reported.
 h_stop_group() {
@@ -257,25 +463,21 @@ h_stop_group() {
   case "$grace" in
     '' | *[!0-9]*) echo "h_stop_group: bad grace: $grace" >&2; return 2 ;;
   esac
-  python3 -I -c '
-import os, signal, subprocess, sys, time
+  python3 -I -c "$(h__proc_src)"'
 target = int(sys.argv[1])
 grace = int(sys.argv[2])
+osname = sys.argv[3]
 if target <= 1 or target == os.getpgrp():
     sys.stderr.write("h_stop_group: refusing process group %d\n" % target)
     sys.exit(2)
 
+class Unknown(Exception):
+    pass
+
 def table():
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat="], stdout=subprocess.PIPE, universal_newlines=True).stdout
-    rows = {}
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) != 4:
-            continue
-        try:
-            rows[int(f[0])] = (int(f[1]), int(f[2]), f[3])
-        except ValueError:
-            continue
+    rows = proc_table(osname)
+    if rows is None:
+        raise Unknown()
     return rows
 
 def members(rows):
@@ -296,31 +498,47 @@ def wait(limit):
             return
         time.sleep(0.1)
 
-rows = table()
-seen = set(p for p, v in rows.items() if v[1] == target)
-if target in rows:
-    seen.add(target)
-grew = True
-while grew:
-    grew = False
-    for p, v in rows.items():
-        if p not in seen and v[0] in seen:
-            seen.add(p)
-            grew = True
+try:
+    rows = table()
+    seen = set(p for p, v in rows.items() if v[1] == target)
+    if target in rows:
+        seen.add(target)
+    grew = True
+    while grew:
+        grew = False
+        for p, v in rows.items():
+            if p not in seen and v[0] in seen:
+                seen.add(p)
+                grew = True
 
-send(signal.SIGTERM)
-wait(grace)
-if members(table()):
+    send(signal.SIGTERM)
+    wait(grace)
+    if members(table()):
+        send(signal.SIGKILL)
+        wait(2)
+
+    final = table()
+    for p in sorted(final):
+        ppid, pg, stat = final[p]
+        if (p in seen or pg == target) and not stat.startswith("Z"):
+            print("survivor pid=%d ppid=%d pgid=%d" % (p, ppid, pg))
+    sys.exit(0)
+except Unknown:
+    # Signals need no list, so the group is still stopped; only the report is impossible.
+    send(signal.SIGTERM)
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        try:
+            os.killpg(target, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.1)
     send(signal.SIGKILL)
-    wait(2)
-
-final = table()
-for p in sorted(final):
-    ppid, pg, stat = final[p]
-    if (p in seen or pg == target) and not stat.startswith("Z"):
-        print("survivor pid=%d ppid=%d pgid=%d" % (p, ppid, pg))
-sys.exit(0)
-' "$pgid" "$grace"
+    sys.stderr.write("h_stop_group: cannot list processes; the state of process group %d is unknown\n" % target)
+    sys.exit(1)  # unknown group state
+' "$pgid" "$grace" "$(h_os)"
 }
 
 # h_sha256 [file]: prints the hex SHA-256 of the file, or of stdin without an argument.
