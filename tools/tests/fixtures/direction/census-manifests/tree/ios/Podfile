@@ -1,0 +1,11 @@
+platform :ios, '16.0'
+
+target 'SampleApp' do
+  pod 'Alamofire', '~> 5.10'
+  pod 'SnapKit'
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+  end
+end

@@ -1,0 +1,5 @@
+{
+  "name": "@sample/web",
+  "dependencies": {"@sample/ui": "1.0.0", "next": "16.5.3"},
+  "peerDependencies": {"react": "19.3.1"}
+}

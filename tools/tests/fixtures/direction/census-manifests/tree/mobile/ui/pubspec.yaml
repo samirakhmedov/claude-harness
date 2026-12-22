@@ -1,0 +1,4 @@
+name: sample_ui
+description: The sample's shared widgets
+environment:
+  sdk: ^3.9.0

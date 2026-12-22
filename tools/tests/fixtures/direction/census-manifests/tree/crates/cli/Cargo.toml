@@ -1,0 +1,9 @@
+[package]
+name = "sample-cli"
+edition = "2021"
+
+[dependencies]
+sample-core = { path = "../core" }
+
+[dev-dependencies]
+args = { package = "clap", version = "4.5" }

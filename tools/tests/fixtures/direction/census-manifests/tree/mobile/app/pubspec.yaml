@@ -1,0 +1,12 @@
+name: sample_mobile
+environment:
+  sdk: ^3.9.0
+  flutter: ">=3.35.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  sample_ui:
+    path: ../ui
+  http: ^1.2.0
+dev_dependencies:
+  lints: ^5.0.0

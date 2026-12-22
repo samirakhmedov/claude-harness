@@ -1,0 +1,4 @@
+{
+  "name": "@sample/ui",
+  "dependencies": {"react": "19.3.1"}
+}

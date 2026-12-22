@@ -1,0 +1,9 @@
+[workspace]
+members = ["core", "cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = "1.0"

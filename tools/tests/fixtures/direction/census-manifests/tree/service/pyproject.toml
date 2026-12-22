@@ -1,0 +1,21 @@
+[project]
+name = "sample-service"
+requires-python = ">=3.11"
+dependencies = ["Django>=5.0", "requests[socks]>=2.0 ; python_version >= '3.11'"]
+
+[project.optional-dependencies]
+api = ["fastapi==0.168.4"]
+
+[dependency-groups]
+test = ["pytest>=8", { include-group = "lint" }]
+lint = ["ruff"]
+
+[tool.poetry.dependencies]
+httpx = "^0.28"
+
+[tool.poetry.group.docs.dependencies]
+mkdocs = { version = "1.6.1" }
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
