@@ -1,0 +1,251 @@
+{
+  "languages": [
+    {
+      "name": "Go",
+      "files": 2,
+      "state": "fact"
+    },
+    {
+      "name": "HTML",
+      "files": 1,
+      "state": "fact"
+    },
+    {
+      "name": "JavaScript",
+      "files": 2,
+      "state": "fact"
+    },
+    {
+      "name": "Kotlin",
+      "files": 3,
+      "state": "fact"
+    },
+    {
+      "name": "Python",
+      "files": 6,
+      "state": "fact"
+    },
+    {
+      "name": "Shell",
+      "files": 2,
+      "state": "fact"
+    },
+    {
+      "name": "TypeScript",
+      "files": 3,
+      "state": "fact"
+    }
+  ],
+  "top_level_dirs": [
+    {
+      "name": ".circleci",
+      "state": "fact"
+    },
+    {
+      "name": ".github",
+      "state": "fact"
+    },
+    {
+      "name": "app",
+      "state": "fact"
+    },
+    {
+      "name": "calc",
+      "state": "fact"
+    },
+    {
+      "name": "cfg",
+      "state": "fact"
+    },
+    {
+      "name": "docs",
+      "state": "fact"
+    },
+    {
+      "name": "indexed",
+      "state": "fact"
+    },
+    {
+      "name": "scripts",
+      "state": "fact"
+    },
+    {
+      "name": "src",
+      "state": "fact"
+    },
+    {
+      "name": "sub",
+      "state": "fact"
+    },
+    {
+      "name": "svc",
+      "state": "fact"
+    },
+    {
+      "name": "tests",
+      "state": "fact"
+    },
+    {
+      "name": "web",
+      "state": "fact"
+    }
+  ],
+  "dependencies": [],
+  "frameworks": [],
+  "modules": [],
+  "build_plugins": [],
+  "build_settings": [],
+  "platform_targets": [],
+  "tests": [
+    {
+      "name": "*.spec.*",
+      "files": 1,
+      "dirs": [
+        "web/src"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "*.test.*",
+      "files": 1,
+      "dirs": [
+        "web/src"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "*_test.go",
+      "files": 1,
+      "dirs": [
+        "svc"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "*_test.py",
+      "files": 1,
+      "dirs": [
+        "calc"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": ".pytest.ini",
+      "files": 1,
+      "dirs": [
+        "cfg"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": ".pytest.toml",
+      "files": 1,
+      "dirs": [
+        "cfg"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "__tests__/",
+      "files": 1,
+      "dirs": [
+        "web/__tests__"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "jest.config.*",
+      "files": 1,
+      "dirs": [
+        "web"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "pytest.ini",
+      "files": 1,
+      "dirs": [
+        "."
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "pytest.toml",
+      "files": 1,
+      "dirs": [
+        "cfg"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "src/androidTest/",
+      "files": 1,
+      "dirs": [
+        "app/src/androidTest/java"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "src/test/",
+      "files": 1,
+      "dirs": [
+        "app/src/test/java"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "test-*.sh",
+      "files": 1,
+      "dirs": [
+        "scripts"
+      ],
+      "state": "fact"
+    },
+    {
+      "name": "test_*.py",
+      "files": 2,
+      "dirs": [
+        "tests",
+        "tests/unit"
+      ],
+      "state": "fact"
+    }
+  ],
+  "ci": [
+    {
+      "name": "circleci",
+      "path": ".circleci/config.yml",
+      "state": "fact"
+    },
+    {
+      "name": "github-actions",
+      "path": ".github/workflows/ci.yml",
+      "state": "fact"
+    },
+    {
+      "name": "github-actions",
+      "path": ".github/workflows/release.yaml",
+      "state": "fact"
+    },
+    {
+      "name": "gitlab-ci",
+      "path": ".gitlab-ci.yml",
+      "state": "fact"
+    },
+    {
+      "name": "travis",
+      "path": ".travis.yml",
+      "state": "fact"
+    },
+    {
+      "name": "jenkins",
+      "path": "Jenkinsfile",
+      "state": "fact"
+    },
+    {
+      "name": "azure-pipelines",
+      "path": "azure-pipelines.yml",
+      "state": "fact"
+    }
+  ]
+}
