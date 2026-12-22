@@ -63,7 +63,8 @@ t_assert_eq 1767607200 "$(HARNESS_FAKE_NOW=1767607200 h_epoch_now)" "h_epoch_now
 t_assert_exit 2 env HARNESS_FAKE_NOW=abc "$BASH_BIN" -c ". '$root/plugins/harness/lib/portable.sh'; h_epoch_now"
 real_now="$(h_epoch_now)"
 now_ref="$(python3 -I -c 'import time; print(int(time.time()))')"
-if [ "$real_now" -ge "$now_ref" ] && [ "$((real_now - now_ref))" -le 2 ]; then t__pass; else t__fail "h_epoch_now real: $real_now vs $now_ref"; fi
+# the reference is read second, so it can only be equal or later
+if [ "$now_ref" -ge "$real_now" ] && [ "$((now_ref - real_now))" -le 2 ]; then t__pass; else t__fail "h_epoch_now real: $real_now vs $now_ref"; fi
 ns="$(h_now_ns)"
 if [[ $ns =~ ^[0-9]{19}$ ]]; then t__pass; else t__fail "h_now_ns not 19 digits: $ns"; fi
 t_assert_eq 1767607200000000000 "$(HARNESS_FAKE_NOW=1767607200 h_now_ns)" "h_now_ns fake"
