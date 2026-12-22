@@ -12,6 +12,9 @@ root="$(cd "$here/../.." && pwd -P)"
 # shellcheck source=tools/tests/lib.sh
 # shellcheck disable=SC1091
 . "$here/lib.sh"
+# shellcheck source=plugins/harness/lib/portable.sh
+# shellcheck disable=SC1091
+. "$root/plugins/harness/lib/portable.sh"
 
 FX="$here/fixtures/run"
 STUBS="$FX/stubs"
@@ -473,23 +476,33 @@ poll_file() {
   done
   return 1
 }
-# group_live <pgid>: prints the pids of live (not zombie) members of the group.
+# group_live <pgid>: prints the pids of live (not zombie) members of the group. A failed listing returns 1.
 group_live() {
-  ps -axo pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'
+  local rows
+  rows="$(h_proc list)" || return 1
+  printf '%s\n' "$rows" | awk -v g="$1" '$3 == g && $4 !~ /^Z/ { print $1 }'
 }
 # poll_group_gone <pgid>: bounded poll, 25 x 0.2 s, succeeds once no live member is left.
+# A failed listing fails at once: it is never read as an empty group.
 poll_group_gone() {
-  local n=0
+  local n=0 live
   while [ "$n" -lt 25 ]; do
-    if [ -z "$(group_live "$1")" ]; then return 0; fi
+    live="$(group_live "$1")" || return 1
+    if [ -z "$live" ]; then return 0; fi
     /bin/sleep 0.2
     n=$((n + 1))
   done
   return 1
 }
-# pid_live <pid>: succeeds while the pid is a live (not zombie) process.
+# pid_live <pid>: succeeds while the pid is a live (not zombie) process. A failed listing is a failed
+# assertion and counts as live, so the cleanup still kills.
 pid_live() {
-  ps -axo pid=,stat= | awk -v p="$1" '$1 == p && $2 !~ /^Z/ { f = 1 } END { exit !f }'
+  local rows
+  if ! rows="$(h_proc list)"; then
+    t__fail "pid_live: process listing failed"
+    return 0
+  fi
+  printf '%s\n' "$rows" | awk -v p="$1" '$1 == p && $4 !~ /^Z/ { f = 1 } END { exit !f }'
 }
 # reap_pid <pid>: TERM, bounded wait, KILL; does nothing for an empty argument; always by pid.
 reap_pid() {
@@ -504,16 +517,22 @@ reap_pid() {
   kill -KILL "$1" 2>/dev/null || true
   return 0
 }
+# own_pgid: prints the process group of this test runner; prints nothing when the listing fails.
+own_pgid() {
+  local rows
+  rows="$(h_proc list)" || return 0
+  printf '%s\n' "$rows" | awk -v p="$$" '$1 == p { print $3 }'
+}
 # reap_group <pid> <pgid> [<child>]: the only group-wide kill of this file. It is sent only when the group
-# id is numeric, equals the stage pid and differs from the group of this test runner; in every other case
-# the processes are killed by pid.
+# id is numeric, equals the stage pid and differs from the group of this test runner, which must have been
+# read; in every other case (a failed listing included) the processes are killed by pid.
 reap_group() {
   local own
-  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  own="$(own_pgid)"
   case "${2:-}" in
     '' | *[!0-9]*) ;;
     *)
-      if [ "$2" = "${1:-}" ] && [ "$2" != "$own" ]; then
+      if [ "$2" = "${1:-}" ] && [ -n "$own" ] && [ "$2" != "$own" ]; then
         kill -KILL -- "-$2" 2>/dev/null || true
         return 0
       fi
@@ -544,7 +563,8 @@ is_num() {
 # assert_group_stopped <label>: the stage led its own group and nothing of that group is alive.
 assert_group_stopped() {
   local own gone=ok
-  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  own="$(own_pgid)"
+  if ! is_num "$own"; then t__fail "$1: the runner group could not be read"; fi
   if is_num "$S_PID" && is_num "$S_PGID"; then t_assert_eq ok ok "$1: the stub recorded a numeric pid and group"; else t_assert_eq numeric "pid=$S_PID pgid=$S_PGID" "$1: the stub recorded a numeric pid and group"; fi
   t_assert_eq "$S_PID" "$S_PGID" "$1: the stage leads its own group"
   if [ "$S_PGID" != "$own" ]; then t_assert_eq ok ok "$1: the stage group differs from the runner group"; else t_assert_eq different same "$1: the stage group differs from the runner group"; fi
@@ -852,6 +872,7 @@ argv_load() {
   return 0
 }
 # argv_pair <n> <flag> <value>: succeeds when <value> is the token right after any occurrence of <flag>
+# shellcheck disable=SC2329 # invoked through t_assert_exit
 argv_pair() {
   local i=0
   argv_load "$1" || return 1
@@ -1428,6 +1449,40 @@ night_red procs/child-alive procs build "$npd/e" "$npd/empty.log"
   wait "$nkid" || true
 } 2>/dev/null
 night_green procs build "$npd/e" "$npd/empty.log"
+
+# planted listing tools: a refused ps, a platform with no other way to list, and a ps that answers only once
+mkdir -p "$work/night-refused" "$work/night-noway" "$work/night-once"
+printf '#!/bin/sh\nexit 126\n' >"$work/night-refused/ps"
+printf '#!/bin/sh\necho Unknown\n' >"$work/night-noway/uname"
+cat >"$work/night-once/ps" <<'STUB_EOF'
+#!/bin/sh
+if [ -e "$0.called" ]; then exit 1; fi
+: >"$0.called"
+printf '%s\n' '2000000001 1 2000000000 S'
+STUB_EOF
+chmod +x "$work/night-refused/ps" "$work/night-noway/uname" "$work/night-once/ps"
+
+# a refused ps alone is no finding: the checker still lists the processes
+N_RC=0
+N_OUT="$(env PATH="$work/night-refused:$PATH" "$BASH" "$CHK" procs build "$npd/e" "$npd/empty.log" 2>&1)" || N_RC=$?
+t_assert_eq 0 "$N_RC" "refused ps: the checker passes"
+t_assert_contains "$N_OUT" "NIGHT-PASS procs" "refused ps: NIGHT-PASS"
+
+# with no way to list, a gone group cannot be told from a live one
+N_RC=0
+N_OUT="$(env PATH="$work/night-noway:$work/night-refused:$PATH" "$BASH" "$CHK" procs build "$npd/e" "$npd/empty.log" 2>&1)" || N_RC=$?
+t_assert_eq 1 "$N_RC" "no way to list: exit 1"
+t_assert_contains "$N_OUT" "NIGHT-FAIL procs/unlisted" "no way to list: named finding"
+t_assert_not_contains "$N_OUT" "NIGHT-PASS" "no way to list: no pass"
+
+# the first poll sees a live member, the next listing fails: the member must not read as gone
+printf 'pid=2000000000 pgid=2000000000\n' >"$npd/f.leader"
+N_RC=0
+N_OUT="$(env PATH="$work/night-once:$work/night-noway:$PATH" "$BASH" "$CHK" procs build "$npd/f" "$npd/empty.log" 2>&1)" || N_RC=$?
+t_assert_eq 1 "$N_RC" "later poll fails: exit 1"
+t_assert_contains "$N_OUT" "NIGHT-FAIL procs/unlisted" "later poll fails: named finding"
+t_assert_not_contains "$N_OUT" "NIGHT-PASS" "later poll fails: no pass"
+if [ -e "$work/night-once/ps.called" ]; then t_assert_eq ok ok "later poll fails: the first poll was answered"; else t_assert_eq answered unanswered "later poll fails: the first poll was answered"; fi
 unset NIGHT_POLL_TRIES
 
 # A40-4: the kept streams stay unchanged and are readable
@@ -1467,6 +1522,7 @@ else
 fi
 
 # without zstd the checker defers when a sealed stream must be read
+hash -r
 nz="$(PATH="$work/nozstd" command -v zstd 2>/dev/null || true)"
 hash -r
 if [ -d "$work/nozstd" ] && [ -z "$nz" ]; then
