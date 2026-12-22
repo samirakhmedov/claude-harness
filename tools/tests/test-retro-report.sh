@@ -579,7 +579,7 @@ done
 t_assert_eq 0 "$(jq --arg ids "$oracle_classes" '[.classes | to_entries[] | select(((.key) as $k | ($ids | split("\n") | index($k))) == null and .value.count != 0)] | length' "$M_BASE")" "every class outside the oracle has count 0"
 t_assert_eq 0 "$(jq '[.ranking[] as $c | select((.classes[$c].citations | length) < 1) | $c] | length' "$M_BASE")" "every ranked class has at least one citation"
 t_assert_eq "$(printf '%s\n' "$oracle_classes" | wc -l | tr -d ' ')" "$(jv "$M_BASE" '.ranking | length')" "the ranking holds exactly the oracle classes"
-t_assert_eq 25 "$(jv "$M_BASE" '.classes | length')" "metrics keep all 25 classes"
+t_assert_eq 30 "$(jv "$M_BASE" '.classes | length')" "metrics keep all 30 classes"
 # negative control: an oracle comparison that cannot fail would pass here
 t_assert_eq false "$([ "$(jv "$work/mut-metrics.json" '.classes["plan-defect"].count')" = "$(awk -F'\t' '$1 == "plan-defect" { print $2; exit }' "$ORACLE")" ] && echo true || echo false)" "negative control: a changed count differs from the oracle count"
 

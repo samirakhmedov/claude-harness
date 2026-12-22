@@ -25,7 +25,7 @@ work="$(t_tmpdir)"
 unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNESS_FAKE_NOW HARNESS_SMOKE_CMD HARNESS_PUSH || true
 unset HARNESS_CARDS_LANE HARNESS_NIGHT_PID NIGHT_RUN HARNESS_MERGE_INNER HARNESS_PRE_VERIFY_CMD HARNESS_MAIN_BRANCH HARNESS_BOARD_DIR || true
 unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH || true
-unset HARNESS_RUN_PERMISSION_MODE CLAUDE_CODE_SUBPROCESS_ENV_SCRUB STUB_VERSION || true
+unset HARNESS_RUN_PERMISSION_MODE CLAUDE_CODE_SUBPROCESS_ENV_SCRUB STUB_VERSION HARNESS_RUN_RESUME_MAX || true
 export HOME="$work/home"
 export HARNESS_HOME="$work/hh"
 mkdir -p "$HOME" "$HARNESS_HOME"
@@ -1098,7 +1098,7 @@ gradle_proj() {
   : >"$P/gradlew"
   printf 'gradlew\n' >>"$P/.git/info/exclude"
 }
-flags_all="FLAGS=--model --settings --add-dir --permission-prompts --permission-mode --output-format --verbose"
+flags_all="FLAGS=--plugin-dir --model --settings --add-dir --permission-prompts --permission-mode --output-format --verbose"
 
 # the mode unset, set to dontAsk and set but empty: the same launch flags in the same order
 newproj g-unset
@@ -1109,7 +1109,7 @@ t_assert_eq "PERMISSION_MODE=dontAsk" "$(stubline 3)" "the mode unset gives dont
 t_assert_eq "PERMISSION_PROMPTS=none" "$(stubline 4)" "the launch passes --permission-prompts none"
 t_assert_eq "ADD_DIR=$HARNESS_HOME" "$(stubline 7)" "the launch passes the data directory with --add-dir"
 t_assert_eq "$flags_all" "$(stubline 8)" "the launch flags come in order without a duplicate"
-t_assert_eq "PLUGIN_DIR=unset" "$(stubline 6)" "no plugin dir is passed by default"
+t_assert_eq "PLUGIN_DIR=$PLUGROOT_FX" "$(stubline 6)" "the plugin root of the loop is passed as the plugin dir by default"
 settings_of >"$work/unset.json"
 t_assert_exit 0 jq -e '.sandbox.autoAllowBashIfSandboxed == true and .sandbox.enabled == true' "$work/unset.json"
 t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' "$work/unset.json")" "the settings value keeps the deny list of the template"
@@ -1329,6 +1329,18 @@ loop --max-usd 5
 t_assert_eq 0 "$RC" "a write denial does not fail the run: $OUT"
 t_assert_eq blocked "$(cstatus "$C1")" "a card with a denied write is blocked"
 t_assert_eq 1 "$(grep -c '^PERMISSION-DENIED: tool=Write ' "$P/.tasks/$C1/execution/unattended/PARKED.md" 2>/dev/null || true)" "a denied write is parked"
+# a refused command does not park a card that merged and closed its task
+newproj g-denydone
+addcard "$C1" "merge denyafter"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+XENV=()
+t_assert_eq 0 "$RC" "a finished card with a denial: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1")" "a merged card with a denial is done"
+t_assert_contains "$(report)" "DENIED $C1: 1 permission denial(s)"
+t_assert_contains "$(report)" "DONE $C1: merged"
+t_assert_not_contains "$(report)" "BLOCKED $C1"
 # negative: a card that ends without closing and without a denial parks nothing
 newproj g-nodeny
 addcard "$C1" nodone
@@ -1855,6 +1867,421 @@ t_assert_eq no "$(alive_word "$G_CHILD")" "stuck leg: the in-group child is gone
 t_assert_eq no "$(alive_word "$G_PID")" "stuck leg: the card leader is gone"
 XENV=()
 
+# ---------------------------------------------------------------- ending 1: the session preflight refuses a card
+
+# The loop's own preflight passes (the fixture stub), the card session's preflight is refused (stub word
+# refused): no turn ran, so the card is blocked with the preflight message and does not count as failed.
+# The result grace is long here, so the linger latch never decides these cases.
+E1_MSG="harness-doctor: capability file stale (the set of installed tools changed); run /harness:setup"
+
+newproj e1
+addcard "$C1" refused
+addcard "$C2" refused
+addcard "$C3"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending1: two refused cards do not fail the run: $OUT"
+rep="$(report)"
+for id in "$C1" "$C2"; do
+  t_assert_eq 1 "$(printf '%s\n' "$rep" | grep -cxF -- "BLOCKED $id: the session preflight refused the card: $E1_MSG" || true)" "ending1: the report line of $id"
+  t_assert_eq blocked "$(cstatus "$id" || true)" "ending1: $id is blocked"
+  t_assert_contains "$(cat "$P/board/cards/$id.md" 2>/dev/null || true)" "night run: the session preflight refused the card: $E1_MSG" "ending1: the board note of $id"
+  t_assert_eq 1 "$(grep -c "^launch $id " "$P/stub.log" || true)" "ending1: $id is launched once and not taken again"
+done
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C3" || true)" "ending1: the third card is done"
+t_assert_not_contains "$rep" "ended without closing the task" "ending1: a refusal is not reported as an unclosed task"
+t_assert_not_contains "$rep" "2 consecutive failed cards" "ending1: refusals do not stop the lane"
+t_assert_contains "$rep" "LANE 1 ended: done=1 failed=0 blocked=2" "ending1: the lane counts the refusals as blocked"
+
+# the card session gets the same plugin root as the loop
+t_assert_eq "PLUGIN_DIR=$PLUGROOT_FX" "$(sed -n 6p "$P/stub.log" || true)" "ending1: the plugin root of the loop is passed with --plugin-dir"
+
+# and the same capability data directory, also when the loop resolved it from HOME
+newproj e1home
+addcard "$C1" refused
+h2="$work/e1-home"
+mkdir -p "$h2"
+XENV=(HARNESS_HOME= HOME="$h2" HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq "HARNESS_HOME=$h2/.local/state/harness" "$(grep '^HARNESS_HOME=' "$P/env/$C1.1" 2>/dev/null || true)" "ending1: the data directory of the loop is exported to the card session"
+
+# ---------------------------------------------------------------- ending 5: the process stays alive after its result event
+
+# The grace runs only while the stream is final: the last turn-level event is a result and no background task is
+# listed. An unfinished card killed for linger is blocked, not counted as failed and not launched again.
+# Except in the first case the grace is long, so a card that exits by itself is never caught by it.
+E5_NOTE="night run: the process stayed alive after its result event"
+e5_line() { printf 'BLOCKED %s: the process stayed alive after its result event, exit 143; the card is not relaunched' "$1"; }
+e5_driver() { cat "$P"/.night/*/driver.log 2>/dev/null || true; }
+e5_count() { printf '%s\n' "$(report)" | grep -cxF -- "$(e5_line "$1")" || true; }
+
+# a result with a listed background task does not arm the grace: the second turn merges the card
+newproj e5live
+addcard "$C1" "merge bglive"
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending5: a working session exit: $OUT"
+rep="$(report)"
+t_assert_eq 1 "$(printf '%s\n' "$rep" | grep -c "^DONE $C1: merged " || true)" "ending5: a session with a live background task is not stopped"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1" || true)" "ending5: the working card is done"
+t_assert_not_contains "$rep" "result-linger" "ending5: a working session is not reported as lingering"
+
+# nothing runs, the card is not finished and the process stays alive
+newproj e5stay
+addcard "$C1" "nodone linger"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=10)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending5: a lingering card does not fail the run: $OUT"
+rep="$(report)"
+t_assert_eq 1 "$(e5_count "$C1")" "ending5: the report line of a lingering card"
+t_assert_eq blocked "$(cstatus "$C1" || true)" "ending5: the lingering card is blocked"
+t_assert_contains "$(cat "$P/board/cards/$C1.md" 2>/dev/null || true)" "$E5_NOTE" "ending5: the board note"
+t_assert_eq 1 "$(grep -c "^launch $C1 " "$P/stub.log" || true)" "ending5: the lingering card is launched once"
+t_assert_contains "$rep" "LANE 1 ended: done=0 failed=0 blocked=1" "ending5: a lingering card counts as blocked, not failed"
+t_assert_not_contains "$rep" "FAILED $C1" "ending5: a lingering card is not reported as failed"
+t_assert_contains "$(e5_driver)" "reason result-linger" "ending5: the driver log names the stop reason"
+
+# a finished card that lingers stays done
+newproj e5done
+addcard "$C1" "merge linger"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=10)
+loop --max-usd 5
+rep="$(report)"
+t_assert_eq 1 "$(printf '%s\n' "$rep" | grep -c "^DONE $C1: merged " || true)" "ending5: a finished lingering card stays done"
+t_assert_not_contains "$rep" "BLOCKED $C1" "ending5: a finished lingering card is not blocked"
+t_assert_contains "$(e5_driver)" "reason result-linger" "ending5: the finished card was stopped for linger"
+
+# two lingering cards in a row do not stop the lane
+newproj e5two
+addcard "$C1" "nodone linger"
+addcard "$C2" "nodone linger"
+addcard "$C3"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=10)
+loop --max-usd 5
+rep="$(report)"
+t_assert_eq 1 "$(e5_count "$C1")" "ending5: the report line of the first of two lingering cards"
+t_assert_eq 1 "$(e5_count "$C2")" "ending5: the report line of the second of two lingering cards"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C3" || true)" "ending5: the third card runs and is done"
+t_assert_not_contains "$rep" "2 consecutive failed cards" "ending5: lingering cards do not stop the lane"
+t_assert_contains "$rep" "LANE 1 ended: done=1 failed=0 blocked=2" "ending5: the lane counts both as blocked"
+
+# a lingering card between two failed cards neither raises nor resets the counter
+newproj e5count
+addcard "$C1" fail
+addcard "$C2" "nodone linger"
+addcard "$C3" fail
+addcard "$C4"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=10)
+loop --max-usd 5
+rep="$(report)"
+t_assert_eq 1 "$RC" "ending5: two failed cards around a lingering one stop the lane: $OUT"
+t_assert_eq 1 "$(e5_count "$C2")" "ending5: the lingering card between two failures has its own line"
+t_assert_eq yes "$(launched "$C3")" "ending5: the lingering card does not raise the failed counter"
+t_assert_contains "$rep" "2 consecutive failed cards" "ending5: the lingering card does not reset the failed counter"
+t_assert_eq no "$(launched "$C4")" "ending5: no card is launched after the stop"
+t_assert_contains "$rep" "LANE 1 ended: done=0 failed=2 blocked=1" "ending5: two failed and one blocked"
+
+# a listed background task that never ends is bounded by the stuck timer and reported as linger
+newproj e5hang
+addcard "$C1" "bghang lateadvance=120"
+date +%s >"$P/clock"
+XENV=("HARNESS_RUN_CLOCK_FILE=$P/clock" HARNESS_RUN_STUCK_MIN=1 HARNESS_RUN_RESULT_GRACE_S=10)
+loop --max-usd 5
+XENV=()
+t_assert_eq 1 "$(e5_count "$C1")" "ending5: a silent session after a result gets the linger line"
+t_assert_contains "$(e5_driver)" "reason result-linger" "ending5: the stuck timer after a closed turn names linger"
+t_assert_eq blocked "$(cstatus "$C1" || true)" "ending5: the silent card is blocked"
+
+# ---------------------------------------------------------------- ending 2: the turn ends while work is still running
+
+# The stub word cut ends a turn with a killed task and no merge; the loop continues that session with --resume, at
+# most HARNESS_RUN_RESUME_MAX times. The result grace is long, so the linger latch never decides these cases.
+e2_resume() { printf 'RESUME %s: the session ended its turn with work still running; continuing the same session (%s of %s)' "$1" "$2" "$3"; }
+e2_failed() { printf 'FAILED %s: work was still running when the session ended, after %s continuation(s), exit 0' "$1" "$2"; }
+# e2_count <line>: how often the exact line is in the report; e2_resumes: the number of RESUME lines
+e2_count() { printf '%s\n' "$(report)" | grep -cxF -- "$1" || true; }
+e2_resumes() { printf '%s\n' "$(report)" | grep -c '^RESUME ' || true; }
+# e2_launches <id>: how often the stub was launched for the card
+e2_launches() { grep -c "^launch $1 " "$P/stub.log" 2>/dev/null || true; }
+# e2_spent <id>: one cost with two decimals for every spent.tsv row of the card
+e2_spent() { awk -F'\t' -v id="$1" '$1 == id { printf "%.2f\n", $2 }' "$P"/.night/*/spent.tsv 2>/dev/null || true; }
+e2_driver() { cat "$P"/.night/*/driver.log 2>/dev/null || true; }
+e2_argv() { cat "$P/argv/$1" 2>/dev/null || true; }
+
+# a cut turn is continued in the same session, the card finishes and its cost is counted once
+newproj e2resume
+addcard "$C1" "merge cut resumecost=0.40"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending2: a resumed card does not fail the run: $OUT"
+rep="$(report)"
+t_assert_eq 1 "$(e2_count "$(e2_resume "$C1" 1 2)")" "ending2: the continuation line"
+t_assert_eq 1 "$(e2_resumes)" "ending2: exactly one continuation"
+t_assert_eq 1 "$(printf '%s\n' "$rep" | grep -c "^DONE $C1: merged " || true)" "ending2: the continued card is done"
+t_assert_eq 2 "$(e2_launches "$C1")" "ending2: two launches"
+t_assert_eq "RESUME=none" "$(grep '^RESUME=' "$P/env/$C1.1" 2>/dev/null || true)" "ending2: the first launch has no --resume"
+t_assert_eq "RESUME=sess-cards-1" "$(grep '^RESUME=' "$P/env/$C1.2" 2>/dev/null || true)" "ending2: the second launch resumes the session"
+e2_second="$(e2_argv "$C1.2")"
+for a in --resume sess-cards-1 --plugin-dir --model --settings --add-dir --permission-prompts --permission-mode --output-format; do
+  t_assert_eq 1 "$(printf '%s\n' "$e2_second" | grep -cxF -- "$a" || true)" "ending2: the resume argv holds $a"
+done
+t_assert_eq "/harness:run-card $C1 --unattended" "$(printf '%s\n' "$e2_second" | sed -n 2p)" "ending2: the resume carries the same prompt"
+t_assert_eq "$(e2_argv "$C1.1")" "$(printf '%s\n' "$e2_second" | sed '3,4d')" "ending2: apart from --resume the argv is that of the first launch"
+t_assert_eq "0.40" "$(e2_spent "$C1")" "ending2: one spent row holds the cumulative cost"
+t_assert_eq 2 "$(e2_driver | grep -c " launch card $C1\$" || true)" "ending2: every launch is logged"
+t_assert_eq 2 "$(e2_driver | grep -c " card $C1 ended: " || true)" "ending2: every launch has its ended line"
+t_assert_eq 1 "$(e2_driver | grep -c " card $C1 ended: exit 0, class failed\$" || true)" "ending2: the cut launch ended as failed"
+if have_zstd; then
+  t_assert_eq "card-$C1.001.stdout.jsonl.zst${NL}card-$C1.002.stdout.jsonl.zst" "$(streams "$C1")" "ending2: both launch streams are sealed"
+else
+  defer_zstd
+fi
+
+# a card that is cut on every launch is continued the set number of times and then fails with its own line
+newproj e2always
+addcard "$C1" cutalways
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+rep="$(report)"
+t_assert_eq 3 "$(e2_launches "$C1")" "ending2: the default is two continuations"
+t_assert_eq 1 "$(e2_count "$(e2_resume "$C1" 1 2)")" "ending2: the first continuation line"
+t_assert_eq 1 "$(e2_count "$(e2_resume "$C1" 2 2)")" "ending2: the second continuation line"
+t_assert_eq 2 "$(e2_resumes)" "ending2: no third continuation"
+t_assert_eq 1 "$(e2_count "$(e2_failed "$C1" 2)")" "ending2: the failed line after the last continuation"
+t_assert_not_contains "$rep" "ended without closing the task" "ending2: cut work is not reported as an unclosed task"
+t_assert_eq blocked "$(cstatus "$C1" || true)" "ending2: the card is blocked"
+t_assert_contains "$rep" "LANE 1 ended: done=0 failed=1 blocked=0" "ending2: the card counts as failed once"
+t_assert_eq "0.25" "$(e2_spent "$C1")" "ending2: the cost of three launches is counted once"
+
+# the setting: 0 continues nothing, 1 continues once, anything else is refused
+newproj e2max0
+addcard "$C1" cutalways
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30 HARNESS_RUN_RESUME_MAX=0)
+loop --max-usd 5
+t_assert_eq 1 "$(e2_launches "$C1")" "ending2: a maximum of 0 launches once"
+t_assert_eq 0 "$(e2_resumes)" "ending2: a maximum of 0 reports no continuation"
+t_assert_eq 1 "$(e2_count "$(e2_failed "$C1" 0)")" "ending2: a maximum of 0 names zero continuations"
+
+newproj e2max1
+addcard "$C1" cutalways
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30 HARNESS_RUN_RESUME_MAX=1)
+loop --max-usd 5
+t_assert_eq 2 "$(e2_launches "$C1")" "ending2: a maximum of 1 launches twice"
+t_assert_eq 1 "$(e2_count "$(e2_resume "$C1" 1 1)")" "ending2: a maximum of 1 reports one continuation"
+t_assert_eq 1 "$(e2_count "$(e2_failed "$C1" 1)")" "ending2: a maximum of 1 names one continuation"
+
+newproj e2maxbad
+addcard "$C1" cutalways
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30 HARNESS_RUN_RESUME_MAX=abc)
+loop --max-usd 5
+t_assert_eq 2 "$RC" "ending2: a maximum that is not a whole number is refused: $OUT"
+t_assert_eq 0 "$(launches)" "ending2: a refused setting launches nothing"
+
+# a continuation that the launch check refuses stops the run; the cost spent so far is still counted
+newproj e2refused
+addcard "$C1" "cut unpin"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 1 "$RC" "ending2: a refused continuation stops the run: $OUT"
+t_assert_eq 1 "$(e2_launches "$C1")" "ending2: the refused continuation starts no process"
+t_assert_contains "$(report)" "STOPPED $C1: launch refused" "ending2: the refusal is reported"
+t_assert_eq "0.25" "$(e2_spent "$C1")" "ending2: the cost before the refusal is counted"
+
+# never resumed: a parked card, a card without cut work, and a card whose cost reached the cap
+newproj e2parked
+addcard "$C1" "cut parked"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 1 "$(e2_launches "$C1")" "ending2: a parked card is not continued"
+t_assert_eq 0 "$(e2_resumes)" "ending2: a parked card reports no continuation"
+t_assert_eq 1 "$(printf '%s\n' "$(report)" | grep -c "^BLOCKED $C1: " || true)" "ending2: a parked card stays blocked"
+
+newproj e2nodone
+addcard "$C1" nodone
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 1 "$(e2_launches "$C1")" "ending2: a turn with no cut work is not continued"
+t_assert_eq 0 "$(e2_resumes)" "ending2: a turn with no cut work reports no continuation"
+t_assert_eq 1 "$(e2_count "FAILED $C1: the card ended without closing the task or recording a merge")" "ending2: a turn with no cut work keeps the existing line"
+
+newproj e2cap
+addcard "$C1" cutalways
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 0.2
+t_assert_eq 1 "$(e2_launches "$C1")" "ending2: no continuation once the cap is reached"
+t_assert_eq 0 "$(e2_resumes)" "ending2: the cap reports no continuation"
+XENV=()
+
+# ---------------------------------------------------------------- ending 3: the card is parked at an owner gate
+
+# An owner gate is new PARKED.md text without a question or denial record (stub word gatepark) or a board card the
+# session itself moved to blocked (gateboard). The card is blocked, never failed, and does not count as a
+# consecutive failure. The result grace is long, so the linger latch never decides these cases.
+e3_line() { printf 'BLOCKED %s: parked at an owner gate; the run continues' "$1"; }
+e3_question() { printf 'BLOCKED %s: a blocking question went to the inbox; the run continues' "$1"; }
+e3_count() { printf '%s\n' "$(report)" | grep -cxF -- "$1" || true; }
+e3_card() { cat "$P/board/cards/$1.md" 2>/dev/null || true; }
+E3_NOTE="night run: parked at an owner gate"
+
+newproj e3gate
+addcard "$C1" gatepark
+addcard "$C2" gateboard
+addcard "$C3"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending3: two gated cards do not fail the run: $OUT"
+rep="$(report)"
+for id in "$C1" "$C2"; do
+  t_assert_eq 1 "$(e3_count "$(e3_line "$id")")" "ending3: the report line of $id"
+  t_assert_eq 0 "$(e3_count "$(e3_question "$id")")" "ending3: $id is not reported as a blocking question"
+  t_assert_eq blocked "$(cstatus "$id" || true)" "ending3: $id is blocked"
+  t_assert_not_contains "$rep" "FAILED $id:" "ending3: $id is not reported as failed"
+  t_assert_eq 1 "$(grep -c "^launch $id " "$P/stub.log" || true)" "ending3: $id is launched once"
+done
+t_assert_contains "$(e3_card "$C1")" "$E3_NOTE" "ending3: the board note of a gate seen in PARKED.md"
+t_assert_not_contains "$(e3_card "$C2")" "$E3_NOTE" "ending3: a card the session already blocked is not moved again"
+t_assert_eq no "$([ -e "$P/.tasks/$C2/execution/unattended/PARKED.md" ] && echo yes || echo no)" "ending3: the board gate writes no PARKED.md"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C3" || true)" "ending3: the third card runs and is done"
+t_assert_not_contains "$rep" "2 consecutive failed cards" "ending3: gated cards do not stop the lane"
+t_assert_contains "$rep" "LANE 1 ended: done=1 failed=0 blocked=2" "ending3: the lane counts the gated cards as blocked"
+
+# only the text this launch added decides: an older question does not turn a new gate into a question
+newproj e3old
+addcard "$C1" gatepark
+mkdir -p "$P/.tasks/$C1/execution/unattended"
+printf 'inbox %s-Q1\n' "$C1" >"$P/.tasks/$C1/execution/unattended/PARKED.md"
+XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+loop --max-usd 5
+t_assert_eq 1 "$(e3_count "$(e3_line "$C1")")" "ending3: an older question does not name a new gate"
+
+# negative: a question and a permission denial keep the blocking-question line
+for w in parked denycurl; do
+  newproj "e3$w"
+  addcard "$C1" "$w"
+  XENV=(HARNESS_RUN_RESULT_GRACE_S=30)
+  loop --max-usd 5
+  t_assert_eq 1 "$(e3_count "$(e3_question "$C1")")" "ending3: a $w card keeps the blocking-question line"
+  t_assert_eq 0 "$(e3_count "$(e3_line "$C1")")" "ending3: a $w card has no owner-gate line"
+done
+XENV=()
+
+# ---------------------------------------------------------------- ending 4: an already merged card
+
+# A card whose state.json says done with a recorded, not reverted merge, still unfinished on the board, is finished
+# from that record: no preflight and no launch. The smoke run happens only while main HEAD is the recorded merge.
+E4_TO=""
+E4_FROM=""
+# e4_card <name>: project <name> with card C1 merged and marked done, still in testing on the board
+e4_card() {
+  local st f
+  newproj "$1"
+  addcard "$C1"
+  mktask "$C1"
+  commit_in "$P/.worktrees/$C1" "card-$C1.txt" one "$C1: work"
+  domerge "$C1"
+  t_assert_eq 0 "$MRC" "ending4: the fixture merge of $1: $MOUT"
+  f="$P/.tasks/$C1/state.json"
+  jq '.status = "done"' "$f" >"$f.tmp"
+  mv "$f.tmp" "$f"
+  for st in planning critique implementation testing; do
+    t_assert_exit 0 env HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" move "$C1" "$st"
+  done
+  E4_FROM="$(sget "$C1" merge.from)"
+  E4_TO="$(sget "$C1" merge.to)"
+}
+e4_line() { printf 'DONE %s: already merged %s..%s; finished from the recorded state with no session' "$1" "$E4_FROM" "$E4_TO"; }
+e4_count() { printf '%s\n' "$(report)" | grep -cxF -- "$1" || true; }
+e4_preflights() { if [ -f "$P/pf.log" ]; then grep -c -- "--task $1 " "$P/pf.log" || true; else echo 0; fi; }
+e4_done() { cat "$P"/.night/*/done.txt 2>/dev/null || true; }
+e4_lock() { if [ -d "$P/.git/harness/locks/merge.lock" ]; then echo yes; else echo no; fi; }
+E4_MOVED="SMOKE $C1: skipped (the main branch moved past the recorded merge)"
+
+# no smoke command: finished with no session, the worktree stays
+e4_card e4plain
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending4: an already merged card exit: $OUT"
+t_assert_eq 1 "$(e4_count "$(e4_line "$C1")")" "ending4: the report line of an already merged card"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1" || true)" "ending4: the board card is done"
+t_assert_eq 0 "$(launches)" "ending4: an already merged card is not launched"
+t_assert_eq 0 "$(e4_preflights "$C1")" "ending4: an already merged card is not preflighted"
+t_assert_eq "$C1" "$(e4_done)" "ending4: done.txt holds the card"
+t_assert_eq 1 "$(e4_count "SMOKE $C1: skipped (HARNESS_SMOKE_CMD is not set)")" "ending4: the existing skip line"
+t_assert_eq yes "$(wtdir "$C1")" "ending4: the worktree stays without a smoke run"
+t_assert_contains "$(report)" "LANE 1 ended: done=1 failed=0 blocked=0" "ending4: the lane counts the card as done"
+t_assert_eq no "$(e4_lock)" "ending4: the merge lock is released"
+
+# main is still at the recorded merge: exactly one smoke run, then the cleanup of a green run
+e4_card e4smoke
+XENV=("HARNESS_SMOKE_CMD=printf x >>smoke-count.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending4: a green recovery smoke run exit: $OUT"
+t_assert_eq x "$(cat "$P/smoke-count.txt" 2>/dev/null || true)" "ending4: the smoke command ran exactly once"
+t_assert_eq 1 "$(e4_count "SMOKE $C1: green (log smoke-$C1.log)")" "ending4: the green smoke line"
+t_assert_eq 1 "$(e4_count "$(e4_line "$C1")")" "ending4: the report line after a green smoke run"
+t_assert_eq no "$(wtdir "$C1")" "ending4: the worktree is removed after a green smoke run"
+t_assert_eq 0 "$(launches)" "ending4: the smoke run needs no session"
+t_assert_eq no "$(e4_lock)" "ending4: the merge lock is released after the smoke run"
+
+# main moved past the merge: the smoke command is not run, the card is finished all the same
+e4_card e4moved
+commit_in "$P" later.txt later "main moves on"
+XENV=("HARNESS_SMOKE_CMD=printf x >>smoke-count.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending4: a moved main branch exit: $OUT"
+t_assert_eq no "$(isfile "$P/smoke-count.txt")" "ending4: no smoke run on a main branch that moved"
+t_assert_eq 1 "$(e4_count "$E4_MOVED")" "ending4: the moved-past line"
+t_assert_eq 1 "$(e4_count "$(e4_line "$C1")")" "ending4: the report line after a skipped smoke run"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C1" || true)" "ending4: the card on a moved main branch is done"
+t_assert_eq yes "$(wtdir "$C1")" "ending4: the worktree stays when the smoke run was skipped"
+t_assert_eq 0 "$(launches)" "ending4: a moved main branch needs no session"
+
+# a red smoke run does what it does after a session: revert, blocked, the run stops
+e4_card e4red
+addcard "$C2"
+XENV=("HARNESS_SMOKE_CMD=exit 1")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "ending4: a red recovery smoke run exit: $OUT"
+t_assert_contains "$(report)" "REVERT $C1: done" "ending4: the merge is reverted"
+t_assert_eq blocked "$(cstatus "$C1" || true)" "ending4: the red card is blocked"
+t_assert_contains "$(cat "$P/board/cards/$C1.md" 2>/dev/null || true)" "night run: smoke red, the merge was reverted" "ending4: the board note of a red card"
+t_assert_eq no "$(launched "$C2")" "ending4: a second ready card is not launched"
+t_assert_eq 0 "$(launches)" "ending4: nothing is launched on a red recovery"
+t_assert_not_contains "$(report)" "already merged" "ending4: a reverted card is not reported as done"
+t_assert_contains "$(report)" "LANE 1 ended: done=0 failed=0 blocked=0 smoke_red=1" "ending4: the lane counts the red smoke run"
+t_assert_eq no "$(e4_lock)" "ending4: the merge lock is released after the revert"
+
+# the merge lock is held elsewhere: the card is left as it is, with no session
+e4_card e4lock
+/bin/sleep 120 &
+e4_holder=$!
+mkdir -p "$P/.git/harness/locks/merge.lock"
+printf '%s\n' "$e4_holder" >"$P/.git/harness/locks/merge.lock/pid"
+XENV=(HARNESS_MERGE_LOCK_TIMEOUT=1)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "ending4: a held merge lock exit: $OUT"
+t_assert_eq 1 "$(e4_count "NOTE $C1: the merge lock was not obtained; the merged card is left unfinished")" "ending4: the lock note"
+t_assert_eq testing "$(cstatus "$C1" || true)" "ending4: the board card is unchanged without the lock"
+t_assert_eq 0 "$(launches)" "ending4: a held lock launches nothing"
+t_assert_eq "$e4_holder" "$(cat "$P/.git/harness/locks/merge.lock/pid" 2>/dev/null || true)" "ending4: the lock of the other holder stays"
+kill "$e4_holder" 2>/dev/null || true
+wait "$e4_holder" 2>/dev/null || true
+
+# negative: a reverted merge is not recovered, the card is launched again
+e4_card e4reverted
+git -C "$P" revert -m 1 --no-edit "$E4_TO" >/dev/null
+t_assert_contains "$(git -C "$P" log -1 --format=%B)" "This reverts commit $E4_TO" "ending4: the default revert message names the merge"
+printf 'nodone\n' >"$P/scen/$C1"
+XENV=()
+loop --max-usd 5
+t_assert_eq 1 "$(launches)" "ending4: a reverted card is launched"
+t_assert_not_contains "$(report)" "already merged" "ending4: a reverted card is not finished from the record"
+XENV=()
+
 # ---------------------------------------------------------------- the command file and the sources
 
 has_close_order() { grep -qE 'harness-state step[^;]*release\.close done.*harness-ladder audit[^;]*--stage release.*status=done' "$1"; }
@@ -1899,6 +2326,22 @@ mkdir -p "$P/.tasks/$C1"
 t_assert_eq no "$([ -e "$P/.tasks/$C1/execution/owner-checks.md" ] || [ -e "$P/.tasks/$C1/execution/live-budget.json" ] && echo yes || echo no)" "fixture has neither file"
 t_assert_exit 0 "$PBIN/harness-verify" owner-checks "$P/.tasks/$C1"
 t_assert_exit 0 "$PBIN/harness-verify" budget "$P/.tasks/$C1"
+
+# an unattended session refuses a command that sets PATH, so no command text asks for it
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
+t_assert_eq "" "$(grep -lE 'export PATH=|(^|[^A-Z_])PATH="\$\{CLAUDE_PLUGIN_ROOT' "$PLUG"/commands/*.md "$PLUG"/agents/*.md || true)" "no command or agent text sets PATH"
+t_assert_eq yes "$(grep -qF -- 'Write the full path in every Bash call' "$RUNCARD_MD" && echo yes || echo no)" "run-card.md asks for full script paths"
+
+# the waiting rule of the card session
+for t in 'run_in_background: false' 'run_in_background: true' 3600000 7200000 540 ScheduleWakeup Monitor 'continued session'; do
+  t_assert_eq yes "$(grep -qF -- "$t" "$RUNCARD_MD" && echo yes || echo no)" "ending2: run-card.md names $t"
+done
+
+# an owner gate moves the board card, so the card loop sees it
+for t in 'owner gate' 'parked at an owner gate'; do
+  t_assert_eq yes "$(grep -qF -- "$t" "$RUNCARD_MD" && echo yes || echo no)" "ending3: run-card.md names $t"
+done
+t_assert_eq yes "$(grep -qF -- 'harness-board move <TASK_ID> blocked' "$PLUG/commands/build.md" && echo yes || echo no)" "ending3: build.md moves the card at a parked gate"
 
 # the sources carry no history-rewriting or hook-skipping git flag
 bad="$(grep -nE -- '--force|--no-verify|push -f|reset --hard|clean -f' "$RUNCARDS" "$MERGE" || true)"

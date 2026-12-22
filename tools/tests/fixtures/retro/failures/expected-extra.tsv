@@ -62,3 +62,9 @@ classes.card-failed.cost.seconds	750
 classes.card-failed.by.the card ended without closing the task 	1
 classes.card-failed.by.the card ended done but recorded no merg	1
 classes.card-failed.by.other	1
+# endings of the card loop: resumed and exhausted keys, owner events, 10 s from launch to end
+classes.turn-ended-work-running.by.resumed	1
+classes.turn-ended-work-running.by.exhausted	1
+classes.session-preflight-refused.cost.owner_events	1
+classes.owner-gate-park.cost.owner_events	1
+classes.session-preflight-refused.cost.seconds	10

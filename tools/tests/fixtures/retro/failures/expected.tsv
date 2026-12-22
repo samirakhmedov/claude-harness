@@ -67,3 +67,9 @@ auth-expired	2	projects/job-alpha/.tasks/job-a/execution/unattended/driver.log:9
 card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:11
 card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:18
 card-failed	3	projects/job-alpha/.night/2026-12-12/driver.log:20
+session-preflight-refused	1	projects/job-alpha/.night/2026-12-12/driver.log:42
+turn-ended-work-running	2	projects/job-alpha/.night/2026-12-12/driver.log:43
+turn-ended-work-running	2	projects/job-alpha/.night/2026-12-12/driver.log:44
+owner-gate-park	1	projects/job-alpha/.night/2026-12-12/driver.log:45
+already-merged	1	projects/job-alpha/.night/2026-12-12/driver.log:46
+result-linger-unfinished	1	projects/job-alpha/.night/2026-12-12/driver.log:47

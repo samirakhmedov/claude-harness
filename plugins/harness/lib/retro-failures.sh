@@ -82,11 +82,22 @@ CLASSES = [
      "owner act"),
     ("card-failed", "card ended without a merge", "lesson",
      "the card ended without closing the task"),
+    ("session-preflight-refused", "the session preflight refused a card the loop preflight passed",
+     "requirement", "the loop and the session must reach the same preflight verdict"),
+    ("turn-ended-work-running", "the session ended its turn with work still running", "requirement",
+     "the card command must wait for its work inside the turn"),
+    ("owner-gate-park", "card parked at an owner gate", "no-action",
+     "owner act"),
+    ("already-merged", "card still open on the board after its merge", "lesson",
+     "the card was finished from the recorded state"),
+    ("result-linger-unfinished", "unfinished card whose process stayed alive after its result event",
+     "requirement", "find what keeps the process alive after the result"),
 ]
 
 OWNER_CLS = set(["preflight-exit-10", "preflight-exit-12", "preflight-exit-other",
                  "unregistered-agent", "critic-cap-reached", "park-reason",
-                 "network-host-block", "owner-defect-after-done", "auth-expired"])
+                 "network-host-block", "owner-defect-after-done", "auth-expired",
+                 "session-preflight-refused", "owner-gate-park"])
 EVENTS_CLS = set(["plan-defect", "retry-exhaustion", "permission-denial", "deferred-gate",
                   "device-tool-contention", "scope-violation", "tests-touched-to-pass"])
 
@@ -105,6 +116,7 @@ KEY_A = "the card ended without closing the task "
 PHRASE_A = KEY_A + "or recording a merge"
 KEY_B = "the card ended done but recorded no merg"
 PHRASE_B = KEY_B + "e"
+PHRASE_CUT = "work was still running when the session ended, after "
 
 RE_PRE = re.compile(r"^\S+ BLOCKED (\S+): preflight refused stage (\S+) \(exit ([0-9]+)\)")
 RE_NIGHT_ENDED = re.compile(
@@ -118,6 +130,16 @@ RE_NIGHT_USAGE = re.compile(r"^\S+ STOPPED (\S+): usage limit reached")
 RE_NIGHT_AUTH = re.compile(r"^\S+ STOPPED (\S+): authentication expired")
 RE_BLOCKQ = re.compile(r"BLOCKED (\S+): a blocking question went to the inbox")
 RE_FAILED = re.compile(r"^\S+ FAILED (\S+): (.*)")
+RE_SESSION_PRE = re.compile(r"^\S+ BLOCKED (\S+): the session preflight refused the card: ")
+RE_RESUME = re.compile(
+    r"^\S+ RESUME (\S+): the session ended its turn with work still running; "
+    r"continuing the same session \([0-9]+ of [0-9]+\)")
+RE_OWNER_GATE = re.compile(r"^\S+ BLOCKED (\S+): parked at an owner gate; the run continues")
+RE_ALREADY = re.compile(
+    r"^\S+ DONE (\S+): already merged \S+\.\.\S+; finished from the recorded state with no session")
+RE_LINGER = re.compile(
+    r"^\S+ BLOCKED (\S+): the process stayed alive after its result event, exit [0-9]+; "
+    r"the card is not relaunched")
 RE_USAGE_WAIT = re.compile(r"waiting for usage limit until (\S+)")
 RE_RETRY = re.compile(r"failed at stage (\S+): retry budget exhausted after")
 RE_DEVICE = re.compile(r"gave up after [0-9]+s waiting for")
@@ -291,6 +313,16 @@ def scan_night(project, date, npath):
             a.cost["seconds"] += card_seconds(cid, i, ended, launch)
             a.usd.append(spent.get(cid, Decimal(0)))
 
+        cut_cards = set()
+
+        def cut_hit(cid, i, by):
+            # every line counts; the cost of the card is charged once per night log
+            if cid in cut_cards:
+                hit("turn-ended-work-running", path, i, by)
+            else:
+                cut_cards.add(cid)
+                card_hit("turn-ended-work-running", cid, i, by)
+
         cap_lines = 0
         for i, ln in enumerate(lines, 1):
             m = RE_PRE.match(ln)
@@ -329,11 +361,27 @@ def scan_night(project, date, npath):
                 cap_lines += 1
             if RE_NIGHT_AUTH.match(ln):
                 hit("auth-expired", path, i)
+            m = RE_SESSION_PRE.match(ln)
+            if m:
+                card_hit("session-preflight-refused", m.group(1), i)
+            m = RE_RESUME.match(ln)
+            if m:
+                cut_hit(m.group(1), i, "resumed")
+            m = RE_OWNER_GATE.match(ln)
+            if m:
+                card_hit("owner-gate-park", m.group(1), i)
+            if RE_ALREADY.match(ln):
+                hit("already-merged", path, i)
+            m = RE_LINGER.match(ln)
+            if m:
+                card_hit("result-linger-unfinished", m.group(1), i)
             m = RE_FAILED.match(ln)
             if m:
                 reason = m.group(2).rstrip()
-                if not ("(result-linger)" in reason or "(stuck)" in reason
-                        or "(stage-timeout)" in reason):
+                if reason.startswith(PHRASE_CUT):
+                    cut_hit(m.group(1), i, "exhausted")
+                elif not ("(result-linger)" in reason or "(stuck)" in reason
+                          or "(stage-timeout)" in reason):
                     if reason == PHRASE_A:
                         key = KEY_A
                     elif reason == PHRASE_B:

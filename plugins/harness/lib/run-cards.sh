@@ -12,21 +12,48 @@ set -euo pipefail
 #                       [--board-dir DIR]
 #
 # Run directory: <project root>/.night/<date>/ with report.md, cards.txt (every card taken), done.txt
-# (cards merged with a green smoke run), spent.tsv, STOP (the owner creates it to stop all lanes), STOPPED
+# (cards merged with a green or skipped smoke run), spent.tsv, STOP (the owner creates it to stop all lanes), STOPPED
 # (a lane wrote it for a stop that concerns every lane), smoke-<card>.log and one stream file per card
 # launch, card-<id>.<NNN>.stdout.jsonl, sealed to card-<id>.<NNN>.stdout.jsonl.zst after the card is processed.
 # Rollback of a whole night: the tag night-start-YYYYMMDD, created in the project repository at the start
 # of a real run (never by a dry run), points at main before the first merge.
 #
+# Recovery, before anything else: a card whose state.json says done with a merge (merge.to, merge.main) that the
+# recorded main branch contains and has not reverted is finished from that record, with no preflight and no session.
+# Under the merge lock (waited for up to HARNESS_MERGE_LOCK_TIMEOUT) the smoke run happens only while HEAD is still
+# that merge; a main branch that moved past it, with HARNESS_SMOKE_CMD set, reports `SMOKE <id>: skipped (the main
+# branch moved past the recorded merge)`. A red smoke run is handled as after a session. Otherwise the card becomes
+# done, with `DONE <id>: already merged <from>..<to>; finished from the recorded state with no session`; nothing is
+# pushed. Without the lock the card is left as it is, with a NOTE line.
+#
 # Per card: preflight (stage prepare, or stage build when the recorded state is `planned`) BEFORE the launch;
 # a refusal means no launch, the card becomes `blocked`, the cause goes to report.md and the failed-card
-# counter is untouched. After the launch: classifier of lib/run-common.sh; a merge recorded in state.json
+# counter is untouched. The card session gets the plugin dir of the loop (--plugin-dir, or the plugin root) and its
+# data directory (HARNESS_HOME). A session whose own preflight is refused (no turn ran) blocks the card with that
+# message and is not counted as a failed card.
+# Continuation: a launch that exits 0 with the card unfinished (not done, not merged, not parked, not blocked) while
+# its stream shows work that was still running (rc_cut_work) is continued in the same session with --resume and the
+# same prompt and flags, at most HARNESS_RUN_RESUME_MAX times per card, unless a STOP or STOPPED file exists or the
+# USD cap is reached. Each continuation reports `RESUME <id>: the session ended its turn with work still running;
+# continuing the same session (<n> of <max>)`, writes its own launch stream and gets a fresh card timeout; it
+# ignores the --until window. The cost of the card is counted once, the largest total_cost_usd of its launches. A
+# card whose work is still cut after the last continuation fails with `FAILED <id>: work was still running when the
+# session ended, after <n> continuation(s), exit <rc>`.
+# Owner gate: an unfinished card whose PARKED.md grew, or that the session itself moved to `blocked`, is parked: it
+# is `blocked` and not counted as a failed card. A new `inbox <id>` or `PERMISSION-DENIED:` line in PARKED.md keeps
+# `BLOCKED <id>: a blocking question went to the inbox; the run continues`; any other park reports
+# `BLOCKED <id>: parked at an owner gate; the run continues`.
+# After the launch: classifier of lib/run-common.sh; a merge recorded in state.json
 # (merge.to) is smoke-tested under the merge lock (the card ran harness-merge with NIGHT_RUN=1, which kept
 # the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
 # After a green smoke run and an ok card, the worktree that state.json records is removed with git worktree remove
 # (no force flag) when it lies under <project root>/.worktrees; refusals and keeps are `WORKTREE <id>:` lines in report.md and never change the card outcome.
 # After the worktree removal the same step prunes the card's execution/scratch with `harness-state prune --scratch <task dir> --apply` (all sizes) and reports a `SCRATCH <id>:` line; a red or skipped smoke run keeps the scratch.
 # A card that failed is moved to `blocked` with the cause, so it is not retried by the next run on its own.
+# Result linger: the grace of HARNESS_RUN_RESULT_GRACE_S runs only while the stream is final (the last turn-level
+# event is a result and no background task is listed); a silent stream after a closed turn that still lists a task
+# is stopped by the stuck timer and counts as linger too. An unfinished, not parked card stopped for linger is
+# `blocked` with its own report line, is not counted as a failed card and is not launched again.
 # Stops: window over (--until), no ready cards while no other lane has a card in flight (an idle lane waits
 # HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready), USD cap
 # (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over every lane), usage limit, authentication expiry,
@@ -59,7 +86,8 @@ set -euo pipefail
 # main after a green smoke run; never otherwise), HARNESS_CARD_TIMEOUT_S (21600, 0 = none), HARNESS_RUN_POLL_S,
 # HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE
 # (dontAsk; any other value is refused), HARNESS_RUN_WAIT_S (30), HARNESS_RUN_CLOCK_FILE (test clock),
-# HARNESS_MAX_USD_PER_RUN.
+# HARNESS_MAX_USD_PER_RUN, HARNESS_RUN_RESUME_MAX (2; continuations of one card, 0 = none),
+# HARNESS_MERGE_LOCK_TIMEOUT (1800; the wait of a recovery for the merge lock).
 
 CARDS_SELF="${BASH_SOURCE[0]}"
 CARDS_HERE="${CARDS_SELF%/*}"
@@ -151,6 +179,7 @@ cards_parse() {
     [ -d "$OPT_PLUGIN_ROOT/bin" ] || cards_die "--plugin-root has no bin directory"
     PLUGIN_ROOT="$(cd "$OPT_PLUGIN_ROOT" && pwd -P)"
   fi
+  CARD_PLUGIN_DIR="${OPT_PLUGIN_DIR:-$PLUGIN_ROOT}"
   PBIN="$SELF_ROOT/bin"
   PF_BIN="$PLUGIN_ROOT/bin"
   # shellcheck disable=SC2034 # read by the sourced run-common.sh
@@ -162,9 +191,10 @@ cards_parse() {
   CARD_TIMEOUT="${HARNESS_CARD_TIMEOUT_S:-21600}"
   SMOKE_TIMEOUT="${HARNESS_SMOKE_TIMEOUT_S:-1800}"
   WAIT_S="${HARNESS_RUN_WAIT_S:-30}"
+  RESUME_MAX="${HARNESS_RUN_RESUME_MAX:-2}"
   local v
-  for v in "$POLL_S" "$STUCK_MINUTES" "$KILL_GRACE" "$RESULT_GRACE" "$CARD_TIMEOUT" "$SMOKE_TIMEOUT" "$WAIT_S"; do
-    case "$v" in '' | *[!0-9]*) cards_die "a HARNESS_* timing setting is not a whole number" ;; esac
+  for v in "$POLL_S" "$STUCK_MINUTES" "$KILL_GRACE" "$RESULT_GRACE" "$CARD_TIMEOUT" "$SMOKE_TIMEOUT" "$WAIT_S" "$RESUME_MAX"; do
+    case "$v" in '' | *[!0-9]*) cards_die "a HARNESS_* timing or count setting is not a whole number" ;; esac
   done
   [ "$POLL_S" -gt 0 ] || cards_die "HARNESS_RUN_POLL_S must be positive"
   [ "$WAIT_S" -gt 0 ] || cards_die "HARNESS_RUN_WAIT_S must be positive"
@@ -316,7 +346,7 @@ cards_dry_run() {
     ensure=" --ensure-isolation"
     if [ "$st" = planned ]; then stage=build; ensure=""; fi
     echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT$ensure"
-    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --model $OPT_MODEL --settings <built at launch> --add-dir <data dir> --permission-prompts none --permission-mode $PERM_MODE"
+    echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --plugin-dir $CARD_PLUGIN_DIR --model $OPT_MODEL --settings <built at launch> --add-dir <data dir> --permission-prompts none --permission-mode $PERM_MODE"
   done <<EOF
 $(list_candidates)
 EOF
@@ -435,13 +465,14 @@ card_git_stop() {
   GIT_PID=""
 }
 
-# launch_card ID: runs claude and watches it, the stream goes to CARD_OUT (named by process_card); sets CARD_RC, END_REASON, INIT_FAIL.
+# launch_card ID [RESUME_SID]: runs claude and watches it, the stream goes to CARD_OUT (named by process_card); sets
+# CARD_RC, END_REASON, INIT_FAIL, CARD_SID. With RESUME_SID the launch continues that session.
 launch_card() {
-  local id="$1" out err pid now start last hb=0 stopping=0 res_seen=0 res_polls=0 ic cause sid gerr="" grc=0
+  local id="$1" resume="${2:-}" out err pid now start last hb=0 stopping=0 res_polls=0 size last_size=-1 turn=open ic cause sid gerr="" grc=0
   out="$CARD_OUT"
   err="$RUN_DIR/card-$id.stderr.txt"
   LAUNCH_REFUSED=""
-  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$OPT_PLUGIN_DIR" 2>"$RUN_DIR/guard-$id.err" || grc=$?
+  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$CARD_PLUGIN_DIR" 2>"$RUN_DIR/guard-$id.err" || grc=$?
   if [ "$grc" != 0 ]; then
     gerr="$(head -n 1 "$RUN_DIR/guard-$id.err" 2>/dev/null || true)"
     LAUNCH_REFUSED="${gerr:-launch refused: the launch check failed (exit $grc)}"
@@ -454,7 +485,12 @@ launch_card() {
     return 0
   fi
   CMD=(claude -p "/harness:run-card $id --unattended")
-  if [ -n "$OPT_PLUGIN_DIR" ]; then CMD[${#CMD[@]}]=--plugin-dir; CMD[${#CMD[@]}]="$OPT_PLUGIN_DIR"; fi
+  if [ -n "$resume" ]; then
+    CMD[${#CMD[@]}]=--resume
+    CMD[${#CMD[@]}]="$resume"
+  fi
+  CMD[${#CMD[@]}]=--plugin-dir
+  CMD[${#CMD[@]}]="$CARD_PLUGIN_DIR"
   CMD[${#CMD[@]}]=--model
   CMD[${#CMD[@]}]="$OPT_MODEL"
   rc_launch_args card 2>"$RUN_DIR/guard-$id.err" || grc=$?
@@ -486,6 +522,8 @@ launch_card() {
   (
     cd "$ROOT"
     if [ -n "$BOARD_ABS" ]; then export HARNESS_BOARD_DIR="$BOARD_ABS"; fi
+    # the session reads the capability file of the data directory the loop granted with --add-dir
+    export HARNESS_HOME="$RC_DATA_DIR"
     if [ -n "$GIT_CHAN" ]; then export HARNESS_CARD_GIT="$GIT_CHAN"; fi
     NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" h_exec_session "${CMD[@]}"
   ) >>"$out" 2>"$err" </dev/null &
@@ -516,21 +554,31 @@ launch_card() {
           ;;
       esac
     fi
-    if [ "$stopping" = 0 ] && [ "$res_seen" = 0 ] && rc_has_result "$out"; then res_seen=1; fi
-    if [ "$stopping" = 0 ] && [ "$res_seen" = 1 ]; then
-      res_polls=$((res_polls + 1))
-      if [ $((res_polls * POLL_S)) -ge "$RESULT_GRACE" ]; then
-        stopping=1
-        END_REASON=result-linger
-        stop_card "$id" "$pid"
-        continue
+    # The stream is read again only when it grew. The poll that sees new output restarts the grace and does not
+    # count itself, so a session that exits right after its result is not stopped for linger.
+    if [ "$stopping" = 0 ]; then
+      size="$(rc_fsize "$out")"
+      if [ "$size" != "$last_size" ]; then
+        last_size="$size"
+        res_polls=0
+        turn="$(rc_turn_state "$out")"
+      elif [ "$turn" = final ]; then
+        res_polls=$((res_polls + 1))
+        if [ $((res_polls * POLL_S)) -ge "$RESULT_GRACE" ]; then
+          stopping=1
+          END_REASON=result-linger
+          stop_card "$id" "$pid"
+          continue
+        fi
       fi
     fi
     if [ "$stopping" = 0 ]; then
       last="$(h_mtime "$out" 2>/dev/null || echo "$now")"
       if [ $((now - last)) -gt $((STUCK_MINUTES * 60)) ]; then
         stopping=1
-        END_REASON=stuck
+        # silent after a closed turn is linger, silent inside a turn is stuck
+        END_REASON=result-linger
+        if [ "$turn" = open ]; then END_REASON=stuck; fi
         stop_card "$id" "$pid"
         continue
       fi
@@ -553,10 +601,9 @@ launch_card() {
   CARD_SID="$sid"
 }
 
-# account_card ID: adds the result cost to spent.tsv and the shared usage file.
+# account_card ID COST: adds the cost of the card to spent.tsv and the shared usage file; nothing when COST is empty.
 account_card() {
-  local id="$1" cost
-  cost="$(rc_result_cost "$CARD_OUT")"
+  local id="$1" cost="${2:-}"
   [ -n "$cost" ] || return 0
   printf '%s\t%s\n' "$id" "$cost" >>"$RUN_DIR/spent.tsv"
   rc_usage_append "$ROOT/.harness/usage.tsv" "$id" run-card "${CARD_SID:-}" "$cost"
@@ -717,17 +764,75 @@ park_card_denials() {
   return 0
 }
 
+# smoke_red_stop ID: after a red smoke run (the revert was attempted): block the card and stop every lane.
+smoke_red_stop() {
+  unlock_merge
+  board_block "$1" "night run: smoke red, the merge was reverted"
+  SMOKE_RED=$((SMOKE_RED + 1))
+  STOP_NOW="smoke red after card $1"
+  STOP_RC=1
+  STOP_GLOBAL=yes
+  rc_notify failed
+}
+
+# recorded_merge ID: prints `<from> <to>` and returns 0 when state.json says done with a merge that the recorded main
+# branch contains and has not reverted; returns 1 otherwise.
+recorded_merge() {
+  local id="$1" st from to main messages
+  st="$(state_get "$id" status)"
+  # shellcheck disable=SC1010 # done is a value, not the keyword
+  [ "$st" = done ] || return 1
+  from="$(state_get "$id" merge.from)"
+  to="$(state_get "$id" merge.to)"
+  main="$(state_get "$id" merge.main)"
+  if [ -z "$to" ] || [ "$to" = null ] || [ -z "$main" ] || [ "$main" = null ]; then return 1; fi
+  git -C "$ROOT" merge-base --is-ancestor "$to" "$main" >/dev/null 2>&1 || return 1
+  messages="$(git -C "$ROOT" log --format=%B "$to..$main" 2>/dev/null)" || return 1
+  case "$messages" in *"This reverts commit ${to:0:7}"*) return 1 ;; esac
+  printf '%s %s\n' "${from:-unknown}" "$to"
+}
+
+# finish_merged ID FROM TO: finishes an already merged card with no session, under the merge lock.
+finish_merged() {
+  local id="$1" from="$2" to="$3" locks head lrc=0
+  locks="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/harness/locks"
+  mkdir -p "$locks"
+  h_lock_acquire "$locks/merge.lock" "${HARNESS_MERGE_LOCK_TIMEOUT:-1800}" || lrc=$?
+  if [ "$lrc" != 0 ]; then
+    report "NOTE $id: the merge lock was not obtained; the merged card is left unfinished"
+    return 0
+  fi
+  SMOKE_RESULT=green
+  head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+  # a smoke run on a later HEAD would judge, and could revert, more than this card
+  if [ -n "${HARNESS_SMOKE_CMD:-}" ] && [ "$head" != "$to" ]; then
+    report "SMOKE $id: skipped (the main branch moved past the recorded merge)"
+  else
+    smoke_and_revert "$id" "$from" "$to"
+    if [ "$SMOKE_RESULT" = red ]; then
+      smoke_red_stop "$id"
+      return 0
+    fi
+  fi
+  remove_card_worktree "$id"
+  clean_card_scratch "$id"
+  unlock_merge
+  board_finish "$id"
+  printf '%s\n' "$id" >>"$RUN_DIR/done.txt"
+  DONE_COUNT=$((DONE_COUNT + 1))
+  CONSEC=0
+  report "DONE $id: already merged $from..$to; finished from the recorded state with no session"
+  # shellcheck disable=SC1010 # done is a value, not the keyword
+  rc_notify done
+}
+
 # process_card ID: sets STOP_NOW (empty or a reason) and STOP_RC.
 process_card() {
   local id="$1" td pf_stage ensure st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
+  local cut=no resumes=0 resume_sid="" cost card_cost="" gate added note recorded
   CARD_OUT=""
   SMOKE_RAN=no
   td="$ROOT/.tasks/$id"
-  st="$(state_get "$id" status)"
-  pf_stage=prepare
-  ensure=(--ensure-isolation)
-  if [ "$st" = planned ]; then pf_stage=build; ensure=(); fi
-
   if ! msg="$(card_git_check 2>&1)"; then
     report "STOPPED $id: $msg; the card stays ready on the board"
     STOP_NOW="$msg"
@@ -735,6 +840,16 @@ process_card() {
     STOP_GLOBAL=yes
     return 0
   fi
+  # an already merged card needs no preflight and no session
+  if recorded="$(recorded_merge "$id")"; then
+    finish_merged "$id" "${recorded%% *}" "${recorded#* }"
+    return 0
+  fi
+  st="$(state_get "$id" status)"
+  pf_stage=prepare
+  ensure=(--ensure-isolation)
+  if [ "$st" = planned ]; then pf_stage=build; ensure=(); fi
+
   "$PF_BIN/harness-preflight" --stage "$pf_stage" --task "$id" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" ${ensure[@]+"${ensure[@]}"} \
     >"$RUN_DIR/preflight-$id.out" 2>"$RUN_DIR/preflight-$id.err" </dev/null || prc=$?
   if [ "$prc" != 0 ]; then
@@ -754,39 +869,65 @@ process_card() {
     return 0
   fi
   CARD_OUT="$lf"
-  launch_card "$id"
-  if [ -n "$LAUNCH_REFUSED" ]; then
-    # the cause is the host, not the card: the card stays ready and every lane stops
-    unlock_merge
-    report "STOPPED $id: $LAUNCH_REFUSED; the card stays ready on the board"
-    STOP_NOW="$LAUNCH_REFUSED"
-    STOP_RC=2
-    STOP_GLOBAL=yes
-    return 0
-  fi
-  account_card "$id"
-  park_card_denials "$id" "$td"
-  size_after="$(rc_fsize "$td/execution/unattended/PARKED.md")"
-  grew=no
-  if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
-  pd=no
-  # shellcheck disable=SC1010 # done is a value, not the keyword
-  if [ "$(state_get "$id" status)" = done ]; then pd=yes; fi
+  # one round per launch; a turn that ended with work still running is continued in the same session
+  while true; do
+    cut=no
+    launch_card "$id" "$resume_sid"
+    if [ -n "$LAUNCH_REFUSED" ]; then
+      # the cause is the host, not the card: the card stays ready and every lane stops
+      CARD_SID="$resume_sid"
+      account_card "$id" "$card_cost"
+      unlock_merge
+      report "STOPPED $id: $LAUNCH_REFUSED; the card stays ready on the board"
+      STOP_NOW="$LAUNCH_REFUSED"
+      STOP_RC=2
+      STOP_GLOBAL=yes
+      return 0
+    fi
+    # a continued session reports the cost of the whole session, so the largest figure is the cost of the card
+    cost="$(rc_result_cost "$CARD_OUT")"
+    if [ -n "$cost" ] && { [ -z "$card_cost" ] || rc_usd_ge "$cost" "$card_cost"; }; then card_cost="$cost"; fi
+    park_card_denials "$id" "$td"
+    size_after="$(rc_fsize "$td/execution/unattended/PARKED.md")"
+    grew=no
+    if [ "$size_after" -gt "$size_before" ]; then grew=yes; fi
+    pd=no
+    # shellcheck disable=SC1010 # done is a value, not the keyword
+    if [ "$(state_get "$id" status)" = done ]; then pd=yes; fi
 
-  # a merge that reached main is always smoke-tested, whatever the card process did afterwards
-  to="$(state_get "$id" merge.to)"
-  from="$(state_get "$id" merge.from)"
-  if [ -n "$to" ] && [ "$to" != "$before_merge" ]; then merged=yes; fi
+    # a merge that reached main is always smoke-tested, whatever the card process did afterwards
+    to="$(state_get "$id" merge.to)"
+    from="$(state_get "$id" merge.from)"
+    if [ -n "$to" ] && [ "$to" != "$before_merge" ]; then merged=yes; fi
+
+    if [ -z "$END_REASON" ] && [ -z "$INIT_FAIL" ] && [ "$CARD_RC" = 0 ] && [ "$pd" = no ] && [ "$merged" = no ] \
+      && [ "$grew" = no ] && [ "$(board_status "$id")" != blocked ] \
+      && [ "$(rc_classify "$CARD_OUT" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$grew")" = failed ] \
+      && rc_cut_work "$CARD_OUT"; then
+      cut=yes
+    fi
+    [ "$cut" = yes ] || break
+    [ "$resumes" -lt "$RESUME_MAX" ] || break
+    [ -n "$CARD_SID" ] || break
+    if [ -e "$RUN_DIR/STOP" ] || [ -e "$RUN_DIR/STOPPED" ]; then break; fi
+    if [ -n "$MAX_USD" ] && rc_usd_ge "$(rc_usd_add "$(spent_total)" "${card_cost:-0}")" "$MAX_USD"; then break; fi
+    if ! lf="$(rc_launch_next "$RUN_DIR/card-$id" 2>&1)"; then
+      report "NOTE $id: the session was not continued, no launch file could be created: $lf"
+      break
+    fi
+    rc_log "card $id ended: exit $CARD_RC, class failed"
+    resumes=$((resumes + 1))
+    report "RESUME $id: the session ended its turn with work still running; continuing the same session ($resumes of $RESUME_MAX)"
+    resume_sid="$CARD_SID"
+    seal_card_stream "$id"
+    CARD_OUT="$lf"
+  done
+  account_card "$id" "$card_cost"
+
   if [ "$merged" = yes ]; then
     smoke_and_revert "$id" "$from" "$to"
     if [ "$SMOKE_RESULT" = red ]; then
-      unlock_merge
-      board_block "$id" "night run: smoke red, the merge was reverted"
-      SMOKE_RED=$((SMOKE_RED + 1))
-      STOP_NOW="smoke red after card $id"
-      STOP_RC=1
-      STOP_GLOBAL=yes
-      rc_notify failed
+      smoke_red_stop "$id"
       return 0
     fi
   fi
@@ -800,9 +941,21 @@ process_card() {
     return 0
   fi
 
-  class="$(rc_classify "$CARD_OUT" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$grew")"
+  # a session that moved its own card to blocked is parked, with or without new text in PARKED.md
+  gate="$grew"
+  if [ "$pd" = no ] && [ "$(board_status "$id")" = blocked ]; then gate=yes; fi
+  class="$(rc_classify "$CARD_OUT" "$RUN_DIR/card-$id.stderr.txt" "$CARD_RC" "$pd" "$gate")"
   rc_log "card $id ended: exit $CARD_RC, class $class${END_REASON:+, reason $END_REASON}"
   if [ -n "$INIT_FAIL" ]; then class=failed; fi
+
+  # the session preflight refused the card: no turn ran, so the card is blocked and not counted as failed
+  if [ -z "$INIT_FAIL" ] && [ "$CARD_RC" = 0 ] && [ "$merged" = no ] && msg="$(rc_preflight_refusal "$CARD_OUT")"; then
+    unlock_merge
+    board_block "$id" "night run: the session preflight refused the card: $msg"
+    BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+    report "BLOCKED $id: the session preflight refused the card: $msg"
+    return 0
+  fi
 
   case "$class" in
     ok)
@@ -831,9 +984,19 @@ process_card() {
       ;;
     parked)
       unlock_merge
-      if [ "$(board_status "$id")" != blocked ]; then board_block "$id" "night run: a blocking question is in the inbox"; fi
+      # only the text added during this card tells a question or a denial apart from any other owner gate
+      added=""
+      if [ "$grew" = yes ]; then added="$(tail -c "+$((size_before + 1))" "$td/execution/unattended/PARKED.md" 2>/dev/null || true)"; fi
+      if grep -qE '^(inbox |PERMISSION-DENIED:)' <<<"$added"; then
+        note="night run: a blocking question is in the inbox"
+        msg="BLOCKED $id: a blocking question went to the inbox; the run continues"
+      else
+        note="night run: parked at an owner gate"
+        msg="BLOCKED $id: parked at an owner gate; the run continues"
+      fi
+      if [ "$(board_status "$id")" != blocked ]; then board_block "$id" "$note"; fi
       BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
-      report "BLOCKED $id: a blocking question went to the inbox; the run continues"
+      report "$msg"
       rc_notify parked
       ;;
     auth-expired)
@@ -857,6 +1020,13 @@ process_card() {
       unlock_merge
       if [ -n "$INIT_FAIL" ]; then
         card_failed "$id" "$INIT_FAIL"
+      elif [ "$cut" = yes ]; then
+        card_failed "$id" "work was still running when the session ended, after $resumes continuation(s), exit $CARD_RC"
+      elif [ "$END_REASON" = result-linger ] && [ "$pd" = no ]; then
+        # not a failed card: the counter is neither raised nor reset, and the blocked card is not taken again
+        board_block "$id" "night run: the process stayed alive after its result event"
+        BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+        report "BLOCKED $id: the process stayed alive after its result event, exit $CARD_RC; the card is not relaunched"
       elif [ "$CARD_RC" = 0 ] && [ "$merged" = no ]; then
         card_failed "$id" "the card ended without closing the task or recording a merge"
       else
@@ -957,7 +1127,7 @@ cards_main() {
   h_have jq || cards_die "jq is required"
   h_have python3 || cards_die "python3 is required"
   # every lane is a separate bash process and runs this line itself; a refusal creates no run directory and starts no card
-  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$OPT_PLUGIN_DIR" || exit 2
+  rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$CARD_PLUGIN_DIR" || exit 2
   card_git_check || exit 2
 
   if [ -n "${HARNESS_CARDS_LANE:-}" ]; then

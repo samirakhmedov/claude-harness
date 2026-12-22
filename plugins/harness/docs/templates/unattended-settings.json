@@ -73,6 +73,7 @@
       "Read",
       "Edit",
       "Write",
+      "Bash",
       "Agent",
       "Skill",
       "TodoWrite"

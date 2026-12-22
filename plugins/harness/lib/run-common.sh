@@ -227,6 +227,60 @@ rc_has_result() {
   grep -qE '"type" *: *"result"' "$1" 2>/dev/null
 }
 
+# rc_cut_work FILE: true when the stream shows work that was still running when a turn ended: a
+# system/task_updated with patch.status killed or stopped, a result with subagent_stats.killed.system above 0, or a
+# non-empty tasks list in the last system/background_tasks_changed. Any read or parse error gives false.
+rc_cut_work() {
+  jq -e -nR '
+    reduce (inputs | fromjson? | select(type=="object")) as $e ({cut: false, live: 0};
+      if $e.type == "system" and $e.subtype == "task_updated"
+        and ($e.patch.status == "killed" or $e.patch.status == "stopped") then .cut = true
+      elif $e.type == "result" and (($e.subagent_stats.killed.system // 0) > 0) then .cut = true
+      elif $e.type == "system" and $e.subtype == "background_tasks_changed" then .live = (($e.tasks // []) | length)
+      else . end)
+    | .cut or .live > 0
+  ' "$1" >/dev/null 2>&1
+}
+
+# rc_turn_state FILE: the state of the last turn of a stream. `final`: the last turn-level event is a result and
+# no background task is listed. `held`: it is a result and the last system/background_tasks_changed list is not
+# empty. `open`: anything else, also when the file cannot be read. A later assistant, user, system/init or
+# system/task_started event opens the turn again.
+rc_turn_state() {
+  local st
+  st="$(jq -rnR '
+    reduce (inputs | fromjson? | select(type=="object")) as $e ({closed: false, live: 0};
+      if $e.type == "result" then .closed = true
+      elif $e.type == "assistant" or $e.type == "user"
+        or ($e.type == "system" and ($e.subtype == "init" or $e.subtype == "task_started")) then .closed = false
+      elif $e.type == "system" and $e.subtype == "background_tasks_changed" then .live = (($e.tasks // []) | length)
+      else . end)
+    | if (.closed | not) then "open" elif .live > 0 then "held" else "final" end
+  ' "$1" 2>/dev/null)" || st=open
+  printf '%s\n' "${st:-open}"
+}
+
+# rc_preflight_refusal FILE: the message of a refused session preflight. Returns 0 and prints the message only when
+# the last result event ran no turn (num_turns 0) and its text is the failure of an injected command that names
+# harness-preflight; else returns 1. The message is the first non-empty line after the first [stderr] marker, or
+# without that marker the first line naming harness-preflight, with any carriage return removed.
+rc_preflight_refusal() {
+  local msg
+  msg="$(jq -rnR '
+    last(inputs | fromjson? | select(type=="object" and .type=="result"))
+    | select(.num_turns == 0)
+    | .result // "" | tostring
+    | select(startswith("Shell command failed for pattern") and contains("harness-preflight:"))
+    | gsub("\r"; "")
+    | split("[stderr]")
+    | if length > 1 then (.[1:] | join("[stderr]") | split("\n") | map(select(test("[^[:space:]]"))))
+      else (.[0] | split("\n") | map(select(contains("harness-preflight:")))) end
+    | .[0] // empty
+  ' "$1" 2>/dev/null || true)"
+  [ -n "$msg" ] || return 1
+  printf '%s\n' "$msg"
+}
+
 # ---------------------------------------------------------------- cost accounting
 
 # rc_result_cost FILE: total_cost_usd of the last result event, empty when absent or not a number.

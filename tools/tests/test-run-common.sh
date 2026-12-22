@@ -1104,6 +1104,107 @@ t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc
 rc_launch_args task 2>/dev/null || true
 t_assert_eq 0 "${#CMD[@]}" "rc_launch_args task without a passing guard appends nothing"
 
+rd="$gd/read"
+mkdir -p "$rd"
+
+# the reader of a refused session preflight
+rd_refusal='Shell command failed for pattern "harness-preflight --stage prepare": [stderr]
+first cause line
+harness-preflight: run /harness:setup'
+# rd_result NUM_TURNS TEXT: one result event
+rd_result() { jq -nc --argjson n "$1" --arg r "$2" '{type: "result", subtype: "success", is_error: false, num_turns: $n, result: $r}'; }
+# rd_read: runs the reader on the scratch stream, keeps its status in RD_RC and its output in RD_OUT
+rd_read() {
+  RD_RC=0
+  RD_OUT="$(rc_preflight_refusal "$rd/stream.jsonl" 2>/dev/null)" || RD_RC=$?
+}
+{
+  printf '%s\n' '{"type":"system","subtype":"init","session_id":"s"}' 'not json'
+  rd_result 0 "$rd_refusal"
+} >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 first cause line" "$RD_RC $RD_OUT" "ending1: the message is the first line after the stderr marker"
+rd_result 0 "${rd_refusal//$'\n'/$'\r\n'}" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 first cause line" "$RD_RC $RD_OUT" "ending1: carriage returns are removed"
+rd_result 0 'Shell command failed for pattern "x": boom
+other line
+harness-preflight: run /harness:setup' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "0 harness-preflight: run /harness:setup" "$RD_RC $RD_OUT" "ending1: without the marker the harness-preflight line is the message"
+rd_result 3 "$rd_refusal" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a session that ran turns is not a refusal"
+rd_result 0 "I saw: $rd_refusal" >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: another result text is not a refusal"
+rd_result 0 'Shell command failed for pattern "other-command": [stderr]
+boom' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: another failed command is not a preflight refusal"
+{
+  rd_result 0 "$rd_refusal"
+  rd_result 2 "done"
+} >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: only the last result event counts"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s"}' >"$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a stream without a result is not a refusal"
+rm -f "$rd/stream.jsonl"
+rd_read
+t_assert_eq "1 " "$RD_RC $RD_OUT" "ending1: a missing stream is not a refusal"
+
+# the state of the last turn of a stream: open, held (a background task is listed) or final
+ts="$work/turn"
+mkdir -p "$ts"
+TS_INIT='{"type":"system","subtype":"init","session_id":"s"}'
+TS_RESULT='{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+TS_BUSY='{"type":"system","subtype":"background_tasks_changed","tasks":[{"type":"local_agent"}]}'
+TS_IDLE='{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+# ts_read LINE...: writes the lines as the scratch stream and prints the state the reader gives
+ts_read() {
+  printf '%s\n' "$@" >"$ts/stream.jsonl"
+  rc_turn_state "$ts/stream.jsonl" 2>/dev/null || true
+}
+t_assert_eq final "$(ts_read "$TS_RESULT")" "ending5: a result closes the turn"
+t_assert_eq final "$(ts_read "$TS_INIT" "$TS_RESULT" 'not json' '7' '{"type":"rate_limit_event"}')" "ending5: other lines do not open the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"assistant","message":{}}')" "ending5: an assistant event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"user","message":{}}')" "ending5: a user event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" "$TS_INIT")" "ending5: a new init event opens the turn"
+t_assert_eq open "$(ts_read "$TS_RESULT" '{"type":"system","subtype":"task_started"}')" "ending5: a started task opens the turn"
+t_assert_eq held "$(ts_read "$TS_INIT" "$TS_BUSY" "$TS_RESULT")" "ending5: a listed background task holds a closed turn"
+t_assert_eq held "$(ts_read "$TS_RESULT" "$TS_BUSY")" "ending5: a task listed after the result holds it"
+t_assert_eq final "$(ts_read "$TS_BUSY" "$TS_RESULT" "$TS_INIT" "$TS_IDLE" "$TS_RESULT")" "ending5: an emptied list after a new result is final"
+t_assert_eq open "$(ts_read "$TS_INIT" "$TS_IDLE")" "ending5: a stream without a result is open"
+rm -f "$ts/stream.jsonl"
+t_assert_eq open "$(rc_turn_state "$ts/stream.jsonl" 2>/dev/null || true)" "ending5: a missing stream is open"
+
+# cut work: a turn that ended while work was still running
+cw="$work/cut"
+mkdir -p "$cw"
+CW_KILLED='{"type":"system","subtype":"task_updated","patch":{"status":"killed"}}'
+CW_STOPPED='{"type":"system","subtype":"task_updated","patch":{"status":"stopped"}}'
+CW_DONE='{"type":"system","subtype":"task_updated","patch":{"status":"completed"}}'
+CW_SUBKILL='{"type":"result","subtype":"success","is_error":false,"result":"ok","subagent_stats":{"killed":{"system":1}}}'
+CW_NOKILL='{"type":"result","subtype":"success","is_error":false,"result":"ok","subagent_stats":{"killed":{"system":0}}}'
+# cw_read LINE...: writes the lines as the scratch stream and prints yes when the reader reports cut work
+cw_read() {
+  printf '%s\n' "$@" >"$cw/stream.jsonl"
+  if rc_cut_work "$cw/stream.jsonl" 2>/dev/null; then echo yes; else echo no; fi
+}
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_KILLED" "$TS_RESULT")" "ending2: a killed task is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_STOPPED" "$TS_RESULT")" "ending2: a stopped task is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" "$CW_SUBKILL")" "ending2: a subagent stopped by the system is cut work"
+t_assert_eq yes "$(cw_read "$TS_INIT" 'not json' '7' "$TS_BUSY" "$TS_RESULT")" "ending2: a task still listed at the end is cut work"
+t_assert_eq yes "$(cw_read "$CW_KILLED" "$TS_IDLE" "$TS_RESULT" "$TS_INIT" "$TS_RESULT")" "ending2: a killed task counts after later turns"
+t_assert_eq no "$(cw_read "$TS_INIT" "$CW_DONE" "$TS_RESULT")" "ending2: a completed task is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$TS_BUSY" "$TS_IDLE" "$TS_RESULT")" "ending2: an emptied task list is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$TS_RESULT")" "ending2: a plain result is not cut work"
+t_assert_eq no "$(cw_read "$TS_INIT" "$CW_NOKILL")" "ending2: a zero killed count is not cut work"
+rm -f "$cw/stream.jsonl"
+t_assert_eq no "$(if rc_cut_work "$cw/stream.jsonl" 2>/dev/null; then echo yes; else echo no; fi)" "ending2: a missing stream has no cut work"
+
 t_assert_eq "" "$(cat "$gd/launch.log")" "no guard case started a claude launch"
 
 t_assert_eq "$gd_sum_before" "$(gd_tree_sum)" "launch guard tests left the real packs and templates byte-identical"
