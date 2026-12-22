@@ -179,7 +179,7 @@ H_PATH=""
 H_DATA=""
 # hx <env assignments...> <command...>: a clean environment with the scratch HOME and data directory.
 hx() {
-  env -i HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C "$@"
+  env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C "$@"
 }
 PROJ=""
 px() { # the same, run from the scratch project
@@ -266,7 +266,7 @@ chk_v11_offline() {
   for st in build release; do
     rn px harness-preflight --stage "$st" --plugin-root "$P" --cwd "$PROJ"
     c_eq "$st with a valid file" 0 "$RC"
-    rn env -i HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$W/data-empty" LC_ALL=C harness-preflight --stage "$st" --plugin-root "$P" --cwd "$PROJ"
+    rn env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$W/data-empty" LC_ALL=C harness-preflight --stage "$st" --plugin-root "$P" --cwd "$PROJ"
     c_eq "$st absent file" 10 "$RC"
     c_has "$st absent file" "$OUT" "/harness:setup"
     rn px HARNESS_FAKE_NOW="$stale" harness-preflight --stage "$st" --plugin-root "$P" --cwd "$PROJ"
@@ -291,7 +291,7 @@ chk_hook_offline() {
     RC=0
     OUT="$(jq -n --arg n "$cmd" --arg a "$args" --arg p "$prompt" \
       '{session_id: "shadow", hook_event_name: "UserPromptExpansion", expansion_type: "slash_command", command_name: $n, command_args: $a, command_source: "plugin", prompt: $p}' \
-      | (cd "$PROJ" && env -i HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$W/data-empty" LC_ALL=C harness-preflight --hook --plugin-root "$P" --cwd "$PROJ") 2>&1)" || RC=$?
+      | (cd "$PROJ" && env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$W/data-empty" LC_ALL=C harness-preflight --hook --plugin-root "$P" --cwd "$PROJ") 2>&1)" || RC=$?
     c_eq "hook $cmd without a capability file" "$rc_want" "$RC"
   done
   c_end V11-hook-offline "the UserPromptExpansion hook blocks harness:task, harness:build and harness:release (exit 2) and lets harness:setup through (exit 0) when no capability file exists"
@@ -491,10 +491,10 @@ chk_core_with_testing() {
   else
     rn px harness-lease register --plugin-root "$W/tp"
     c_eq "harness-lease register" 0 "$RC"
-    rn env -i HOME="$H_HOME" PATH="$fxp:$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C HARNESS_ANDROID_ASSUME_SERVER=1 HARNESS_WEB_RUNNER="$FXD/web-stubs/web-runner" \
+    rn env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$fxp:$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C HARNESS_ANDROID_ASSUME_SERVER=1 HARNESS_WEB_RUNNER="$FXD/web-stubs/web-runner" \
       harness-doctor write --plugin-root "$P" --project-root "$PROJ"
     c_eq "doctor write with the testing plugin" 0 "$RC"
-    DRV_JSON="$(env -i HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C harness-doctor --json 2>/dev/null | jq -c '.drivers' 2>/dev/null || echo '{}')"
+    DRV_JSON="$(env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C harness-doctor --json 2>/dev/null | jq -c '.drivers' 2>/dev/null || echo '{}')"
     c_eq "loopback usable" true "$(printf '%s' "$DRV_JSON" | jq -r '.loopback.usable' 2>/dev/null || echo bad)"
     for n in android ios web; do
       c_eq "driver $n recorded" true "$(printf '%s' "$DRV_JSON" | jq -r --arg n "$n" 'has($n)' 2>/dev/null || echo bad)"
@@ -519,7 +519,7 @@ chk_pool() {
   H_DATA="$W/data-pool"
   rn px HARNESS_DRIVER_DIRS="$W/pool-root" harness-lease acquire ABC-001-fixture-task --kind loopback --timeout 5
   c_eq "acquire on the loopback driver" 0 "$RC"
-  dev="$(env -i HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C HARNESS_DRIVER_DIRS="$W/pool-root" harness-lease status ABC-001-fixture-task 2>/dev/null | awk '{print $3}' | head -n 1 || true)"
+  dev="$(env -i TMPDIR="${TMPDIR:-/tmp}" HOME="$H_HOME" PATH="$H_PATH" HARNESS_HOME="$H_DATA" LC_ALL=C HARNESS_DRIVER_DIRS="$W/pool-root" harness-lease status ABC-001-fixture-task 2>/dev/null | awk '{print $3}' | head -n 1 || true)"
   if [ -z "$dev" ]; then c_fail "no leased device id after acquire"; fi
   rn px HARNESS_DRIVER_DIRS="$W/pool-root" harness-lease shot ABC-001-fixture-task --kind loopback --device "${dev:-loop-1}" "$W/pool-shot.png"
   c_eq "shot on the loopback driver" 0 "$RC"
@@ -532,16 +532,38 @@ chk_pool() {
   c_end pool-smoke-loopback "acquire, shot and release on the loopback driver through a loopback-only scratch driver root (device ${dev:-none})"
 }
 
+# A host that refuses a loopback listener fails the driver suite on this one check; anything else stays a FAIL.
+serve_refused() { # <suite exit status> <loopback_ephemeral value> <suite output>
+  [ "$1" = 1 ] && [ "$2" = false ] || return 1
+  [ "$(printf '%s\n' "$3" | grep -c '^not ok' || true)" = 1 ] || return 1
+  printf '%s\n' "$3" | grep -x 'not ok [0-9][0-9]* - C6 serve prints one http:// or file:// URL' >/dev/null || return 1
+  printf '%s\n' "$3" | grep -x '# fail 1' >/dev/null
+}
+
 chk_conformance() {
-  local n res
+  local n res dcmd lo
   for n in loopback android ios web; do
     c_begin
+    dcmd=""
     case "$n" in
       loopback) rn px harness-driver-check "$PT/drivers/loopback" --expect-usable ;;
-      android) rn px HARNESS_ANDROID_ASSUME_SERVER=1 harness-driver-check "$PT/drivers/android" --stubs "$FXD/android-stubs" --expect-usable ;;
-      ios) rn px HARNESS_FAKE_UNAME_S=Darwin harness-driver-check "$PT/drivers/ios" --stubs "$FXD/ios-stubs" --expect-usable ;;
+      android)
+        dcmd="HARNESS_ANDROID_ASSUME_SERVER=1 bash plugins/harness-testing/bin/harness-driver-check plugins/harness-testing/drivers/android --stubs tools/tests/fixtures/drivers/android-stubs --expect-usable"
+        rn px HARNESS_ANDROID_ASSUME_SERVER=1 harness-driver-check "$PT/drivers/android" --stubs "$FXD/android-stubs" --expect-usable
+        ;;
+      ios)
+        dcmd="HARNESS_FAKE_UNAME_S=Darwin bash plugins/harness-testing/bin/harness-driver-check plugins/harness-testing/drivers/ios --stubs tools/tests/fixtures/drivers/ios-stubs --expect-usable"
+        rn px HARNESS_FAKE_UNAME_S=Darwin harness-driver-check "$PT/drivers/ios" --stubs "$FXD/ios-stubs" --expect-usable
+        ;;
       web) rn px HARNESS_WEB_RUNNER="$FXD/web-stubs/web-runner" harness-driver-check "$PT/drivers/web" --stubs "$FXD/web-stubs" --expect-usable ;;
     esac
+    if [ -n "$dcmd" ] && [ "$RC" != 0 ]; then
+      lo="$(px harness-doctor --json 2>/dev/null | jq -r '.capabilities.loopback_ephemeral' 2>/dev/null || true)"
+      if serve_refused "$RC" "$lo" "$OUT"; then
+        defer owner-consent "$dcmd" "conformance-$n"
+        continue
+      fi
+    fi
     c_eq "conformance $n" 0 "$RC"
     c_has "conformance $n" "$OUT" "# fail 0"
     res="$(printf '%s\n' "$OUT" | grep '^# pass' | head -n 1 || true)"
