@@ -10,6 +10,7 @@ set -euo pipefail
 unset XDG_STATE_HOME
 # A card session inherits the loop environment, and a fixture loop that sees it works in the real run directory and board.
 unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_LANE HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH HARNESS_NIGHT_PID NIGHT_RUN HARNESS_BOARD_DIR HARNESS_MAX_USD_PER_RUN
+unset HARNESS_CARD_GIT HARNESS_CARD_ROOT HARNESS_CARD_ID
 
 T_PASS=0
 T_FAIL=0

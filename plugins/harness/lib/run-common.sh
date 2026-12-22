@@ -56,12 +56,7 @@
 # --permission-prompts none, --permission-mode dontAsk, and refuses when no guard has passed. KIND is optional: a
 # research stage word of RC_WEB_STAGES or `card` adds the allow rules WebSearch and WebFetch (bare names) to
 # permissions.allow of the --settings value only; no KIND (or an unknown word) adds no web rule, and RC_SETTINGS
-# itself never carries one. KIND `card` also adds sandbox.filesystem.allowRead entries for the tool files of
-# CAP_CORE_TOOLS to the --settings value, so the preflight inside the sandboxed card session finds the same tools as
-# the loop. An entry is one file (the path found on PATH, its symlink hops and its real path), only in a location the
-# sandbox hides (HOME and the user and volume roots), never a directory, never a path with pattern characters; a tool
-# with a secret-like candidate contributes no entry at all. No other KIND gets an entry, and neither RC_SETTINGS nor
-# the template is changed.
+# itself never carries one.
 
 # The directory of this file, used to source lib/capabilities.sh.
 RC_SELF_DIR="${BASH_SOURCE[0]%/*}"
@@ -1215,97 +1210,12 @@ rc__web_launch() {
   return 1
 }
 
-# rc__card_secret_path PATH: returns 0 when PATH, compared without regard to case, is a secret-like file name or
-# lies in a directory of secrets.
-rc__card_secret_path() {
-  local low
-  # a path that cannot be lowered counts as secret
-  low="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')" || return 0
-  case "${low##*/}" in
-    .env* | *.pem | *.key | *.jks | id_rsa*) return 0 ;;
-  esac
-  case "$low/" in
-    */secrets/* | */.keys/* | */.ssh/* | */.aws/* | */.kube/* | */.gnupg/* | */.config/gh/*) return 0 ;;
-  esac
-  return 1
-}
-
-# rc__card_tool_candidates NAME: prints, one per line, the `command -v` path of the tool, every hop of its symlink
-# chain (at most 16, a relative target taken from the directory of its link) and its real path. Returns 1 when the
-# tool is not a file on PATH or a path cannot be resolved or holds a newline.
-rc__card_tool_candidates() {
-  local p target dir real n=0
-  p="$(command -v "$1" 2>/dev/null || true)"
-  case "$p" in
-    *$'\n'*) return 1 ;;
-    /*) ;;
-    *) return 1 ;;
-  esac
-  real="$(h_realpath "$p" 2>/dev/null)" || return 1
-  case "$real" in
-    *$'\n'*) return 1 ;;
-  esac
-  printf '%s\n' "$p"
-  while [ -L "$p" ] && [ "$n" -lt 16 ]; do
-    target="$(readlink "$p")" || return 1
-    case "$target" in
-      *$'\n'*) return 1 ;;
-      /*) p="$target" ;;
-      *)
-        target="${p%/*}/$target"
-        dir="${target%/*}"
-        dir="$(cd -P -- "${dir:-/}" >/dev/null 2>&1 && pwd -P)" || return 1
-        p="${dir%/}/${target##*/}"
-        ;;
-    esac
-    printf '%s\n' "$p"
-    n=$((n + 1))
-  done
-  printf '%s\n' "$real"
-}
-
-# rc__card_read_paths: prints, one per line, the tool files a card launch lists under allowRead (see the header);
-# the same path can appear more than once. A candidate is printed when it is a regular file or a link to one, holds no
-# pattern character and lies under HOME (ignored when HOME is empty or /) or one of the other hidden roots. A tool
-# with one secret-like candidate prints nothing. Always returns 0.
-rc__card_read_paths() {
-  local name list c secret home="${HOME:-}" home_real=""
-  [ "$home" != / ] || home=""
-  if [ -n "$home" ]; then
-    home="${home%/}"
-    home_real="$(h_realpath "$home" 2>/dev/null || true)"
-    [ "$home_real" != / ] || home_real=""
-  fi
-  for name in $CAP_CORE_TOOLS; do
-    list="$(rc__card_tool_candidates "$name")" || continue
-    secret=no
-    while IFS= read -r c; do
-      if rc__card_secret_path "$c"; then secret=yes; fi
-    done <<<"$list"
-    [ "$secret" = no ] || continue
-    while IFS= read -r c; do
-      case "$c" in
-        *'*'* | *'?'* | *'['* | *']'*) continue ;;
-        /Users/* | /home/* | /root/* | /Volumes/* | /mnt/* | /media/* | /run/media/* | /srv/*) ;;
-        *)
-          if { [ -z "$home" ] || [ "${c#"$home"/}" = "$c" ]; } && { [ -z "$home_real" ] || [ "${c#"$home_real"/}" = "$c" ]; }; then
-            continue
-          fi
-          ;;
-      esac
-      if [ -f "$c" ]; then printf '%s\n' "$c"; fi
-    done <<<"$list"
-  done
-  return 0
-}
-
 # rc_launch_args [KIND]: appends the launch flags to CMD after a passing rc_launch_guard: --settings with the built
 # value, --add-dir with the data directory, --permission-prompts none and --permission-mode with the guarded mode.
 # With a KIND that rc__web_launch accepts (a research stage word or `card`) the --settings value also carries the
-# allow rules WebSearch and WebFetch; without a KIND the value equals RC_SETTINGS, which is never changed. With the
-# KIND `card` the value also carries the tool read entries of rc__card_read_paths in sandbox.filesystem.allowRead.
+# allow rules WebSearch and WebFetch; without a KIND the value equals RC_SETTINGS, which is never changed.
 rc_launch_args() {
-  local kind="${1:-}" settings reads=""
+  local kind="${1:-}" settings
   if [ -z "${RC_SETTINGS:-}" ]; then
     rc__guard_refuse "rc_launch_guard has not passed"
     return $?
@@ -1317,16 +1227,6 @@ rc_launch_args() {
       .permissions.allow = (((.permissions.allow // []) + ["WebSearch", "WebFetch"]) | uniq)
     ')" || {
       rc__guard_refuse "the settings value cannot take the web allow rules"
-      return $?
-    }
-  fi
-  if [ "$kind" = card ]; then reads="$(rc__card_read_paths)"; fi
-  if [ -n "$reads" ]; then
-    settings="$(printf '%s' "$settings" | jq -c --arg p "$reads" '
-      def uniq: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
-      .sandbox.filesystem.allowRead = (((.sandbox.filesystem.allowRead // []) + ($p | split("\n"))) | uniq)
-    ')" || {
-      rc__guard_refuse "the settings value cannot take the tool read entries"
       return $?
     }
   fi

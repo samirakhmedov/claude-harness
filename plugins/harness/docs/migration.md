@@ -125,6 +125,9 @@ Owner-only acts, in this order:
 - Holding 2.1.346 is the owner's act: set `DISABLE_AUTOUPDATER=1` in the `env` of the user settings and read the `Auto-updates` line of `claude doctor`. In this release no card edits user settings. The check is recorded as `DEFERRED (owner-consent): claude doctor  # read the Auto-updates line`.
 - Both launchers use the mode set `dontAsk` only: `--permission-mode dontAsk` with `--permission-prompts none`. The modes `auto`, `acceptEdits`, `plan` and `bypassPermissions` are refused. `HARNESS_RUN_PERMISSION_MODE` unset or empty means `dontAsk`; any other value is refused.
 - Before the install order is done, the unattended launch refuses and fails closed. The launch check tests the pinned `claude` version, `srt` on PATH, that `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set, and the template auto-allow.
+- From 0.3.3 the sandbox of an unattended launch may also read `~/.local/bin`, `~/.local/share/claude` and `~/.nvm/versions`. Without them `claude` and `node` resolve differently inside the sandbox than outside, and the preflight of every stage and card refuses with a stale capability file.
+- From 0.3.4 git of an unattended card works while the sandbox stays on. The sandbox settings are unchanged and no command is excluded from the sandbox. The driver creates the worktree before the launch, and the card loop starts `harness-card-git serve` next to every card, which runs `harness-commit` (new) and `harness-merge` for it outside the sandbox. The loop itself is part of the change: start the run with the `harness-run` of 0.3.4 or later; an older `harness-run` with `--plugin-root` of 0.3.4 starts no helper and the card cannot commit.
+- The card loop now refuses to start (exit 2, `launch refused: ...`) when a card could edit what git runs outside the sandbox: `core.hooksPath` or a config include inside the project, a hook that links into the project, harness scripts inside the project or the data directory, or `HARNESS_PRE_VERIFY_CMD` (use `HARNESS_SMOKE_CMD`). A script in `.git/hooks` that itself calls a project file is not detected; the owner checks that. The smoke command runs outside the sandbox on merged card work, as before.
 - The new default of `$HARNESS_HOME` is described once in the section "Default data directory" above (see Default data directory).
 
 Rollback: a revert does not change an installed `claude`, `srt` or the user settings; the owner undoes those by hand; the shared paragraph above applies.
@@ -141,7 +144,7 @@ Rollback: after a revert run `bash tools/sync-shared.sh` and then `bash tools/sy
 
 - `disk-free`: WARN below 50 GB free on the data directory volume, FAIL below 20 GB, decimal gigabytes. A FAIL row makes `harness-doctor check` exit 1.
 - `codex-logs`: size of `$CODEX_HOME` with its largest sub-paths itemised, WARN at 1 GB or more, skipped when `codex` is not on PATH.
-- `cli-pins`: the `--version` line of `claude`, and of `codex` when it is on PATH, checked against `plugins/harness/docs/templates/cli-pins.json`, which pins `2.1.346`. An unlisted version is a WARN.
+- `cli-pins`: the `--version` line of `claude`, and of `codex` when it is on PATH, checked against `plugins/harness/docs/templates/cli-pins.json`, which pins `2.1.346` and, from 0.3.2, `2.1.354`. An unlisted version is a WARN.
 
 The rows `codex-logs` and `cli-pins` report only and never change the exit code. Holding or updating a CLI version is an owner act and the doctor changes nothing. The owner runs `harness-doctor check` before a night.
 

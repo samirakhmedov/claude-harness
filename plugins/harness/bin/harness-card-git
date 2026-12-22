@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# harness-card-git: git for an unattended card whose session runs in the Claude Code sandbox. The sandbox denies every
+# write under .git/worktrees and to .claude/settings.json, .claude/agents and similar paths, so a card can neither
+# commit in its worktree nor merge. The card loop is outside the sandbox: it starts `serve` next to the card, and
+# harness-commit and harness-merge, called by the card inside the sandbox, only hand over a request. No command text
+# of the card runs outside the sandbox; a request is data (a message and file names, or the word merge).
+#
+# Usage:
+#   harness-card-git check --root DIR [--writable DIR]... [--tool-dir DIR]...
+#   harness-card-git serve --root DIR --task ID --channel DIR --night-pid PID [--grace S]
+#   harness-card-git request commit --task ID --message MSG -- PATH...
+#   harness-card-git request merge --task ID
+#   harness-card-git paths --worktree DIR -- PATH...
+#   harness-card-git lint [--card] [--max N]          (reads `git diff --raw -z --no-renames` on stdin)
+#
+# check   refuses (exit 2, one line) a project in which a card could edit something git runs outside the sandbox: a
+#         config file or a hooks directory inside the project (.git/config and .git/hooks are fine, the sandbox
+#         protects them), a hook that is a link into the project, harness scripts (--tool-dir) inside the project or
+#         another writable directory (--writable), or .tasks, .worktrees or .git that is a link.
+# serve   creates the channel directory and answers the requests of one card, one at a time, until TERM or until its
+#         parent is gone. It runs harness-commit and harness-merge of its own plugin in strict mode (lib/card-git.sh).
+#         After TERM a running request gets --grace seconds. A merge that succeeded is answered again from memory.
+# request reads the channel from HARNESS_CARD_GIT, prints the output of the script and exits with its code; 5 when
+#         nobody answers for HARNESS_CARD_GIT_SILENT_S seconds (30).
+# paths   prints the paths relative to the worktree, NUL separated; exit 2 for a directory, a path outside the
+#         worktree, below a link or inside .git.
+# lint    exit 2 when a changed path is a secret file, when there are more than N paths, and with --card when a path
+#         is loaded or run by a later session (.claude/settings.json, .claude/agents, .mcp.json and similar) or is a
+#         submodule.
+# Channel files are opened relative to one directory handle and never through a link.
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+here="$(cd "$here" && pwd -P)"
+command -v python3 >/dev/null 2>&1 || { echo "harness-card-git: python3 is required" >&2; exit 2; }
+
+PY=""
+IFS= read -r -d '' PY <<'PYEOF' || true
+import binascii
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = sys.argv[1]
+TASK_RE = re.compile(r"^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$")
+REQ_RE = re.compile(r"^[0-9a-f]{16}\.req$")
+MAX_REQ = 256 * 1024
+POLL_S = 0.2
+BEAT_S = 2.0
+SILENT_S = float(os.environ.get("HARNESS_CARD_GIT_SILENT_S") or 30)
+PROTECTED = (
+    ".claude/settings.json", ".claude/settings.local.json", ".claude/agents", ".claude/commands", ".claude/skills",
+    ".claude/hooks", ".mcp.json", ".gitmodules", ".vscode", ".idea",
+)
+
+
+def die(msg, code=2):
+    sys.stderr.write("harness-card-git: %s\n" % msg)
+    sys.exit(code)
+
+
+def parse(args, single, multi=(), flags=()):
+    opts, rest, i = dict((m, []) for m in multi), [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            rest += args[i + 1:]
+            break
+        if a in flags:
+            opts[a] = True
+        elif a in single or a in multi:
+            if i + 1 >= len(args):
+                die("%s needs a value" % a)
+            i += 1
+            if a in multi:
+                opts[a].append(args[i])
+            else:
+                opts[a] = args[i]
+        else:
+            die("unknown argument: %s" % a)
+        i += 1
+    return opts, rest
+
+
+def need(opts, *names):
+    for n in names:
+        if not opts.get(n):
+            die("%s is required" % n)
+
+
+def under(path, top):
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
+# ---------------------------------------------------------------- check
+
+def git_out(root, *args):
+    p = subprocess.run(["git", "-C", root] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return p.stdout if p.returncode == 0 else None
+
+
+def cmd_check(args):
+    opts, _ = parse(args, ("--root",), ("--writable", "--tool-dir"))
+    need(opts, "--root")
+    root = os.path.realpath(opts["--root"])
+    for name in (".git", ".tasks", ".worktrees"):
+        p = os.path.join(root, name)
+        if os.path.islink(p):
+            die("%s is a link; card git needs a real directory" % p)
+    gitdir = os.path.join(root, ".git")
+    if not os.path.isdir(gitdir):
+        die("%s is not a directory; run the cards from the main checkout" % gitdir)
+    open_dirs = [root] + [os.path.realpath(d) for d in opts["--writable"] if d]
+    hooks_ok = os.path.join(gitdir, "hooks")
+
+    def editable(path):
+        return any(under(path, d) for d in open_dirs)
+
+    for d in opts["--tool-dir"]:
+        real = os.path.realpath(d)
+        if editable(real):
+            die("the harness scripts in %s can be edited by a card; run the installed plugin" % real)
+    raw = git_out(root, "config", "--list", "--show-origin", "-z")
+    if raw is None:
+        die("the git configuration of %s cannot be read" % root)
+    for origin in raw.split(b"\0")[0:-1:2]:
+        origin = os.fsdecode(origin)
+        if not origin.startswith("file:"):
+            continue
+        real = os.path.realpath(os.path.join(root, origin[len("file:"):]))
+        if editable(real) and real != os.path.join(gitdir, "config"):
+            die("the git configuration includes %s, which a card can edit" % real)
+    raw = git_out(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+    if raw is None:
+        die("the hooks directory of %s cannot be resolved" % root)
+    hooks = os.path.realpath(os.fsdecode(raw.rstrip(b"\n")))
+    if editable(hooks) and hooks != hooks_ok:
+        die("the git hooks directory %s can be edited by a card, and hooks would run outside the sandbox" % hooks)
+    for name in sorted(os.listdir(hooks)) if os.path.isdir(hooks) else []:
+        real = os.path.realpath(os.path.join(hooks, name))
+        if editable(real) and not under(real, hooks_ok):
+            die("the git hook %s links to %s, which a card can edit" % (name, real))
+
+
+# ---------------------------------------------------------------- paths and lint
+
+def cmd_paths(args):
+    opts, rest = parse(args, ("--worktree",))
+    need(opts, "--worktree")
+    wt = os.path.realpath(opts["--worktree"])
+    if not rest:
+        die("name the files to commit")
+    out = []
+    for p in rest:
+        rel = p
+        if os.path.isabs(p):
+            real = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+            if not under(real, wt) or real == wt:
+                die("%s is not in the worktree %s" % (p, wt))
+            rel = os.path.relpath(real, wt)
+        rel = os.path.normpath(rel) if rel else ""
+        parts = rel.split("/")
+        if rel in ("", ".") or parts[0] == "..":
+            die("%s is not a file in the worktree" % (p or "an empty path"))
+        if any(c.lower() == ".git" for c in parts):
+            die("%s is inside a git directory" % p)
+        full = os.path.join(wt, rel)
+        if os.path.realpath(os.path.dirname(full)) != os.path.dirname(full):
+            die("%s is below a link" % p)
+        try:
+            mode = os.lstat(full).st_mode
+        except OSError:
+            mode = None  # a deleted file; git refuses a name it does not know
+        if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            die("%s is not a file; name every file" % p)
+        out.append(rel)
+    sys.stdout.buffer.write(b"".join(os.fsencode(r) + b"\0" for r in out))
+
+
+def secret(path):
+    parts = path.split("/")
+    return any(c.startswith(".env") or c.startswith("id_rsa") or c == ".keys" for c in parts) or path.endswith(".pem")
+
+
+def cmd_lint(args):
+    opts, _ = parse(args, ("--max",), (), ("--card",))
+    fields = sys.stdin.buffer.read().split(b"\0")[:-1]
+    if len(fields) % 2:
+        die("the change list cannot be read")
+    changes = [(os.fsdecode(fields[i]), os.fsdecode(fields[i + 1])) for i in range(0, len(fields), 2)]
+    limit = opts.get("--max")
+    if limit and len(changes) > int(limit):
+        die("%d files are staged, the limit is %s" % (len(changes), limit))
+    for meta, path in changes:
+        low = path.lower()
+        if secret(low):
+            die("%s looks like a secret file" % path)
+        if not opts.get("--card"):
+            continue
+        # .claude or a parent itself as a file or link would replace the protected directory
+        if low == ".claude" or any(under(low, p) for p in PROTECTED):
+            die("%s is loaded by later sessions outside the sandbox; the owner has to make this change" % path)
+        if meta.split()[1] == "160000":
+            die("%s is a submodule; the owner has to make this change" % path)
+
+
+# ---------------------------------------------------------------- the channel
+
+class Channel(object):
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def read(self, name):
+        """bytes of a regular file, None when it is absent, anything else is an error"""
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular file")
+            data = fh.read(MAX_REQ + 1)
+        return data
+
+    def write(self, name, data):
+        tmp = name + ".tmp"
+        self.remove(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.rename(tmp, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
+    def remove(self, name):
+        try:
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+
+    def requests(self):
+        found = []
+        for name in os.listdir(self.fd):
+            if REQ_RE.match(name):
+                try:
+                    found.append((os.stat(name, dir_fd=self.fd, follow_symlinks=False).st_mtime, name))
+                except OSError:
+                    pass
+        return [n for _, n in sorted(found)]
+
+
+class Server(object):
+    def __init__(self, opts):
+        self.root = os.path.realpath(opts["--root"])
+        self.task = opts["--task"]
+        self.night = opts["--night-pid"]
+        self.grace = float(opts.get("--grace") or 60)
+        os.mkdir(opts["--channel"], 0o700)
+        self.chan = Channel(opts["--channel"])
+        self.parent = os.getppid()
+        self.stop_at = None
+        self.beat_at = 0.0
+        self.merged = None
+
+    def log(self, msg):
+        sys.stdout.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg))
+        sys.stdout.flush()
+
+    def on_term(self, *_):
+        if self.stop_at is None:
+            self.stop_at = time.monotonic() + self.grace
+
+    def stopping(self):
+        if self.stop_at is None and os.getppid() != self.parent:
+            self.on_term()
+        return self.stop_at is not None
+
+    def beat(self):
+        if time.monotonic() - self.beat_at >= BEAT_S:
+            self.put("alive", b"%f\n" % time.time())
+            self.beat_at = time.monotonic()
+
+    def put(self, name, data):
+        """the card can break its own channel; a running git command must still end in order"""
+        try:
+            self.chan.write(name, data)
+        except OSError as e:
+            self.log("cannot write %s: %s" % (name, e.strerror))
+
+    def argv(self, req):
+        """the command of a request; raises ValueError for anything but the two known shapes"""
+        if not isinstance(req, dict) or req.get("task") != self.task:
+            raise ValueError("the request is not for card %s" % self.task)
+        task_dir = os.path.join(self.root, ".tasks", self.task)
+        if req.get("op") == "merge":
+            return [os.path.join(BIN, "harness-merge"), task_dir]
+        if req.get("op") == "commit":
+            msg, paths = req.get("message"), req.get("paths")
+            if not isinstance(msg, str) or not isinstance(paths, list) or not paths:
+                raise ValueError("a commit needs a message and paths")
+            if not all(isinstance(p, str) and p for p in paths) or any("\0" in s for s in paths + [msg]):
+                raise ValueError("a commit path is not a file name")
+            return [os.path.join(BIN, "harness-commit"), task_dir, "--message", msg, "--"] + paths
+        raise ValueError("unknown request")
+
+    def run(self, argv):
+        env = dict(os.environ)
+        for k in ("HARNESS_CARD_GIT", "HARNESS_MERGE_INNER", "HARNESS_PRE_VERIFY_CMD"):
+            env.pop(k, None)
+        env.update(HARNESS_CARD_ROOT=self.root, HARNESS_CARD_ID=self.task, NIGHT_RUN="1", HARNESS_NIGHT_PID=self.night)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            p = subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                 start_new_session=True)
+            while p.poll() is None:
+                self.beat()
+                if self.stopping() and time.monotonic() >= self.stop_at:
+                    self.log("stopping the running request")
+                    self.kill(p, signal.SIGTERM)
+                    try:
+                        p.wait(5)
+                    except subprocess.TimeoutExpired:
+                        self.kill(p, signal.SIGKILL)
+                        p.wait()
+                time.sleep(POLL_S)
+            res = {"rc": p.returncode if p.returncode >= 0 else 128 - p.returncode}
+            for key, fh in (("out", out), ("err", err)):
+                fh.seek(0)
+                res[key] = fh.read(64 * 1024).decode("utf-8", "replace")
+        return res
+
+    @staticmethod
+    def kill(p, sig):
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            pass
+
+    def answer(self, name):
+        try:
+            data = self.chan.read(name)
+            if data is None:
+                return
+            if len(data) > MAX_REQ:
+                raise ValueError("the request is too large")
+            req = json.loads(data.decode("utf-8"))
+            argv = self.argv(req)
+        except (OSError, ValueError) as e:
+            what = "unreadable" if isinstance(e, (OSError, UnicodeDecodeError, json.JSONDecodeError)) else str(e)
+            res, op = {"rc": 2, "out": "", "err": "harness-card-git: request refused: %s\n" % what}, "refused"
+        else:
+            op = req["op"]
+            if op == "merge" and self.merged is not None:
+                res = dict(self.merged, out="already merged in this run, later commits are not merged: " + self.merged["out"])
+            else:
+                res = self.run(argv)
+                if op == "merge" and res["rc"] == 0:
+                    self.merged = res
+        self.log("%s %s exit=%d %s" % (name[:16], op, res["rc"], (res["err"] or res["out"]).strip().replace("\n", " | ")[:400]))
+        self.put(name[:16] + ".res", json.dumps(res).encode("utf-8"))
+        self.chan.remove(name)
+
+    def loop(self):
+        signal.signal(signal.SIGTERM, self.on_term)
+        signal.signal(signal.SIGINT, self.on_term)
+        self.log("serving card %s" % self.task)
+        while not self.stopping():
+            self.beat()
+            for name in self.chan.requests()[:1]:
+                self.answer(name)
+            time.sleep(POLL_S)
+        self.chan.remove("alive")
+        self.log("stopped")
+
+
+def cmd_serve(args):
+    opts, _ = parse(args, ("--root", "--task", "--channel", "--night-pid", "--grace"))
+    need(opts, "--root", "--task", "--channel", "--night-pid")
+    if not TASK_RE.match(opts["--task"]) or not opts["--night-pid"].isdigit():
+        die("bad --task or --night-pid")
+    Server(opts).loop()
+
+
+def cmd_request(args):
+    op = args[0] if args else ""
+    opts, rest = parse(args[1:], ("--task", "--message"))
+    need(opts, "--task")
+    req = {"op": op, "task": opts["--task"]}
+    if op == "commit":
+        req.update(message=opts.get("--message") or "", paths=rest)
+    elif op != "merge" or rest or "--message" in opts:
+        die("unknown request")
+    gone = "the git helper of the card loop does not answer; nothing more was done for this request"
+    rid = binascii.hexlify(os.urandom(8)).decode("ascii")
+    try:
+        chan = Channel(os.environ.get("HARNESS_CARD_GIT", ""))
+        chan.write(rid + ".req", json.dumps(req).encode("utf-8"))
+        last, seen = None, time.monotonic()
+        while True:
+            data = chan.read(rid + ".res")
+            if data is not None:
+                break
+            alive = chan.read("alive")
+            if alive is not None and alive != last:
+                last, seen = alive, time.monotonic()
+            if time.monotonic() - seen > SILENT_S:
+                chan.remove(rid + ".req")
+                die(gone, 5)
+            time.sleep(POLL_S)
+        res = json.loads(data.decode("utf-8"))
+        chan.remove(rid + ".res")
+    except (OSError, ValueError) as e:
+        die("%s (%s)" % (gone, e.__class__.__name__), 5)
+    sys.stdout.write(res["out"])
+    sys.stderr.write(res["err"])
+    sys.exit(res["rc"])
+
+
+COMMANDS = {"check": cmd_check, "paths": cmd_paths, "lint": cmd_lint, "serve": cmd_serve, "request": cmd_request}
+if len(sys.argv) < 3 or sys.argv[2] not in COMMANDS:
+    die("usage: harness-card-git check|serve|request|paths|lint ...")
+COMMANDS[sys.argv[2]](sys.argv[3:])
+PYEOF
+
+exec python3 -I -c "$PY" "$here" "$@"

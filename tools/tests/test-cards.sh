@@ -957,6 +957,7 @@ t_assert_eq blocked "$(cstatus "$C1")" "a refused card is blocked"
 t_assert_contains "$(report)" "BLOCKED $C1: preflight refused stage prepare (exit 12): AUDIT-MISSING plan.critique"
 t_assert_contains "$(cat "$P/pf.log")" "--stage prepare --task $C1 --plugin-root $PLUGROOT_FX"
 t_assert_eq 4 "$(grep -c -- '--stage prepare' "$P/pf.log")" "every card was preflighted before its launch"
+t_assert_eq 4 "$(grep -c -- '--stage prepare .*--ensure-isolation' "$P/pf.log")" "the loop creates the worktree of every new card"
 t_assert_not_contains "$(report)" "2 consecutive failed cards"
 
 # a card whose recorded state is planned is preflighted with --stage build
@@ -969,6 +970,50 @@ mv "$P/.tasks/$C1/state.json.tmp" "$P/.tasks/$C1/state.json"
 loop --max-usd 5
 t_assert_contains "$(cat "$P/pf.log")" "--stage build --task $C1"
 t_assert_not_contains "$(cat "$P/pf.log")" "--stage prepare"
+t_assert_not_contains "$(cat "$P/pf.log")" "--ensure-isolation" "a planned card already has its worktree"
+
+# ---------------------------------------------------------------- the git of a card runs in the loop
+
+helperlog() { cat "$(rundir)card-$1.001.git.log" 2>/dev/null || true; }
+newproj cg1
+addcard "$C1" "merge viacommit"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "helper run exit: $OUT"
+t_assert_contains "$(cat "$P/commit-$C1.log")" "committed " "the card got the answer to its commit"
+t_assert_contains "$(helperlog "$C1")" "commit exit=0" "the loop made the commit"
+t_assert_contains "$(helperlog "$C1")" "merge exit=0" "the loop made the merge"
+t_assert_contains "$(helperlog "$C1")" "stopped" "the helper ended with the card"
+t_assert_contains "$(report)" "DONE $C1: merged"
+t_assert_contains "$(report)" "WORKTREE $C1: removed"
+
+# after the card its worktree points at a git directory of its own: the cleanup must not run what it configures
+newproj cg2
+addcard "$C1" "merge wtswap"
+XENV=("HARNESS_SMOKE_CMD=test -f card-$C1.txt")
+loop --max-usd 5
+t_assert_eq 0 "$RC" "swapped git file run exit: $OUT"
+t_assert_eq no "$(isfile "$P/evil-ran")" "the cleanup does not run the planted monitor"
+t_assert_contains "$(report)" "WORKTREE $C1: kept"
+git -C "$P/.worktrees/$C1" status >/dev/null 2>&1 || true
+t_assert_eq yes "$(isfile "$P/evil-ran")" "the trap works against plain git"
+
+# a project in which a card could edit what git runs, or a pre-verify command, starts no card
+newproj cg3
+addcard "$C1"
+git -C "$P" config core.hooksPath .husky
+loop --max-usd 5
+t_assert_eq 2 "$RC" "a hooks directory in the project is refused: $OUT"
+t_assert_contains "$OUT" "launch refused: the git hooks directory"
+t_assert_eq 0 "$(launches)" "no card was launched"
+t_assert_eq no "$([ -d "$P/.night" ] && echo yes || echo no)" "no run directory was created"
+git -C "$P" config --unset core.hooksPath
+XENV=("HARNESS_PRE_VERIFY_CMD=true")
+loop --max-usd 5
+t_assert_eq 2 "$RC" "a pre-verify command is refused: $OUT"
+t_assert_contains "$OUT" "launch refused: HARNESS_PRE_VERIFY_CMD is set"
+t_assert_eq 0 "$(launches)" "no card was launched with a pre-verify command"
+XENV=()
 
 # the preflight receives only a validated id: a hostile card file name is rejected and nothing is created
 newproj p3
@@ -1143,7 +1188,7 @@ while IFS= read -r v; do
   n=$((n + 1))
   t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' <<<"$v"
   t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' <<<"$v")" "launch $n keeps the deny list of the template"
-  t_assert_eq "$(jq -cS '.sandbox | del(.filesystem.allowWrite, .filesystem.allowRead)' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -cS '.sandbox | del(.filesystem.allowWrite, .filesystem.allowRead)' <<<"$v")" "launch $n keeps the sandbox of the template apart from the write and read lists"
+  t_assert_eq "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' <<<"$v")" "launch $n keeps the sandbox of the template apart from the write list"
   # shellcheck disable=SC2016 # $d is a jq variable, the single quotes keep the filter literal
   t_assert_exit 0 jq -e --arg d "$HARNESS_HOME" '.sandbox.filesystem.allowWrite | index($d) != null' <<<"$v"
 done < <(all_settings)
@@ -1320,6 +1365,7 @@ t_assert_eq 0 "$RC" "dry run exit: $OUT"
 t_assert_contains "$OUT" "PLAN card-loop"
 t_assert_contains "$OUT" "PLAN card $C1: preflight (not run now)"
 t_assert_contains "$OUT" "--stage prepare --task $C1"
+t_assert_contains "$OUT" "--ensure-isolation" "the dry run shows that the loop creates the worktree"
 t_assert_contains "$OUT" "PLAN card $C2: launch (not run now)"
 t_assert_eq "$tree_before" "$(snap)" "dry run changed the tree"
 t_assert_eq "$git_before" "$(git -C "$P" for-each-ref | shasum)" "dry run changed the refs (no tag)"
@@ -1848,26 +1894,6 @@ XENV=(HARNESS_HOME= HOME="$h2" HARNESS_RUN_RESULT_GRACE_S=30)
 loop --max-usd 5
 t_assert_eq "HARNESS_HOME=$h2/.local/state/harness" "$(grep '^HARNESS_HOME=' "$P/env/$C1.1" 2>/dev/null || true)" "ending1: the data directory of the loop is exported to the card session"
 
-# the card launch lists the exact files of a fingerprinted tool that the sandbox would hide
-newproj e1tools
-addcard "$C1" refused
-mkdir -p "$h2/bin" "$h2/opt/node/bin"
-printf '#!/bin/sh\nexit 0\n' >"$h2/opt/node/bin/node"
-chmod 755 "$h2/opt/node/bin/node"
-ln -s "$h2/opt/node/bin/node" "$h2/bin/node"
-XENV=(HOME="$h2" PATH="$h2/bin:$FX/bin:$PATH" HARNESS_RUN_RESULT_GRACE_S=30)
-loop --max-usd 5
-XENV=()
-e1_allow="$(settings_of 2>/dev/null | jq -r '.sandbox.filesystem.allowRead[]?' 2>/dev/null || true)"
-t_assert_eq 1 "$(printf '%s\n' "$e1_allow" | grep -cxF -- "$h2/bin/node" || true)" "ending1: the tool link is listed under allowRead"
-t_assert_eq 1 "$(printf '%s\n' "$e1_allow" | grep -cxF -- "$h2/opt/node/bin/node" || true)" "ending1: the link target is listed under allowRead"
-e1_nonfile=""
-while IFS= read -r v; do
-  [ -n "$v" ] || continue
-  if [ ! -f "$v" ]; then e1_nonfile="$e1_nonfile $v"; fi
-done <<<"$e1_allow"
-t_assert_eq "" "$e1_nonfile" "ending1: every allowRead entry is a regular file"
-
 # ---------------------------------------------------------------- ending 5: the process stays alive after its result event
 
 # The grace runs only while the stream is final: the last turn-level event is a result and no background task is
@@ -2267,6 +2293,10 @@ t_assert_eq 1 "$(grep -c '^!`' "$RUNCARD_MD")" "exactly one injection line"
 # shellcheck disable=SC2126 # a count of matching lines, grep -c is not used here
 t_assert_eq 0 "$(grep -E '^!`.*(\$ARGUMENTS|\$[0-9]|--task)' "$RUNCARD_MD" | wc -l | tr -d ' ')" "no user text in the injection"
 t_assert_eq yes "$(grep -qF -- '--stage prepare --task' "$RUNCARD_MD" && grep -qF -- '--stage build --task' "$RUNCARD_MD" && grep -qF -- '--stage release --task' "$RUNCARD_MD" && echo yes || echo no)" "stage preflights present"
+
+# the card commits and merges through the loop and never with git itself
+# shellcheck disable=SC2016 # the single quotes keep the text literal on purpose
+t_assert_eq yes "$(grep -qF -- 'harness-commit "$TASK_DIR" --message' "$RUNCARD_MD" && grep -qF -- 'never run them yourself' "$RUNCARD_MD" && echo yes || echo no)" "run-card commits with harness-commit"
 
 # Step 1 injects the project context for a card with a project key
 t_assert_eq yes "$(grep -qF -- 'harness-project" card-context' "$RUNCARD_MD" && echo yes || echo no)" "run-card names harness-project card-context"

@@ -28,9 +28,9 @@ set -euo pipefail
 #
 # Per card: preflight (stage prepare, or stage build when the recorded state is `planned`) BEFORE the launch;
 # a refusal means no launch, the card becomes `blocked`, the cause goes to report.md and the failed-card
-# counter is untouched. The card session gets the plugin dir of the loop (--plugin-dir, or the plugin root), its data
-# directory (HARNESS_HOME) and, in the settings, read entries for the fingerprinted tool files. A session whose own
-# preflight is refused (no turn ran) blocks the card with that message and is not counted as a failed card.
+# counter is untouched. The card session gets the plugin dir of the loop (--plugin-dir, or the plugin root) and its
+# data directory (HARNESS_HOME). A session whose own preflight is refused (no turn ran) blocks the card with that
+# message and is not counted as a failed card.
 # Continuation: a launch that exits 0 with the card unfinished (not done, not merged, not parked, not blocked) while
 # its stream shows work that was still running (rc_cut_work) is continued in the same session with --resume and the
 # same prompt and flags, at most HARNESS_RUN_RESUME_MAX times per card, unless a STOP or STOPPED file exists or the
@@ -72,6 +72,12 @@ set -euo pipefail
 # HARNESS_RUN_KILL_GRACE_S seconds, then KILL (h_stop_group); a process still alive afterwards, including one
 # that left the group with a new session, becomes a `SURVIVOR <card>: pid=<pid> ppid=<ppid> pgid=<pgid>` line
 # in report.md and is never killed; a card that ends by itself is not swept.
+# Git of a card: the session is sandboxed and cannot write .git/worktrees or the main checkout. The preflight before the
+# launch creates the worktree (--ensure-isolation), and `harness-card-git serve` runs next to the card and answers its
+# commit and merge requests outside the sandbox (channel card-<id>.<NNN>.git, log card-<id>.<NNN>.git.log). Before the
+# first launch and before every card `harness-card-git check` refuses a project in which a card could edit what git
+# runs (exit 2 before the first launch, a stop of every lane later). HARNESS_PRE_VERIFY_CMD is refused for the same
+# reason: it would run project files outside the sandbox before the merge; use HARNESS_SMOKE_CMD.
 # Exit codes: 0 finished (window, no ready cards, max cards, STOP), 1 stopped on failure (failed cards,
 # smoke red, USD cap, lane busy), 2 usage, 20 usage limit, 21 authentication expired.
 #
@@ -98,6 +104,9 @@ SELF_ROOT="$(cd "$CARDS_HERE/.." && pwd -P)"
 # shellcheck source=plugins/harness/lib/run-common.sh
 # shellcheck disable=SC1091
 . "$SELF_ROOT/lib/run-common.sh"
+# shellcheck source=plugins/harness/lib/card-git.sh
+# shellcheck disable=SC1091
+. "$SELF_ROOT/lib/card-git.sh"
 
 cards_die() {
   echo "harness-run --cards: $*" >&2
@@ -303,7 +312,7 @@ resolve_root() {
 # ---------------------------------------------------------------- dry run: prints, creates nothing
 
 cards_dry_run() {
-  local day id st stage n=0 limit shown
+  local day id st stage ensure n=0 limit shown
   day="$(cards_fmt "$(rc_now)" %Y-%m-%d)"
   echo "PLAN card-loop root=$ROOT lanes=$OPT_LANES lane=${OPT_LANE:-any} model=$OPT_MODEL"
   if [ -n "$OPT_UNTIL" ]; then echo "PLAN window: until $OPT_UNTIL local time"; else echo "PLAN window: none"; fi
@@ -334,8 +343,9 @@ cards_dry_run() {
     shown=$((shown + 1))
     st="$(state_get "$id" status)"
     stage=prepare
-    if [ "$st" = planned ]; then stage=build; fi
-    echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT"
+    ensure=" --ensure-isolation"
+    if [ "$st" = planned ]; then stage=build; ensure=""; fi
+    echo "PLAN card $id: preflight (not run now): $PF_BIN/harness-preflight --stage $stage --task $id --plugin-root $PLUGIN_ROOT$ensure"
     echo "PLAN card $id: launch (not run now): claude -p \"/harness:run-card $id --unattended\" --plugin-dir $CARD_PLUGIN_DIR --model $OPT_MODEL --settings <built at launch> --add-dir <data dir> --permission-prompts none --permission-mode $PERM_MODE"
   done <<EOF
 $(list_candidates)
@@ -411,6 +421,50 @@ EOF
   return 0
 }
 
+# git_repo: true when the project is a git repository with a commit (otherwise the cards run in place, without git).
+git_repo() { git -C "$ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; }
+
+# card_git_check: the refusals of harness-card-git check, printed as `launch refused: ...`; returns 2 on a refusal.
+card_git_check() {
+  local out args=(check --root "$ROOT" --writable "$RC_DATA_DIR" --tool-dir "$SELF_ROOT" --tool-dir "$PLUGIN_ROOT")
+  git_repo || return 0
+  if [ -n "${HARNESS_PRE_VERIFY_CMD:-}" ]; then
+    rc__guard_refuse "HARNESS_PRE_VERIFY_CMD is set; before a merge it would run project files outside the sandbox (unset it, HARNESS_SMOKE_CMD checks main after the merge)"
+    return $?
+  fi
+  if ! out="$("$PBIN/harness-card-git" "${args[@]}" 2>&1)"; then
+    rc__guard_refuse "${out#harness-card-git: }"
+    return $?
+  fi
+}
+
+# card_git_start ID: starts the git helper of a card and waits for its first sign of life; sets GIT_PID and GIT_CHAN.
+card_git_start() {
+  local n=0
+  GIT_PID="" GIT_CHAN=""
+  git_repo || return 0
+  GIT_CHAN="${CARD_OUT%.stdout.jsonl}.git"
+  "$PBIN/harness-card-git" serve --root "$ROOT" --task "$1" --channel "$GIT_CHAN" --night-pid "$$" --grace "$KILL_GRACE" \
+    >"$GIT_CHAN.log" 2>&1 </dev/null &
+  GIT_PID=$!
+  while [ ! -e "$GIT_CHAN/alive" ]; do
+    n=$((n + 1))
+    if [ "$n" -gt 200 ] || ! kill -0 "$GIT_PID" 2>/dev/null; then
+      card_git_stop
+      return 1
+    fi
+    /bin/sleep 0.1 # a real wait for a real process, whatever `sleep` is on PATH
+  done
+}
+
+# card_git_stop: ends the git helper; a commit or merge that is running gets the kill grace to finish.
+card_git_stop() {
+  [ -n "${GIT_PID:-}" ] || return 0
+  kill -TERM "$GIT_PID" 2>/dev/null || true
+  wait "$GIT_PID" 2>/dev/null || true
+  GIT_PID=""
+}
+
 # launch_card ID [RESUME_SID]: runs claude and watches it, the stream goes to CARD_OUT (named by process_card); sets
 # CARD_RC, END_REASON, INIT_FAIL, CARD_SID. With RESUME_SID the launch continues that session.
 launch_card() {
@@ -458,6 +512,11 @@ launch_card() {
   INIT_FAIL=""
   CARD_RC=0
   INIT_OK=0
+  if ! card_git_start "$id"; then
+    LAUNCH_REFUSED="launch refused: the git helper of the card did not start: $(tail -n 1 "$GIT_CHAN.log" 2>/dev/null || true)"
+    CARD_SID=""
+    return 0
+  fi
   start="$(rc_now)"
   rc_log "launch card $id"
   (
@@ -465,6 +524,7 @@ launch_card() {
     if [ -n "$BOARD_ABS" ]; then export HARNESS_BOARD_DIR="$BOARD_ABS"; fi
     # the session reads the capability file of the data directory the loop granted with --add-dir
     export HARNESS_HOME="$RC_DATA_DIR"
+    if [ -n "$GIT_CHAN" ]; then export HARNESS_CARD_GIT="$GIT_CHAN"; fi
     NIGHT_RUN=1 HARNESS_NIGHT_PID="$$" h_exec_session "${CMD[@]}"
   ) >>"$out" 2>"$err" </dev/null &
   pid=$!
@@ -531,6 +591,7 @@ launch_card() {
     fi
   done
   wait "$pid" || CARD_RC=$?
+  card_git_stop
   if [ "$INIT_OK" = 0 ] && [ -z "$INIT_FAIL" ]; then
     ic=0
     cause="$(rc_init_check "$out")" || ic=$?
@@ -600,7 +661,7 @@ smoke_and_revert() {
 
 # remove_card_worktree ID: after a green smoke run of a merged card, remove its worktree with git worktree remove and no force flag; every outcome is a WORKTREE report line and the function always returns 0
 remove_card_worktree() {
-  local id="$1" wt wtroot real out rc=0
+  local id="$1" wt wtroot real gd out rc=0
   if [ "${SMOKE_RAN:-no}" != yes ]; then
     report "WORKTREE $id: kept, no smoke run was configured"
     return 0
@@ -632,7 +693,13 @@ remove_card_worktree() {
     report "WORKTREE $id: kept, the worktree path is already gone: $real"
     return 0
   fi
-  if [ -n "$(git -C "$real" status --porcelain 2>/dev/null)" ]; then
+  # the git directory comes from the repository, not from the file .git in the worktree, which the card can edit
+  gd="$(cg_wt_gitdir "$ROOT" "$real")" || gd=""
+  if [ -z "$gd" ]; then
+    report "WORKTREE $id: kept, it is not a registered worktree of the project: $real"
+    return 0
+  fi
+  if [ -n "$(git --git-dir="$gd" --work-tree="$real" -C "$real" status --porcelain --ignore-submodules=all 2>/dev/null)" ]; then
     report "WORKTREE $id: kept, the worktree has uncommitted changes: $real"
     return 0
   fi
@@ -640,7 +707,7 @@ remove_card_worktree() {
   if [ "$rc" = 0 ]; then
     report "WORKTREE $id: removed $real"
   else
-    report "WORKTREE $id: kept, git refused: ${out%%$'\n'*}"
+    report "WORKTREE $id: kept, git refused: $(cg_error_line "$out")"
   fi
   return 0
 }
@@ -761,11 +828,18 @@ finish_merged() {
 
 # process_card ID: sets STOP_NOW (empty or a reason) and STOP_RC.
 process_card() {
-  local id="$1" td pf_stage st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
+  local id="$1" td pf_stage ensure st prc=0 msg before_merge size_before size_after grew pd class line to from merged=no lf
   local cut=no resumes=0 resume_sid="" cost card_cost="" gate added note recorded
   CARD_OUT=""
   SMOKE_RAN=no
   td="$ROOT/.tasks/$id"
+  if ! msg="$(card_git_check 2>&1)"; then
+    report "STOPPED $id: $msg; the card stays ready on the board"
+    STOP_NOW="$msg"
+    STOP_RC=2
+    STOP_GLOBAL=yes
+    return 0
+  fi
   # an already merged card needs no preflight and no session
   if recorded="$(recorded_merge "$id")"; then
     finish_merged "$id" "${recorded%% *}" "${recorded#* }"
@@ -773,9 +847,10 @@ process_card() {
   fi
   st="$(state_get "$id" status)"
   pf_stage=prepare
-  if [ "$st" = planned ]; then pf_stage=build; fi
+  ensure=(--ensure-isolation)
+  if [ "$st" = planned ]; then pf_stage=build; ensure=(); fi
 
-  "$PF_BIN/harness-preflight" --stage "$pf_stage" --task "$id" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" \
+  "$PF_BIN/harness-preflight" --stage "$pf_stage" --task "$id" --plugin-root "$PLUGIN_ROOT" --cwd "$ROOT" ${ensure[@]+"${ensure[@]}"} \
     >"$RUN_DIR/preflight-$id.out" 2>"$RUN_DIR/preflight-$id.err" </dev/null || prc=$?
   if [ "$prc" != 0 ]; then
     msg="$(head -n 1 "$RUN_DIR/preflight-$id.err" 2>/dev/null || true)"
@@ -974,7 +1049,7 @@ run_lane() {
   local id n total prc waiting=no
   CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
   STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD="" LAUNCH_REFUSED=""
-  trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; unlock_merge' EXIT
+  trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; card_git_stop; unlock_merge' EXIT
   report "LANE $LANE_NO started"
   while true; do
     if [ -e "$RUN_DIR/STOP" ]; then lane_stop "STOP file present" 0 yes; break; fi
@@ -1053,6 +1128,7 @@ cards_main() {
   h_have python3 || cards_die "python3 is required"
   # every lane is a separate bash process and runs this line itself; a refusal creates no run directory and starts no card
   rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$CARD_PLUGIN_DIR" || exit 2
+  card_git_check || exit 2
 
   if [ -n "${HARNESS_CARDS_LANE:-}" ]; then
     # a lane process started by the main run below

@@ -1056,9 +1056,7 @@ for gd_kind in task card; do
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow == ($a + ["WebSearch", "WebFetch"])' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind allows the guard list plus the two web names"
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e --argjson a "$gd_base_allow" '.permissions.allow[:-2] == $a and .permissions.allow[-2:] == ["WebSearch", "WebFetch"]' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the existing rules first, then WebSearch, then WebFetch"
   t_assert_eq 0 "$(printf '%s' "$GD_VAL" | jq -e '(.permissions.allow | index("Bash(./gradlew:*)")) != null and (.permissions.allow | index("Bash(adb:*)")) != null and (.permissions.allow | index("Read")) != null' >/dev/null && echo 0 || echo 1)" "rc_launch_args $gd_kind keeps the pack and template allow rules"
-  # a card value also carries the read entries of the tool files (tested in the ending1 cases below)
-  if [ "$gd_kind" = card ]; then gd_del='del(.permissions.allow, .sandbox.filesystem.allowRead)'; else gd_del='del(.permissions.allow)'; fi
-  t_assert_eq "$(printf '%s' "$RC_SETTINGS" | jq -S -c "$gd_del")" "$(printf '%s' "$GD_VAL" | jq -S -c "$gd_del")" "rc_launch_args $gd_kind leaves deny, sandbox and every other key unchanged"
+  t_assert_eq "$(printf '%s' "$RC_SETTINGS" | jq -S -c 'del(.permissions.allow)')" "$(printf '%s' "$GD_VAL" | jq -S -c 'del(.permissions.allow)')" "rc_launch_args $gd_kind leaves deny, sandbox and every other key unchanged"
   t_assert_eq "$gd_base_settings" "$RC_SETTINGS" "rc_launch_args $gd_kind leaves RC_SETTINGS byte-identical"
   t_assert_not_contains "$GD_VAL" "WebFetch(" "rc_launch_args $gd_kind adds no domain-scoped WebFetch rule"
   t_assert_eq "$RC_DATA_DIR" "$(printf '%s\n' "${CMD[@]}" | awk 'p { print; exit } $0 == "--add-dir" { p = 1 }')" "rc_launch_args $gd_kind keeps the data directory argument"
@@ -1106,125 +1104,8 @@ t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc
 rc_launch_args task 2>/dev/null || true
 t_assert_eq 0 "${#CMD[@]}" "rc_launch_args task without a passing guard appends nothing"
 
-# ---- ending 1: a card launch, and only a card launch, gets read entries for the exact fingerprinted tool files
-# A scratch HOME holds the tools and a scratch bin directory comes first on PATH. No real secret location is
-# touched: the secret-like names are scratch names, kept in variables.
-SEC_ENV=".env"
-SEC_RSA="id_rsa"
-SEC_KEYS=".keys"
-SEC_SSH=".ssh"
-SEC_AWS=".aws"
-SEC_KUBE=".kube"
-SEC_GPG=".gnupg"
-SEC_DIR="secrets"
-SEC_GH=".config/gh"
-SEC_PEM="tool.pem"
-SEC_KEY="tool.KEY"
-SEC_JKS="tool.jks"
-
 rd="$gd/read"
-rd_home="$rd/home"
-rd_bin="$rd_home/bin"
-rd_pat="$rd_home/pkg[1]/bin"
-mkdir -p "$rd_bin" "$rd_pat"
-rd_home_real="$(h_realpath "$rd_home")"
-# rd_tool FILE: an executable regular file
-rd_tool() {
-  mkdir -p "${1%/*}"
-  printf '#!/bin/sh\nexit 0\n' >"$1"
-  chmod 755 "$1"
-}
-# a plain link to a target
-rd_tool "$rd_home/opt/node/bin/node"
-ln -s "$rd_home/opt/node/bin/node" "$rd_bin/node"
-# a chain of relative links
-rd_tool "$rd_home/opt/gh/v1/gh"
-ln -s v1/gh "$rd_home/opt/gh/current"
-ln -s ../opt/gh/current "$rd_bin/gh"
-# a tool found in a directory whose name holds pattern characters
-rd_tool "$rd_pat/brew"
-# a link into a secret directory and links to secret-like file names
-rd_tool "$rd_home/$SEC_SSH/docker-bin"
-ln -s "$rd_home/$SEC_SSH/docker-bin" "$rd_bin/docker"
-rd_tool "$rd_home/opt/certs/$SEC_PEM"
-ln -s "$rd_home/opt/certs/$SEC_PEM" "$rd_bin/tmux"
-rd_tool "$rd_home/opt/certs/$SEC_KEY"
-ln -s "$rd_home/opt/certs/$SEC_KEY" "$rd_bin/sbx"
-# a middle hop in a secret directory, with a harmless target
-rd_tool "$rd_home/opt/sc/shellcheck"
-mkdir -p "$rd_home/$SEC_AWS"
-ln -s "$rd_home/opt/sc/shellcheck" "$rd_home/$SEC_AWS/hop"
-ln -s "$rd_home/$SEC_AWS/hop" "$rd_bin/shellcheck"
-# a symlinked directory that resolves into a secret directory
-rd_tool "$rd_home/$SEC_KUBE/adb"
-ln -s "$rd_home/$SEC_KUBE" "$rd_home/opt/alias"
-ln -s "$rd_home/opt/alias/adb" "$rd_bin/adb"
-# two tools that share one target
-rd_tool "$rd_home/opt/shared/multi"
-ln -s "$rd_home/opt/shared/multi" "$rd_bin/timeout"
-ln -s "$rd_home/opt/shared/multi" "$rd_bin/shasum"
-
-gd_pass "a gradlew project for the tool read entries" "$gd_ok" "$gd_plug" "$gd_proj_gradlew"
-rd_base="$RC_SETTINGS"
-rd_save_home="$HOME"
-rd_save_path="$PATH"
-export HOME="$rd_home"
-PATH="$rd_bin:$rd_pat:/bin:$PATH"
-hash -r
-gd_web_call card
-rd_card="$GD_VAL"
-gd_web_call build
-rd_build="$GD_VAL"
-gd_web_call
-rd_none="$GD_VAL"
-gd_web_call task
-rd_task="$GD_VAL"
-export HOME="$rd_save_home"
-PATH="$rd_save_path"
-hash -r
-
-rd_list="$(printf '%s' "$rd_card" | jq -r '.sandbox.filesystem.allowRead[]?' 2>/dev/null || true)"
-# rd_count PATH: how many entries of the read list are exactly PATH
-rd_count() { printf '%s\n' "$rd_list" | grep -cxF -- "$1" || true; }
-
-t_assert_eq 1 "$(rd_count "$rd_bin/node")" "ending1: a tool link is listed"
-t_assert_eq 1 "$(rd_count "$rd_home/opt/node/bin/node")" "ending1: the link target is listed"
-t_assert_eq 1 "$(rd_count "$rd_bin/gh")" "ending1: the first link of a relative chain is listed"
-t_assert_eq 1 "$(rd_count "$rd_home_real/opt/gh/current")" "ending1: the relative hop is resolved and listed"
-t_assert_eq 1 "$(rd_count "$rd_home_real/opt/gh/v1/gh")" "ending1: the target of a relative chain is listed"
-t_assert_eq 1 "$(rd_count "$rd_home_real/opt/shared/multi")" "ending1: a shared target is listed once"
-t_assert_eq 0 "$(printf '%s' "$rd_card" | jq -r '.sandbox.filesystem.allowRead // [] | length - (unique | length)' 2>/dev/null || true)" "ending1: the read list has no duplicate"
-t_assert_not_contains "$rd_list" "pkg[1]" "ending1: a path with pattern characters is not listed"
-for e in docker tmux sbx shellcheck adb; do
-  t_assert_eq 0 "$(rd_count "$rd_bin/$e")" "ending1: the link of $e is not listed when it leads to a secret location"
-done
-for e in "$SEC_SSH/" "$SEC_PEM" "$SEC_KEY" "$SEC_AWS/" "opt/sc/shellcheck" "$SEC_KUBE/" "opt/alias/"; do
-  t_assert_not_contains "$rd_list" "$rd_home/$e" "ending1: no entry under $e"
-  t_assert_not_contains "$rd_list" "$rd_home_real/$e" "ending1: no resolved entry under $e"
-done
-t_assert_not_contains "$rd_list" "$SEC_PEM" "ending1: no entry names the certificate file"
-t_assert_not_contains "$rd_list" "$SEC_KEY" "ending1: no entry names the key file"
-rd_bad=""
-while IFS= read -r e; do
-  [ -n "$e" ] || continue
-  if [ -d "$e" ] || [ ! -f "$e" ]; then rd_bad="$rd_bad $e"; fi
-done <<<"$rd_list"
-t_assert_eq "" "$rd_bad" "ending1: no entry is a directory or a missing file"
-t_assert_eq 0 "$(rd_count /bin/bash)" "ending1: a tool outside the hidden roots is not listed"
-t_assert_eq "$(printf '%s' "$rd_base" | jq -S -c 'del(.permissions.allow, .sandbox.filesystem.allowRead)')" "$(printf '%s' "$rd_card" | jq -S -c 'del(.permissions.allow, .sandbox.filesystem.allowRead)')" "ending1: a card value changes nothing else"
-t_assert_eq "$rd_base" "$rd_build" "ending1: a build launch gets the guarded value unchanged"
-t_assert_eq "$rd_base" "$rd_none" "ending1: a launch without a kind gets the guarded value unchanged"
-t_assert_eq 0 "$(printf '%s' "$rd_task" | jq -e '.sandbox.filesystem | has("allowRead") | not' >/dev/null && echo 0 || echo 1)" "ending1: a task launch gets no read entry"
-t_assert_eq "$rd_base" "$RC_SETTINGS" "ending1: RC_SETTINGS is byte-identical after a card call"
-
-# the secret filter, name by name
-for e in "/h/$SEC_ENV" "/h/${SEC_ENV}.local" "/h/a/$SEC_PEM" "/h/a/$SEC_KEY" "/h/a/$SEC_JKS" "/h/$SEC_RSA" "/h/${SEC_RSA}.pub" \
-  "/h/$SEC_DIR/t" "/h/$SEC_KEYS/t" "/h/$SEC_SSH/t" "/h/$SEC_AWS/t" "/h/$SEC_KUBE/t" "/h/$SEC_GPG/t" "/h/$SEC_GH/t" "/H/.SSH/t"; do
-  t_assert_exit 0 rc__card_secret_path "$e"
-done
-for e in /h/bin/node /h/.config/ghostty/t "/h/${SEC_DIR}-tool/t" "/h/${SEC_SSH}x/t" /h/pemtool/t; do
-  t_assert_exit 1 rc__card_secret_path "$e"
-done
+mkdir -p "$rd"
 
 # the reader of a refused session preflight
 rd_refusal='Shell command failed for pattern "harness-preflight --stage prepare": [stderr]

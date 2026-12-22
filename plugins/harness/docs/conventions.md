@@ -74,7 +74,7 @@ In-place rules:
 2. Any overlap between the `Files touched` of two parts, or between a part's `Files touched` and another part's `Inputs` that it modifies, forces those parts into separate waves.
 3. Agents receive `worktree: none` in in-place mode and treat it as `$PROJECT_ROOT`. Git rules in this document apply only when a repository exists.
 
-Worktree mode: `.worktrees/` and `.tasks/` are added to `.git/info/exclude`. Removal is `git worktree remove <path>` without `--force`.
+Worktree mode: `.worktrees/` and `.tasks/` are added to `.git/info/exclude`. Removal is `git worktree remove <path>` without `--force`. Unattended sessions run in the sandbox, which denies every write under `.git/worktrees`. The driver therefore creates the worktree before it starts the session, and the card loop runs the commits and the merge of a card itself: `harness-commit` and `harness-merge` hand a request to `harness-card-git serve`, which the loop starts outside the sandbox for one card. A request carries a message and file names, never a command. A card cannot commit or merge files that later sessions load or run (`.claude/settings.json`, `.claude/agents`, `.claude/commands`, `.claude/skills`, `.claude/hooks`, `.mcp.json`, `.gitmodules`, `.vscode`, `.idea`) or submodules; those changes are owner actions.
 
 ## 7. Discovered gates
 
@@ -104,7 +104,7 @@ Rules:
 Commits are made only when the user asks. No command in this set pushes; pushing happens only on an explicit user request outside these commands. Guards:
 
 1. Subject is an English imperative sentence of at most 72 characters; no attribution trailers and no task-id markers unless the user asks.
-2. Stage with specific paths only (`git add <path>`); never `git add -A` or `git add .`.
+2. Stage with specific paths only (`git add <path>`); never `git add -A` or `git add .`. `harness-commit <task_dir> --message SUBJECT -- PATH...` stages and commits named files with these guards; a card uses nothing else.
 3. Never use `--no-verify`, `--force`, `-f` on push, `reset --hard`, `branch -D`, or `git clean -f`.
 4. Do not commit on `main`, `master` or `release/*` without an explicit user request; create a branch first.
 5. Refuse to commit when any staged path matches `.env*`, `.keys/`, `*.pem` or `id_rsa*`, or when more than 50 files are staged. Report the offending paths and stop.
