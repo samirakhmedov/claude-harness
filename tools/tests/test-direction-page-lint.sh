@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Test of the page module lib/direction-page.sh on the page-lint fixtures and on edited copies of the clean page:
 # the parser values, every lint rule with a passing case and planted bad inputs, secrets that are never printed,
-# missing input (exit 2), the size limit and frontmatter boundaries, and the module entry that serves no subcommand
-# yet. Runs offline and writes only in scratch. It asserts nothing about shipped aspect data.
+# missing input (exit 2), the size limit and frontmatter boundaries, and the module entry, which refuses `page write`
+# without arguments and serves no other subcommand yet. Runs offline and writes only in scratch. It asserts nothing
+# about shipped aspect data.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -440,7 +441,7 @@ mkdir -p "$KIT_REPO/docs/direction"
 cp "$clean" "$KIT_REPO/docs/direction/$file"
 t_assert_exit 1 git -C "$KIT_REPO" check-ignore -q "docs/direction/$file"
 
-# ---- Module contract: no subcommand is built yet, and nothing is written
+# ---- Module contract: `page write` refuses missing arguments, the rest is not built, and nothing is written
 entry="$root/plugins/harness/bin/harness-direction"
 # snapshot: every path of the scratch project and the checksum of every file.
 snapshot() {
@@ -451,9 +452,12 @@ snapshot() {
 # shellcheck disable=SC2329 # invoked through capture
 run_entry() { (cd "$KIT_REPO" && "$BASH" "$entry" "$@"); }
 before="$(snapshot)"
-for words in "page write" record promote merge-page; do
-  # shellcheck disable=SC2086 # "page write" is two arguments
-  capture run_entry $words
+capture run_entry page write
+t_assert_eq 2 "$RC" "page write without arguments: exit"
+t_assert_eq "" "$OUT" "page write without arguments: stdout"
+t_assert_contains "$ERR" "harness-direction: page write: --tree is required" "page write without arguments: stderr"
+for words in record promote merge-page; do
+  capture run_entry "$words"
   t_assert_eq 1 "$RC" "$words: exit"
   t_assert_eq "" "$OUT" "$words: stdout"
   t_assert_contains "$ERR" "is not built yet" "$words: stderr"
