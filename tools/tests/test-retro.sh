@@ -535,11 +535,7 @@ for name in claude curl wget; do
   printf '#!/bin/sh\necho %s >>%s\nexit 1\n' "$name" "$work/stub.log" >"$work/bin/$name"
   chmod +x "$work/bin/$name"
 done
-port="$(python3 -I -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()')"
+port="$(t_port)"
 run_retro "$P_STUB" PATH="$work/bin:$PATH" http_proxy="http://127.0.0.1:$port" https_proxy="http://127.0.0.1:$port" \
   HTTP_PROXY="http://127.0.0.1:$port" HTTPS_PROXY="http://127.0.0.1:$port" -- run
 t_assert_eq 0 "$RR_RC" "run with stubbed network tools exits 0: $RR_ERR"
