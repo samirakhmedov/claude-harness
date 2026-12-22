@@ -1,0 +1,189 @@
+{
+  "schema": 1,
+  "aspects": [
+    {
+      "id": "product-and-scope",
+      "title": "Product and scope",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "users-and-goals", "title": "Users and goals"},
+        {"id": "scope-boundaries", "title": "What is in scope and what is not"}
+      ],
+      "page_template": "---\naspect: product-and-scope\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Product and scope\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### users-and-goals\n- state: <state>\n- rule: <rule>\nUsers and goals.\n\n### scope-boundaries\n- state: <state>\n- rule: <rule>\nWhat is in scope and what is not.\n\n## Rules\n\n### goal-fit\n- rule: Each change serves a stated goal and adds nothing the page rules out\n- check: rubric item\n",
+      "checks": [
+        {"check": "Each change serves a stated goal and adds nothing the page rules out", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "architecture-and-stack",
+      "title": "Architecture and stack",
+      "level": "ask",
+      "decision_points": [
+        {"id": "language", "title": "Language"},
+        {"id": "runtime", "title": "Runtime"},
+        {"id": "framework", "title": "Framework"},
+        {"id": "data-store", "title": "Data store"},
+        {"id": "build-system", "title": "Build system"},
+        {"id": "dependencies", "title": "Approved direct dependencies"},
+        {"id": "modules", "title": "Allowed modules"},
+        {"id": "top-level-directories", "title": "Allowed top-level directories"},
+        {"id": "build-plugins", "title": "Build plugins"},
+        {"id": "platform-targets", "title": "Platform targets"},
+        {"id": "layers", "title": "Layers and allowed imports"}
+      ],
+      "page_template": "---\naspect: architecture-and-stack\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Architecture and stack\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### language\n- state: <state>\n- rule: <rule>\n- field: languages\n- value: <languages>\nLanguage.\n\n### runtime\n- state: <state>\n- rule: <rule>\nRuntime.\n\n### framework\n- state: <state>\n- rule: <rule>\nFramework.\n\n### data-store\n- state: <state>\n- rule: <rule>\nData store.\n\n### build-system\n- state: <state>\n- rule: <rule>\nBuild system.\n\n### dependencies\n- state: <state>\n- rule: <rule>\n- field: dependencies\n- value: <dependencies>\nApproved direct dependencies.\n\n### modules\n- state: <state>\n- rule: <rule>\n- field: modules\n- value: <modules>\nAllowed modules.\n\n### top-level-directories\n- state: <state>\n- rule: <rule>\n- field: top_level_dirs\n- value: <top_level_dirs>\nAllowed top-level directories.\n\n### build-plugins\n- state: <state>\n- rule: <rule>\n- field: build_plugins\n- value: <build_plugins>\nBuild plugins.\n\n### platform-targets\n- state: <state>\n- rule: <rule>\n- field: platform_targets\n- value: <platform_targets>\nPlatform targets.\n\n### layers\n- state: <state>\n- rule: <rule>\n- field: layers\n- value: <layers>\nLayers and allowed imports.\n\n## Rules\n\n### structure-limits\n- rule: No direct dependency, module, top-level directory, language, build plugin or platform target changes beyond the decided values\n- check: none exists yet\n\n### layer-imports\n- rule: Imports follow the declared layers\n- check: none exists yet\n\n### stack-decisions\n- rule: A new runtime, framework, data store or build system is a recorded decision before code depends on it\n- check: rubric item\n",
+      "checks": [
+        {"check": "No direct dependency, module, top-level directory, language, build plugin or platform target changes beyond the decided values", "enforcer": null},
+        {"check": "Imports follow the declared layers", "enforcer": null},
+        {"check": "A new runtime, framework, data store or build system is a recorded decision before code depends on it", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "data",
+      "title": "Data",
+      "level": "ask",
+      "decision_points": [
+        {"id": "data-model", "title": "Data model and ownership"},
+        {"id": "schema-changes", "title": "Schema changes and migration of existing data"},
+        {"id": "retention", "title": "Retention and deletion"}
+      ],
+      "page_template": "---\naspect: data\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Data\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### data-model\n- state: <state>\n- rule: <rule>\nData model and ownership.\n\n### schema-changes\n- state: <state>\n- rule: <rule>\nSchema changes and migration of existing data.\n\n### retention\n- state: <state>\n- rule: <rule>\nRetention and deletion.\n\n## Rules\n\n### data-changes\n- rule: A change to stored data keeps the decided model and states how existing data is carried over\n- check: rubric item\n",
+      "checks": [
+        {"check": "A change to stored data keeps the decided model and states how existing data is carried over", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "interfaces-and-contracts",
+      "title": "Interfaces and contracts",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "interface-style", "title": "Interfaces offered and their style"},
+        {"id": "compatibility", "title": "Versioning and compatibility"},
+        {"id": "error-contract", "title": "Errors returned to callers"}
+      ],
+      "page_template": "---\naspect: interfaces-and-contracts\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Interfaces and contracts\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### interface-style\n- state: <state>\n- rule: <rule>\nInterfaces offered and their style.\n\n### compatibility\n- state: <state>\n- rule: <rule>\nVersioning and compatibility.\n\n### error-contract\n- state: <state>\n- rule: <rule>\nErrors returned to callers.\n\n## Rules\n\n### contract-compatibility\n- rule: A changed interface keeps the compatibility promise of the page\n- check: rubric item\n",
+      "checks": [
+        {"check": "A changed interface keeps the compatibility promise of the page", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "design-and-user-experience",
+      "title": "Design and user experience",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "design-system", "title": "Design system and visual language"},
+        {"id": "interaction-patterns", "title": "Navigation, states and feedback"},
+        {"id": "accessibility", "title": "Accessibility and localisation"}
+      ],
+      "page_template": "---\naspect: design-and-user-experience\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Design and user experience\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### design-system\n- state: <state>\n- rule: <rule>\nDesign system and visual language.\n\n### interaction-patterns\n- state: <state>\n- rule: <rule>\nNavigation, states and feedback.\n\n### accessibility\n- state: <state>\n- rule: <rule>\nAccessibility and localisation.\n\n## Rules\n\n### design-consistency\n- rule: New screens and messages use the decided design system and patterns\n- check: rubric item\n",
+      "checks": [
+        {"check": "New screens and messages use the decided design system and patterns", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "quality-and-testing",
+      "title": "Quality and testing",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "test-levels", "title": "Test levels and what each covers"},
+        {"id": "coverage", "title": "Coverage expectation"}
+      ],
+      "page_template": "---\naspect: quality-and-testing\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Quality and testing\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### test-levels\n- state: <state>\n- rule: <rule>\nTest levels and what each covers.\n\n### coverage\n- state: <state>\n- rule: <rule>\nCoverage expectation.\n\n## Rules\n\n### test-gates\n- rule: The test and coverage gates of the project and its pack pass\n- check: existing gate\n",
+      "checks": [
+        {"check": "The test and coverage gates of the project and its pack pass", "enforcer": "existing gate"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "security-and-privacy",
+      "title": "Security and privacy",
+      "level": "ask",
+      "decision_points": [
+        {"id": "authentication", "title": "Authentication and authorisation"},
+        {"id": "personal-data", "title": "Personal data handled and its protection"},
+        {"id": "secret-handling", "title": "How credentials are stored and passed"}
+      ],
+      "page_template": "---\naspect: security-and-privacy\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Security and privacy\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### authentication\n- state: <state>\n- rule: <rule>\nAuthentication and authorisation.\n\n### personal-data\n- state: <state>\n- rule: <rule>\nPersonal data handled and its protection.\n\n### secret-handling\n- state: <state>\n- rule: <rule>\nHow credentials are stored and passed.\n\n## Rules\n\n### access-and-exposure\n- rule: A change exposes no credential or personal data and keeps the decided access rules\n- check: rubric item\n",
+      "checks": [
+        {"check": "A change exposes no credential or personal data and keeps the decided access rules", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "build-release-and-operations",
+      "title": "Build, release and operations",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "release-process", "title": "How releases are built and shipped"},
+        {"id": "environments", "title": "Environments and configuration"},
+        {"id": "operations", "title": "Running, monitoring and recovery"}
+      ],
+      "page_template": "---\naspect: build-release-and-operations\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Build, release and operations\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### release-process\n- state: <state>\n- rule: <rule>\nHow releases are built and shipped.\n\n### environments\n- state: <state>\n- rule: <rule>\nEnvironments and configuration.\n\n### operations\n- state: <state>\n- rule: <rule>\nRunning, monitoring and recovery.\n\n## Rules\n\n### release-readiness\n- rule: A change keeps the decided release process and environments working and states any new operating step\n- check: rubric item\n",
+      "checks": [
+        {"check": "A change keeps the decided release process and environments working and states any new operating step", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "performance-and-resources",
+      "title": "Performance and resources",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "response-targets", "title": "Speed and responsiveness targets"},
+        {"id": "resource-budgets", "title": "Memory, storage, network and cost budgets"}
+      ],
+      "page_template": "---\naspect: performance-and-resources\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Performance and resources\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### response-targets\n- state: <state>\n- rule: <rule>\nSpeed and responsiveness targets.\n\n### resource-budgets\n- state: <state>\n- rule: <rule>\nMemory, storage, network and cost budgets.\n\n## Rules\n\n### budget-limits\n- rule: A change stays within the targets and budgets of the page\n- check: rubric item\n",
+      "checks": [
+        {"check": "A change stays within the targets and budgets of the page", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "dependencies-and-tools",
+      "title": "Dependencies and tools",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "dependency-policy", "title": "Which dependencies and tools may be added and from where"},
+        {"id": "version-policy", "title": "How versions are pinned and updated"}
+      ],
+      "page_template": "---\naspect: dependencies-and-tools\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Dependencies and tools\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### dependency-policy\n- state: <state>\n- rule: <rule>\nWhich dependencies and tools may be added and from where.\n\n### version-policy\n- state: <state>\n- rule: <rule>\nHow versions are pinned and updated.\n\n## Rules\n\n### dependency-rules\n- rule: A new or updated dependency or tool meets the dependency policy\n- check: rubric item\n",
+      "checks": [
+        {"check": "A new or updated dependency or tool meets the dependency policy", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "documentation",
+      "title": "Documentation",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "document-set", "title": "Which documents are kept and where"},
+        {"id": "audience", "title": "Readers and language of the documents"}
+      ],
+      "page_template": "---\naspect: documentation\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Documentation\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### document-set\n- state: <state>\n- rule: <rule>\nWhich documents are kept and where.\n\n### audience\n- state: <state>\n- rule: <rule>\nReaders and language of the documents.\n\n## Rules\n\n### links-and-symbols\n- rule: Relative links, named paths and named symbols in the governed documents exist\n- check: none exists yet\n",
+      "checks": [
+        {"check": "Relative links, named paths and named symbols in the governed documents exist", "enforcer": null}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "code-style",
+      "title": "Code style",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "formatting", "title": "Formatter and linter"},
+        {"id": "naming-and-layout", "title": "Naming and file layout"}
+      ],
+      "page_template": "---\naspect: code-style\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Code style\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### formatting\n- state: <state>\n- rule: <rule>\nFormatter and linter.\n\n### naming-and-layout\n- state: <state>\n- rule: <rule>\nNaming and file layout.\n\n## Rules\n\n### format-and-lint\n- rule: The formatter and the linter of the project pass\n- check: existing gate\n",
+      "checks": [
+        {"check": "The formatter and the linter of the project pass", "enforcer": "existing gate"}
+      ],
+      "page_size_limit": 500
+    }
+  ]
+}
