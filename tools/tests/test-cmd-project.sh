@@ -172,6 +172,44 @@ t_assert_eq 1 "$(grep -cF -- "$direction_pin" "$F")" "the direction sentence is 
 grep -vF -e "$direction_pin" "$F" >"$pd/no-direction.md" || true
 t_assert_exit 1 direction_ok "$pd/no-direction.md"
 
+# ---- the direction procedure: the steps, the calls and the gate are written out
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$body" '`research.direction`' "project.md names the step research.direction"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$body" '`research.direction.critic`' "project.md names the step research.direction.critic"
+for k in 'harness-direction page write' 'harness-direction" census --tree' 'docs/topics/research-direction.md' 'harness-direction" page write --tree' 'STAGE=direction' 'docs/rubrics/direction.md'; do
+  t_assert_contains "$body" "$k" "project.md direction procedure names $k"
+done
+
+# census, draft, lint, page write and critic gate come in this order
+prev=0
+order=ok
+for k in 'harness-direction" census --tree' 'docs/topics/research-direction.md' 'again before any page is written' 'harness-direction" page write --tree' 'STAGE=direction'; do
+  n="$(grep -nF -- "$k" "$F" | head -n 1 | cut -d: -f1 || true)"
+  if [ -z "$n" ] || [ "$n" -le "$prev" ]; then order=bad; break; fi
+  prev="$n"
+done
+if [ "$order" = ok ]; then t_assert_eq 0 0 "direction steps are in order"; else t_assert_eq 0 1 "direction steps are in order"; fi
+
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$body" '`research.direction.critic` only after `Verdict: PASS`' "the direction critic is recorded only after PASS"
+t_assert_contains "$body" 'do not start the stage spec' "a failed draft stops before the stage spec"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$body" 'The write loop is bounded by `critic_cap` too.' "the page write loop is bounded"
+
+# ---- a draft that fails the gate does not reach the sweep
+# shellcheck disable=SC2016 # literal sentence with backticks
+fail_pin='A draft with a `FAIL` verdict is not presented in the sweep.'
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+fail_ok() { grep -qF -- "$fail_pin" "$1"; }
+t_assert_exit 0 fail_ok "$F"
+t_assert_eq 1 "$(grep -cF -- "$fail_pin" "$F")" "the FAIL sentence is on exactly one line"
+grep -vF -e "$fail_pin" "$F" >"$pd/no-fail-sentence.md" || true
+t_assert_exit 1 fail_ok "$pd/no-fail-sentence.md"
+
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$(cat "$PF")" '`research.critic`, `research.direction`, `research.direction.critic`' "project-flow lists the direction steps after research.critic"
+
 grep -vF -e 'refuses and names that project' "$F" >"$pd/no-other-slug.md" || true
 t_assert_exit 1 intake_ok "$pd/no-other-slug.md"
 grep -vF -e 'an unknown id without a brief is refused and allocates nothing' "$F" >"$pd/no-unknown-id-refusal.md" || true

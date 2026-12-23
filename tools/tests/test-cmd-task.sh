@@ -87,6 +87,7 @@ if grep -nE 'subagent_type:[[:space:]]*"general-purpose"' "$F" >/dev/null; then 
 
 # ---- the research web lint runs before the critic gate with explicit --web-log operands and never globs the transcript store
 # web_log_ok <file>: exit 0 when the file wires the lint correctly, 1 otherwise.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
 web_log_ok() {
   local f="$1" a b op
   grep -E -- 'research-lint.*--web-log|--web-log.*research-lint' "$f" >/dev/null || return 1
@@ -126,5 +127,18 @@ t_assert_exit 1 web_log_ok "$wd/find-root.md"
 t_assert_exit 1 web_log_ok "$wd/lint-after-gate.md"
 grep -v -e '--web-log' "$F" >"$wd/no-flag.md" || true
 t_assert_exit 1 web_log_ok "$wd/no-flag.md"
+
+# ---- the research stage names the direction step and its critic, apart from the parallel topics
+sect="$(awk '/^## / { on = ($0 == "## Stage research") } on' "$F")"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$sect" '`research.direction`' "research stage names research.direction"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$sect" '`research.direction.critic`' "research stage names research.direction.critic"
+t_assert_contains "$sect" 'harness-direction page write' "research stage names the page write"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$sect" 'the research web lint, `harness-direction page write`' "research stage lints before the page write"
+t_assert_contains "$sect" 'STAGE=direction' "research stage names the direction critic gate"
+# shellcheck disable=SC2016 # literal sentence with backticks
+t_assert_contains "$sect" '`research.topic.*` steps' "the parallel fan-out is the research.topic steps only"
 
 t_summary
