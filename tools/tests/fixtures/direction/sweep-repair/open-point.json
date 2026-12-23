@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "project": "ABC-001-shop",
+  "modules": [
+    {"id": "app", "title": "Application", "deps": []}
+  ],
+  "decisions": [{"id": "theme", "title": "Pick the theme", "status": "open"}],
+  "cards": [
+    {
+      "id": "store",
+      "lane": "app",
+      "module": "app",
+      "type": "task",
+      "title": "Store the list",
+      "goal": "Store the list (app#data-store).",
+      "acceptance": ["The list is still there after a restart."],
+      "deps": [],
+      "needs": [],
+      "areas": ["app/store"],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    },
+    {
+      "id": "notes",
+      "lane": "app",
+      "module": "app",
+      "type": "task",
+      "title": "Write the usage notes",
+      "goal": "Write the usage notes.",
+      "acceptance": ["The notes name the two commands."],
+      "deps": ["theme"],
+      "needs": [],
+      "areas": ["notes"],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    }
+  ]
+}

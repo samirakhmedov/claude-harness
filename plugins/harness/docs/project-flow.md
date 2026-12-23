@@ -45,7 +45,7 @@ The nine stages below group the ladder stages `prepare`, `research`, `spec`, `de
 - Command: the command merges the questions of the scoping, the research topics and the decomposer with a pre-mortem per card ("what would make this card park when no one is watching?"), orders them by the number of cards each blocks, and asks with `AskUserQuestion` in batches of 4.
 - Writes: `research/answers.md` and the section "Owner answers" of `research/spec.md`. A question the owner defers becomes a decision card: `harness-inbox ask` creates the inbox question, then `harness-project decide add --id d1 --title "Pick the theme" --blocks ui-theme --inbox-id ABC-001-shop-d1-Q1` adds the decision and the dependency, and refuses with lint findings on bad input. After the owner answers, `harness-inbox apply` closes the card and `harness-project decide answer --id d1` marks it answered.
 - Ledger step: `sweep.questions`.
-- Owner actions: answer or defer each question. An answer that changes a card sends the decomposer through one more iteration.
+- Owner actions: answer or defer each question. An answer that changes a card uses the card repair pass of stage 7; the stage `decompose` is not entered.
 
 ## Stage 6: Access and environment sweep
 
@@ -56,8 +56,11 @@ The nine stages below group the ladder stages `prepare`, `research`, `spec`, `de
 
 ## Stage 7: Readiness gate
 
-- Command: `harness-project readiness --project-dir .tasks/ABC-001-shop` (read-only). A `LINT`, `GAP` or `BADREF` line means exit 1 and a return to stage 3. `--require-ready` makes exit 3 for cards that are not `READY`; `--capabilities FILE` and `--lanes-cap N` are optional.
-- Ledger step: `sweep.readiness`, recomputed at every stage entry (it is cheap). The phase `flow_sweep` is closed after it.
+- Command: `harness-project readiness --project-dir .tasks/ABC-001-shop` (read-only), with `HARNESS_PROJECT_MAX_CARDS` set from `project.max_cards`. A `LINT`, `GAP`, `BADREF` or `GAP-SOURCE` line means exit 1 and a repair inside this stage; exit 2 or a line that starts with `DEFERRED (` stops the step and is not a card finding. `--require-ready` makes exit 3 for cards that are not `READY`; `--capabilities FILE` and `--lanes-cap N` are optional.
+- A `LINT draft-page` line returns to `sweep.questions`: the direction pages are asked again, then readiness runs again.
+- Any other finding starts the card repair pass: `phases.flow_decompose.status` stays `done` and no transition is added. In order: the sweep files each `LINT open-point` that has no decision and no archived question, as it files a deferred point; `harness:fl-decomposer` runs with the findings; `harness-project lint` and `coverage`; the decompose critic gate; `harness-project access collect` and `access check`; then readiness again.
+- The passes stop at `critic_cap` or when two passes give identical findings. `phases.flow_sweep` stays `in_progress`, the open findings go to `handoff/sweep.md`, an unattended run also writes `execution/unattended/PARKED.md`, and the next command is `/harness:project --project ABC-001-shop`.
+- Ledger step: `sweep.readiness`, recomputed at every stage entry (it is cheap) and recorded only after exit 0 with no `Verdict: FAIL` in `critique/decompose.md`. The phase `flow_sweep` is closed after it. The card repair pass records no step.
 - Output of the fixture run (fixed clock `HARNESS_FAKE_NOW=1796119200` with `TZ=UTC`, so the window is reproducible):
 
 ```text
