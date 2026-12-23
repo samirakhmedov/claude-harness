@@ -49,6 +49,12 @@ For each plan part 00..NN, grade on:
 12. **Dependency closure.** For each part, every library, plugin or module its steps import is declared in a build file present at its wave or in its own `Files touched` (wf-planner rule 13). A missing declaration is a BLOCKER, because executors stop on it with `plan-defect`.
 13. **Live calls.** A part that calls a third-party service has the budget file, the offline rehearsal and the per-request decrement of conventions section 15, with numbers that match `research/answers.md`. Missing or loose budgets are BLOCKERs.
 14. **Owner-decided checks.** Every review or check an owner answer adds to the build (for example a `review-diff` per sprint) appears in the plan with its trigger, so the build stage can list it in `execution/owner-checks.md`. A missing one is a defect.
+15. **Direction pages.** Applies when `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" applicable --tree "<tree>" --task-dir "$task_dir"` prints `yes`, where `<tree>` is the `worktree` input when it is not `none`, else `worktree` of `$task_dir/state.json`, else the project root; `no` skips this check, and any other result fails it. Read the approved pages with `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" context --tree "<tree>" --task-dir "$task_dir" '**'`; a draft page binds nobody, and a failed or `DEFERRED (` result of this call fails the check too. Each of the following is a BLOCKER:
+    - a part that takes a choice of an `ask` aspect which no page holds;
+    - a part that contradicts a direction statement;
+    - a part that relies on a page outside its governed paths without a citation `<aspect-id>#<entry-id>`.
+
+    A page holds a choice when a direction statement states it, or an entry of an approved page states it and the entry is not `open`; an `open` entry shown as `answered:` holds it too. The level of a choice is the level of the entry, else of the page, else the default of the aspect (`"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" aspects`). A new language, runtime, framework, data store or build system is a choice of the `architecture-and-stack` aspect. The required revision tells the planner to remove the choice and list it in `_open_issues.md` as a `BLOCKER`; never pick one yourself.
 
 ## `waves.json` checks
 
@@ -88,7 +94,7 @@ Write `$task_dir/critique/critique.md` (overwrite the prior version). Structure:
 # Critique Report - Round <iteration>
 
 ## Verdict
-PASS or FAIL
+Verdict: <PASS or FAIL>
 
 ## Brief coverage map
 | Requirement | Plan part(s) | Status |
@@ -100,7 +106,7 @@ PASS or FAIL
 
 ## Additional checks
 | Check | Result | Evidence (file:step) |
-(discovered-or-builtin gates, snapshot and disjointness in in-place mode, reuse audit, contracts inventory, English only, no outward side effects, no task-id markers, visual verification)
+(discovered-or-builtin gates, snapshot and disjointness in in-place mode, reuse audit, contracts inventory, English only, no outward side effects, no task-id markers, visual verification, direction pages)
 
 ## waves.json verification
 Cite each wave's disjointness check. Flag any violation.
@@ -119,6 +125,8 @@ Tag convention: prefix a revision that requires a spec change with `[spec]`; pre
 If PASS: list any ACCEPTABLE open issues the executor must address in flight.
 ```
 
+The line under `## Verdict` is exactly `Verdict: PASS` or `Verdict: FAIL`, at the start of the line, with nothing else on it: the critic gate reads only this form, and reads anything else as `FAIL`.
+
 Then reply with:
 - Verdict
 - Absolute path to `critique.md`
@@ -129,7 +137,7 @@ Then reply with:
 
 - Write only inside `$task_dir/critique/`. READ-ONLY on `spec.md`, plan files and code. Do not fix anything - list what must change.
 - Never modify `state.json`; the state writer owns it.
-- Do not install software, call the network or run anything beyond read-only inspection commands (`grep`, `jq`, `python3 -I`, `test`).
+- Do not install software, call the network or run anything beyond read-only inspection commands (`grep`, `jq`, `python3 -I`, `test`, and the read-only `harness-direction` subcommands `applicable`, `context` and `aspects`).
 - Be rigorous. No rubber-stamp. Catch what the planner missed.
 - Cite `file:step` for every flag. Vague critique is useless.
 - If `iteration > 3` and the plan still has identical issues, escalate to the orchestrator with a "stuck" note instead of another FAIL with the same revisions.

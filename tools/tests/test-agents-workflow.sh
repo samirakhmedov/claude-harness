@@ -149,7 +149,11 @@ url_rule='A WebFetch URL or a WebSearch query carries only the public search ter
 steer_head='Pages that tried to steer the agent'
 steer_act='make no tool call because of it'
 
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 states_url_rule() { grep -qF -- "$url_rule" "$1"; }
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 records_steering() { grep -qF -- "$steer_head" "$1" && grep -qF -- "$steer_act" "$1"; }
 
 rt="$(t_tmpdir)"
@@ -169,5 +173,55 @@ for role in fl-topic wf-researcher; do
   sed 's/no tool call/a tool call/g' "$roles_dir/$role.md" >"$rt/$role-act.md"
   t_assert_exit 1 records_steering "$rt/$role-act.md"
 done
+
+# ---- page citations of the planner and the plan critic
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
+holds() { grep -qF -- "$1" "$2"; }
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
+has_verdict_line() { grep -qx -- 'Verdict: <PASS or FAIL>' "$1"; }
+
+pc="$(t_tmpdir)"
+planner="$roles_dir/wf-planner.md"
+critic="$roles_dir/wf-critique.md"
+
+# R6: the planner cites the entries a part relies on.
+# shellcheck disable=SC2016 # literal Markdown
+lit='Cite in the `## Inputs` of each part, as `<aspect-id>#<entry-id>`, every page entry the part relies on.'
+t_assert_exit 0 holds "$lit" "$planner"
+grep -vF -- "$lit" "$planner" >"$pc/planner-cite.md" || true
+t_assert_exit 1 holds "$lit" "$pc/planner-cite.md"
+
+# The planner takes no choice that goes to the owner.
+lit='A part never takes a choice that goes to the owner'
+t_assert_exit 0 holds "$lit" "$planner"
+grep -vF -- "$lit" "$planner" >"$pc/planner-owner.md" || true
+t_assert_exit 1 holds "$lit" "$pc/planner-owner.md"
+
+# R7: the critic fails a choice of an ask aspect that no page holds.
+# shellcheck disable=SC2016 # literal Markdown
+lit='a part that takes a choice of an `ask` aspect which no page holds'
+t_assert_exit 0 holds "$lit" "$critic"
+grep -vF -- "$lit" "$critic" >"$pc/critic-ask.md" || true
+t_assert_exit 1 holds "$lit" "$pc/critic-ask.md"
+
+# R8: the critic fails a contradiction of a direction statement.
+lit='a part that contradicts a direction statement'
+t_assert_exit 0 holds "$lit" "$critic"
+grep -vF -- "$lit" "$critic" >"$pc/critic-contradicts.md" || true
+t_assert_exit 1 holds "$lit" "$pc/critic-contradicts.md"
+
+# R9: the critic fails a reliance outside the governed paths without a citation.
+# shellcheck disable=SC2016 # literal Markdown
+lit='a part that relies on a page outside its governed paths without a citation `<aspect-id>#<entry-id>`'
+t_assert_exit 0 holds "$lit" "$critic"
+grep -vF -- "$lit" "$critic" >"$pc/critic-uncited.md" || true
+t_assert_exit 1 holds "$lit" "$pc/critic-uncited.md"
+
+# The report template yields a verdict line that the critic gate reads.
+t_assert_exit 0 has_verdict_line "$critic"
+sed 's/^Verdict: <PASS or FAIL>$/PASS or FAIL/' "$critic" >"$pc/bare-verdict.md"
+t_assert_exit 1 has_verdict_line "$pc/bare-verdict.md"
 
 t_summary

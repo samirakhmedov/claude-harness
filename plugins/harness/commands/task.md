@@ -54,7 +54,19 @@ Before it: `harness-preflight --stage spec --task "<TASK_ID>" --plugin-root "${C
 Light profile: before it run `harness-preflight --stage plan --task "<TASK_ID>" --plugin-root "${CLAUDE_PLUGIN_ROOT}"` through the Bash tool. In the full profile the plan work runs inside the spec window (no separate preflight there; a resumed task re-enters at the earliest stage whose phase is not done).
 
 1. `harness-state set "$TASK_DIR" phases.planning.status=in_progress --stage plan`. Spawn `harness:wf-planner` (`task_dir`, `spec_path`, `brief`, `docs_paths` = the convention documents that exist, plus `specs/` in the full profile, `iteration`, `critique_path` when iteration is above 1). Record `plan.planner`. Verify `plan/index.md` and `plan/waves.json` exist, then `phases.planning.status=done --stage plan`.
-2. Step `plan.critique`, always run and never skipped. FIRST `"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" gate-lint "$TASK_DIR/plan"`; every `GAT-` finding is a blocking critique finding returned to the planner (next iteration) before the critic runs. THEN the critique loop through `${CLAUDE_PLUGIN_ROOT}/commands/_fragments/critic-gate.md` (cap, stuck rule and parking come from that fragment and from `critic_cap`), using the agent `harness:wf-critique` and the verdict file `critique/critique.md` for this step. Per round run `harness-state set "$TASK_DIR" counters.plan_critique_rounds+=1 --stage plan` and `phases.critique.status=in_progress` before the critic and `pass` or `fail` after it (all with `--stage plan`). A revision tagged `[spec]` is fixed by editing `research/spec.md` (re-run `harness:wf-researcher` in the light profile, the affected `fl-spec` topics in the full profile) before the planner re-runs.
+2. Step `plan.critique`, always run and never skipped. FIRST `"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" gate-lint "$TASK_DIR/plan"`; every `GAT-` finding is a blocking critique finding returned to the planner (next iteration) before the critic runs.
+
+   Beside it, check the page citations of the plan parts before every critic round. `<tree>` is the `WORKTREE` of Step 0b, or `<HARNESS_ROOT>` when it is empty:
+
+   `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" applicable --tree "<tree>" --task-dir "$TASK_DIR"`
+
+   When it prints `yes`, run the next call, where `<plan part>...` stands for one quoted path `"$TASK_DIR/plan/<name>.md"` for each `plan/NN-<title>.md` part except `00-overview.md`, which has no `## Files touched` section; when it prints `no`, skip it:
+
+   `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" cite-check --tree "<tree>" --task-dir "$TASK_DIR" <plan part>...`
+
+   Every `cite ` line is a blocking critique finding returned to the planner like a `GAT-` finding, before the critic runs; an exit 2 message that names a plan part goes back to the planner the same way. A `cite-check` that exits 0 passes this check and the step goes on. Any other result of either call, a `DEFERRED (` line included, never passes the step: print it, then tell the owner, or park it when unattended.
+
+   THEN the critique loop through `${CLAUDE_PLUGIN_ROOT}/commands/_fragments/critic-gate.md` (cap, stuck rule and parking come from that fragment and from `critic_cap`), using the agent `harness:wf-critique` and the verdict file `critique/critique.md` for this step. Per round run `harness-state set "$TASK_DIR" counters.plan_critique_rounds+=1 --stage plan` and `phases.critique.status=in_progress` before the critic and `pass` or `fail` after it (all with `--stage plan`). A revision tagged `[spec]` is fixed by editing `research/spec.md` (re-run `harness:wf-researcher` in the light profile, the affected `fl-spec` topics in the full profile) before the planner re-runs.
 3. On PASS: record `plan.critique`, run the plan audit, then `harness-state set "$TASK_DIR" status=planned --stage plan`. At the cap with FAIL: attended, ask the owner how to proceed; unattended, park (below). On a fatal agent error set the phase and `status=failed --stage plan` and stop.
 
 ## Question protocol

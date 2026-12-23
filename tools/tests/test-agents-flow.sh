@@ -203,4 +203,52 @@ t_assert_exit 1 declares "$md/m3.md" WebSearch
 # ---- rubric guard
 t_assert_contains "$(cat plugins/harness/docs/rubrics/research.md)" 'Source quality and dates: every external claim cites a source with a retrieval date; sources are primary or well-established; no stale source presented as current.' "rubric item 1 text is unchanged"
 
+# ---- page citations of the decomposer
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
+holds() { grep -qF -- "$1" "$2"; }
+
+# Each rule: the real role file holds the sentence, a planted copy without it does not.
+# shellcheck disable=SC2016 # literal Markdown
+literal='For every page whose `governs` overlaps'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-governs.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-governs.md"
+
+# shellcheck disable=SC2016 # literal Markdown
+literal='at least one live entry per page, as `<aspect-id>#<entry-id>`'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-live-entry.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-live-entry.md"
+
+# Only the drafts clause is dropped, so the rest of the citation rule stays in the copy.
+# shellcheck disable=SC2016 # literal Markdown
+literal='`areas`, drafts included,'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+sed 's/, drafts included,/,/' "$dir/fl-decomposer.md" >"$md/dec-drafts.md"
+t_assert_exit 1 holds "$literal" "$md/dec-drafts.md"
+
+literal='File no decision and no question for a page point'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-no-decision.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-no-decision.md"
+
+# shellcheck disable=SC2016 # literal Markdown
+literal='add its id to the `deps` of each card that cites the point'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-deps.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-deps.md"
+
+# shellcheck disable=SC2016 # literal Markdown
+literal='Name `.tasks/<PROJECT_ID>/specs/architecture.md` in the `goal` of each card that needs page formats, command signatures or ladder rows.'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-architecture.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-architecture.md"
+
+# shellcheck disable=SC2016 # literal Markdown
+literal='the findings also hold `LINT cite` and `LINT open-point` lines'
+t_assert_exit 0 holds "$literal" "$dir/fl-decomposer.md"
+grep -vF -- "$literal" "$dir/fl-decomposer.md" >"$md/dec-repair-lines.md" || true
+t_assert_exit 1 holds "$literal" "$md/dec-repair-lines.md"
+
 t_summary
