@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "project": "shelf-project",
+  "modules": [
+    {"id": "core", "title": "Core", "deps": []}
+  ],
+  "decisions": [
+    {"id": "keep-period", "title": "data#retention: how long are removed items kept", "status": "open"}
+  ],
+  "cards": [
+    {
+      "id": "item-store",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Keep the items",
+      "goal": "Keep the added items in a database. Rests on architecture-and-stack#old-data-store.",
+      "acceptance": ["An added item is still listed after a restart"],
+      "deps": [],
+      "areas": ["app/src/store/**"],
+      "needs": [],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    },
+    {
+      "id": "item-removal",
+      "lane": "core",
+      "module": "core",
+      "type": "task",
+      "title": "Remove an item",
+      "goal": "Let the user remove an item. Rests on design-and-user-experience#design-system.",
+      "acceptance": ["A removed item is no longer listed"],
+      "deps": ["item-store", "keep-period"],
+      "areas": ["app/src/remove/**"],
+      "needs": [],
+      "spec_refs": ["FR-2"],
+      "size": "S"
+    }
+  ]
+}
