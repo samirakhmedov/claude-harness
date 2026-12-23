@@ -1772,6 +1772,8 @@ done
 
 # A40-7: an unlisted CLI version is reported and changes no exit code
 ndoc
+t_assert_contains "$ND_OUT" "OK cli-pins: claude 2.1.354" "night cli: the default listed version is pinned"
+ndoc STUB_CLAUDE_VERSION=2.1.346
 t_assert_contains "$ND_OUT" "OK cli-pins: claude 2.1.346" "night cli: the listed version is pinned"
 ndoc STUB_CLAUDE_VERSION=2.1.200
 t_assert_contains "$ND_OUT" "WARN cli-pins: claude 2.1.200" "night cli: an unlisted version warns"

@@ -1247,6 +1247,14 @@ loop --max-usd 5
 t_assert_eq 0 "$RC" "the pinned version launches: $OUT"
 t_assert_eq 1 "$(launches)" "the pinned version starts one launch"
 
+# the newer listed version launches too
+newproj g-pin-next
+addcard "$C1"
+XENV=(STUB_VERSION=2.1.354)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "the newer pinned version launches: $OUT"
+t_assert_eq 1 "$(launches)" "the newer pinned version starts one launch"
+
 # P-2: no srt on PATH
 newproj g-srt
 addcard "$C1"

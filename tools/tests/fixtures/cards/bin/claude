@@ -46,7 +46,7 @@ set -euo pipefail
 # `ADD_DIR=<value or unset>` and `FLAGS=<every argument that starts with --, in argv order, space separated>`.
 # The eight lines are appended with one write, so the lines of concurrent lanes do not interleave.
 # `claude --version` prints `<version> (Claude Code)` and exits 0 without a log line. The version is the
-# content of `$STUB_SCEN/.version` when that file exists, else `$STUB_VERSION`, else 2.1.346.
+# content of `$STUB_SCEN/.version` when that file exists, else `$STUB_VERSION`, else 2.1.354.
 # Words that replay a recorded permission denial (the stream carries tool_use blocks, `permission_denied`
 # system lines and a final result whose permission_denials lists every denial, then exit 0): denycurl (two
 # Bash denials of `curl` in one command family), denywrite (one Write denial); the two combine and do not merge.
@@ -97,7 +97,7 @@ if [ "${1:-}" = --version ]; then
   if [ -n "${STUB_SCEN:-}" ] && [ -f "${STUB_SCEN:-}/.version" ]; then
     ver="$(cat "$STUB_SCEN/.version")"
   else
-    ver="${STUB_VERSION:-2.1.346}"
+    ver="${STUB_VERSION:-2.1.354}"
   fi
   printf '%s (Claude Code)\n' "$ver"
   exit 0

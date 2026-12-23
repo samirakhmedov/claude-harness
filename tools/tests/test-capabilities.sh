@@ -80,11 +80,12 @@ shipped="$real/docs/templates/cli-pins.json"
 shipped_text="$(cat "$shipped")"
 t_assert_contains "$shipped_text" "Claude Code" "shipped list names Claude Code"
 t_assert_contains "$shipped_text" "2.1.346" "shipped list holds 2.1.346"
+t_assert_contains "$shipped_text" "2.1.354" "shipped list holds 2.1.354"
 t_assert_not_contains "$shipped_text" "2.1.337" "shipped list does not hold 2.1.337"
 if h_have jq; then
-  t_assert_exit 0 jq -e 'any(.pins[]; .cli == "Claude Code" and ((.versions | index("2.1.346")) != null))' "$shipped"
+  t_assert_exit 0 jq -e 'any(.pins[]; .cli == "Claude Code" and (.versions | index("2.1.354")) != null and (.versions | index("2.1.346")) != null)' "$shipped"
 else
-  echo "DEFERRED (tool-absent:jq): jq -e 'any(.pins[]; .cli == \"Claude Code\" and ((.versions | index(\"2.1.346\")) != null))' cli-pins.json"
+  echo "DEFERRED (tool-absent:jq): jq -e 'any(.pins[]; .cli == \"Claude Code\" and (.versions | index(\"2.1.354\")) != null and (.versions | index(\"2.1.346\")) != null)' cli-pins.json"
 fi
 
 # ---- fixture lists
