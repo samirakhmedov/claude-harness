@@ -157,7 +157,7 @@ Questions:
 
 1. Collect the questions of the scoping, the research topics, the decomposer and a pre-mortem per card, and the open points of the list above. For every card ask: "what would make this card park when no one is watching?" and turn each real answer into a question. Merge duplicates and order the questions by the number of cards each one blocks, the largest first.
 2. Each question carries `question`, `blocking` and `options` with the fields `label`, `pros`, `cons` and `facts`. Keep the options in the order returned and add no ranking, no preferred option and no pre-selection. Agents and you never answer a question yourself.
-3. Ask with `AskUserQuestion` in batches of 4 questions at most. Append every answer to `research/answers.md` (Read, then Edit; Write when absent) and to the section "Owner answers" of `research/spec.md`. An answer that changes a card goes back to the decomposer for one more iteration through the stage `decompose` rules, and lint and coverage run again.
+3. Ask with `AskUserQuestion` in batches of 4 questions at most. Append every answer to `research/answers.md` (Read, then Edit; Write when absent) and to the section "Owner answers" of `research/spec.md`. An answer that changes a card uses the card repair pass of `sweep.readiness`: the answer is recorded first and is the input of the decomposer, and the stage `decompose` is not entered. For such an answer the pass runs even with no finding line, as one series of passes per sweep entry, run after the last question batch is answered and the deferrals of item 4 are filed, and before item 5 records `sweep.questions`; at a stop `sweep.questions` is not recorded and the handoff names the pending answer.
 4. Deferral: a question the owner chooses to answer later becomes a decision card. Run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-inbox" ask --task-dir "$TASK_DIR" --id-prefix "<PROJECT_ID>-<decision id>" --text "<question>" --blocking --parked "<cards waiting>" --option 'label|links|pros|cons|facts'` (one `--option` per option), then `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" decide add --project-dir "$TASK_DIR" --id "<decision id>" --title "<title>" --blocks <card ids joined by commas> --inbox-id "<inbox question id>"`. Refusals of `decide add` are lint findings: fix the input and retry. When the owner answers later, `harness-inbox apply` closes the decision card and `harness-project decide answer --project-dir "$TASK_DIR" --id "<decision id>"` marks it answered.
 5. Record the step done only when no page is a draft: run the `--drafts` call of the list above again, and only when it exits 0 and prints nothing and every proposed aspect has an answer, run `harness-state step "$TASK_DIR" sweep.questions done --reason "<n answered, m deferred>" --stage sweep`.
 
@@ -172,7 +172,35 @@ Questions:
 
 ### Step sweep.readiness
 
-Run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" readiness --project-dir "$TASK_DIR"` and print its report. A `LINT`, `GAP` or `BADREF` line means exit 1: return to the stage `decompose`. Every `OWNER-ACTION` line is shown to the owner as printed (an open decision reads `answer decision <id> "<title>" (inbox <inbox_id>)`, an access item reads `access <need> is <STATUS>: <owner command or no owner command recorded>`). Cards that stay `NEEDS-ANSWER` or `NEEDS-ACCESS` are allowed only when the owner accepts them in the next stage; `--require-ready` makes the exit code 3 for them and is for scripted checks. Record `sweep.readiness`, run `harness-ladder audit --task-dir "$TASK_DIR" --stage sweep`, write `handoff/sweep.md`, then set `phases.flow_sweep.status=done --stage sweep`.
+Run `HARNESS_PROJECT_MAX_CARDS="<project.max_cards>" "${CLAUDE_PLUGIN_ROOT}/bin/harness-project" readiness --project-dir "$TASK_DIR"` and print its report; `<project.max_cards>` is the value that `harness-state get "$TASK_DIR" project.max_cards` prints. Every `OWNER-ACTION` line is shown to the owner as printed (an open decision reads `answer decision <id> "<title>" (inbox <inbox_id>)`, an access item reads `access <need> is <STATUS>: <owner command or no owner command recorded>`). Cards that stay `NEEDS-ANSWER` or `NEEDS-ACCESS` are allowed only when the owner accepts them in the next stage; `--require-ready` makes the exit code 3 for them and is for scripted checks.
+
+- Exit 2 or a line that starts with `DEFERRED (` from any call of this step stops the step, records nothing and is never read as a card finding.
+- A finding line starts with `LINT `, `GAP `, `BADREF ` or `GAP-SOURCE `. The `COVER`, `lint:`, `coverage:` and `OWNER-ACTION` lines are not findings.
+- With exit 0, and only when `critique/decompose.md` does not hold `Verdict: FAIL`, record `sweep.readiness`, run `harness-ladder audit --task-dir "$TASK_DIR" --stage sweep`, write `handoff/sweep.md`, then set `phases.flow_sweep.status=done --stage sweep`.
+- With exit 0 and `Verdict: FAIL` there, an earlier repair stopped at the critic gate, so the card repair pass starts with `critique_path` set to that file and no finding line.
+- A `LINT draft-page` line returns to `sweep.questions` first: run the list "Direction pages" again, also when that step is already recorded, then run `readiness` again. This return is not a pass.
+- Any other finding line starts the card repair pass inside this step. `phases.flow_decompose.status` stays `done`, no transition is added, no `decompose` step is recorded and the stage `decompose` is not entered.
+- The recompute of this gate by the stage `launch` runs no repair pass: a finding there stops that stage.
+
+Card repair pass:
+
+1. File first: each `LINT open-point` whose point has no decision and no archived question is filed as `sweep.questions` files a deferred point.
+   - The line itself means that no archived question decides the point. A point has a decision when a title in `decisions` starts with `<aspect-id>#<entry-id>:`.
+   - File with `harness-inbox ask`, then `harness-project decide add` for all citing cards, one question per point, by the id, title and option rules of `sweep.questions`. `decide add` runs with the same `HARNESS_PROJECT_MAX_CARDS` prefix as `readiness`.
+   - An inbox question of the point that `harness-inbox list` already shows is not asked again: its id goes to `--inbox-id`.
+   - The decomposer files nothing; for a point that has a decision it only adds that decision to the `deps` of the citing card.
+2. Run `harness:fl-decomposer` with the finding lines unchanged, `project_dir` (`$TASK_DIR`), `project_root`, `iteration` above 1, `max_cards` from `project.max_cards`, and `critique_path` when a critic failed. An unregistered agent stops the step with `FAIL - blocked-agent-not-registered`.
+3. Run `lint` and `coverage`: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" lint --project-dir "$TASK_DIR" --max-cards <N>` and `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" coverage --project-dir "$TASK_DIR"`, where `<N>` is `project.max_cards`. After a finding of either, skip items 4 and 5 and go to item 6.
+4. Run the critic gate of `decompose.critic` with `STAGE=decompose` and the producer, rubric and artefacts that the stage `decompose` names for it; lint and coverage run again after a producer re-run. A FAIL at its cap or with identical revisions stops the repair.
+5. Run `access collect`, then `access check`: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" access collect --project-dir "$TASK_DIR"` and `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" access check --project-dir "$TASK_DIR"`. A `<need> DEFERRED` row of `access check` is a normal result. A non-zero exit of either stops the step and records nothing.
+6. Run `readiness` again as above. Exit 0 ends the repair; otherwise its finding lines are the findings of this pass, and the next pass starts at item 1 unless a stop rule holds.
+
+Stop rules:
+
+- The passes stop at `critic_cap` from `harness-ladder resolve`.
+- The passes also stop when two passes give identical findings: the finding lines of the `readiness` run that ends a pass are those of the pass before. The first `readiness` run is not a pass, and passes are counted inside one sweep entry.
+- At a stop `phases.flow_sweep` stays `in_progress`, `sweep.readiness` is not recorded and the open findings go to `handoff/sweep.md`.
+- Unattended, the stop is also appended to `execution/unattended/PARKED.md` and the stage ends with "needs owner"; attended, tell the owner the open findings. The owner resumes with `/harness:project --project <PROJECT_ID>`.
 
 ## Stage launch
 

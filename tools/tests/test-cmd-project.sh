@@ -272,6 +272,7 @@ grep -v -e '--web-log' "$F" >"$pd/plant-no-flag.md" || true
 t_assert_exit 1 web_log_ok "$pd/plant-no-flag.md"
 
 # ---- the sweep rules for the direction pages: one pinned sentence per rule, looked up inside the step only
+# shellcheck disable=SC2016 # literal sentence with backticks
 sweep_pins=(
   "For each \`draft\` page the sweep shows a summary of a few lines"
   "Ask one answer of three for each \`draft\` page: approve, change with the owner's words, or not applying with a reason."
@@ -289,6 +290,7 @@ sweep_pins=(
   "An unattended sweep parks:"
   "When the owner's words reject a proposed level change, \`level\` (in the frontmatter or on the entry) goes back to the default level of the aspect"
   "A new \`open\` point holds the options of its question in the option layout of the page"
+  'An answer that changes a card uses the card repair pass of `sweep.readiness`'
 )
 
 # sweep_ok <file>: succeeds only when every pinned sentence stands inside the step sweep.questions.
@@ -322,5 +324,66 @@ if [ -n "$sa" ] && [ -n "$sb" ] && [ "$sa" -lt "$sb" ]; then
 else
   t_assert_eq 0 1 "page approvals precede the open points"
 fi
+
+# ---- the card repair pass of the step sweep.readiness: return, filing, pass order and both stop rules
+# shellcheck disable=SC2016 # literal sentences with backticks
+readiness_pins=(
+  'A `LINT draft-page` line returns to `sweep.questions` first: run the list "Direction pages" again, also when that step is already recorded, then run `readiness` again.'
+  '`phases.flow_decompose.status` stays `done`, no transition is added, no `decompose` step is recorded and the stage `decompose` is not entered.'
+  'Exit 2 or a line that starts with `DEFERRED (` from any call of this step stops the step, records nothing and is never read as a card finding.'
+  'The recompute of this gate by the stage `launch` runs no repair pass'
+  '1. File first: each `LINT open-point` whose point has no decision and no archived question is filed as `sweep.questions` files a deferred point'
+  '2. Run `harness:fl-decomposer` with the finding lines unchanged'
+  '3. Run `lint` and `coverage`:'
+  '4. Run the critic gate of `decompose.critic`'
+  '5. Run `access collect`, then `access check`:'
+  '6. Run `readiness` again'
+  'The passes stop at `critic_cap`'
+  'The passes also stop when two passes give identical findings'
+  'At a stop `phases.flow_sweep` stays `in_progress`, `sweep.readiness` is not recorded and the open findings go to `handoff/sweep.md`.'
+  'Unattended, the stop is also appended to `execution/unattended/PARKED.md`'
+  'The decomposer files nothing'
+  'An inbox question of the point that `harness-inbox list` already shows is not asked again'
+  'HARNESS_PROJECT_MAX_CARDS="<project.max_cards>" "${CLAUDE_PLUGIN_ROOT}/bin/harness-project" readiness'
+  'With exit 0 and `Verdict: FAIL` there, an earlier repair stopped at the critic gate'
+)
+
+# readiness_ok <file>: succeeds only when every pinned sentence stands inside the step sweep.readiness, the six pass
+# steps (pins 4 to 9) come in order and no line sends a finding back to the stage decompose.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+readiness_ok() {
+  local f="$1" section p i n prev=0
+  # shellcheck disable=SC2016 # literal sentence with backticks
+  if grep -qF -- 'return to the stage `decompose`' "$f"; then return 1; fi
+  section="$(awk '/^### Step sweep\.readiness$/ { f = 1 } /^## Stage launch$/ { f = 0 } f' "$f")"
+  for p in "${readiness_pins[@]}"; do
+    case "$section" in
+      *"$p"*) ;;
+      *) return 1 ;;
+    esac
+  done
+  for i in 4 5 6 7 8 9; do
+    n="$(printf '%s\n' "$section" | grep -nF -- "${readiness_pins[$i]}" | head -n 1 | cut -d: -f1 || true)"
+    if [ -z "$n" ] || [ "$n" -le "$prev" ]; then return 1; fi
+    prev="$n"
+  done
+  return 0
+}
+
+t_assert_exit 0 readiness_ok "$F"
+i=0
+for p in "${readiness_pins[@]}"; do
+  i=$((i + 1))
+  t_assert_eq 1 "$(grep -cF -- "$p" "$F")" "repair pass rule is on exactly one line: $p"
+  grep -vF -e "$p" "$F" >"$pd/cut-readiness-$i.md" || true
+  t_assert_exit 1 readiness_ok "$pd/cut-readiness-$i.md"
+done
+
+# Planted copies: the filing step moved behind the decomposer step, and the old return to the stage decompose.
+awk -v a="${readiness_pins[4]}" -v b="${readiness_pins[5]}" 'index($0, a) { held = $0; next } { print } index($0, b) { print held }' "$F" >"$pd/swapped-pass.md"
+t_assert_exit 1 readiness_ok "$pd/swapped-pass.md"
+# shellcheck disable=SC2016 # literal sentence with backticks
+{ cat "$F"; printf '%s\n' 'A `LINT` line means exit 1: return to the stage `decompose`.'; } >"$pd/old-return.md"
+t_assert_exit 1 readiness_ok "$pd/old-return.md"
 
 t_summary
