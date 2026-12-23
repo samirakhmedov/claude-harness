@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Test of the proof rule of an owner answer in lib/direction-context.sh: the blocks that prove a point and those
 # that do not, the longest label and its boundary, task before project, the last block of one archive, the open
-# state a project block needs, refused input, no side effect, and the module entry that serves no subcommand yet.
-# Every archive is written by harness-inbox. Runs offline and writes only in scratch.
+# state a project block needs, refused input, no side effect, and the module entry: context prints nothing for a
+# tree without pages and cite-check is not built. Every archive is written by harness-inbox. Runs offline and writes
+# only in scratch.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -347,13 +348,15 @@ unproved "snapshot: unproved" "$eq" "" "$pages" "$A#queue"
 refused "snapshot: refused" "" "$proj" "$headless" "$point"
 t_assert_eq "$before" "$(snapshot)" "the calls write nothing"
 
-# Module entry.
-for sub in context cite-check; do
-  capture "$root/plugins/harness/bin/harness-direction" "$sub" --tree "$KIT_REPO" --project-dir "$proj" base.txt
-  t_assert_eq 1 "$RC" "entry $sub: exit"
-  t_assert_eq "" "$OUT" "entry $sub: stdout"
-  t_assert_contains "$ERR" "harness-direction: context: $sub is not built yet" "entry $sub: stderr"
-done
+# Module entry. The scratch repository has no pages.
+capture "$root/plugins/harness/bin/harness-direction" context --tree "$KIT_REPO" --project-dir "$proj" base.txt
+t_assert_eq 0 "$RC" "entry context: exit"
+t_assert_eq "" "$OUT" "entry context: stdout"
+t_assert_eq "" "$ERR" "entry context: stderr"
+capture "$root/plugins/harness/bin/harness-direction" cite-check --tree "$KIT_REPO" --project-dir "$proj" base.txt
+t_assert_eq 1 "$RC" "entry cite-check: exit"
+t_assert_eq "" "$OUT" "entry cite-check: stdout"
+t_assert_contains "$ERR" "harness-direction: context: cite-check is not built yet" "entry cite-check: stderr"
 t_assert_eq "$before" "$(snapshot)" "the module entry writes nothing"
 
 t_summary
