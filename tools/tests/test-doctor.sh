@@ -491,6 +491,13 @@ t_assert_contains "$PINS_OUT" "OK cli-pins: claude 2.1.346 (Claude Code) is in t
 t_assert_not_contains "$PINS_OUT" "WARN cli-pins: claude" "listed claude gives no WARN row"
 t_assert_eq 0 "$PINS_RC" "listed claude exits 0"
 
+# the newer listed claude on the shipped list
+PINS_ROOT=
+pcheck FAKE_CLAUDE_VERSION=2.1.354
+t_assert_contains "$PINS_OUT" "OK cli-pins: claude 2.1.354 (Claude Code) is in the pinned list" "the newer listed claude gives an OK row"
+t_assert_not_contains "$PINS_OUT" "WARN cli-pins: claude" "the newer listed claude gives no WARN row"
+t_assert_eq 0 "$PINS_RC" "the newer listed claude exits 0"
+
 # unlisted claude on the shipped list
 for v in 2.1.322 2.1.200; do
   PINS_ROOT=
