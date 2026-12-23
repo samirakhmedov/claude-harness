@@ -55,6 +55,7 @@ One paragraph: what this part delivers.
 ## Inputs
 Files and decisions this part depends on. Cite spec section anchors and docs files explicitly.
 Include the relevant Reuse audit rows and Contracts inventory entries (see "Reuse and contracts").
+Cite the page entries the part relies on (see "Direction pages").
 
 ## Files touched
 Bulleted list of every path created or modified. Drives wave grouping (see waves.json).
@@ -103,6 +104,16 @@ A gate is a single deterministic command (or one short script) whose exit code d
 - **Reuse audit.** The spec carries a mandatory "Reuse audit" section (what already exists in the repository). Each part that creates a file, function or component must cite the audit row showing no equivalent exists, or extend the existing one instead. A part that duplicates existing functionality is a defect. Add a `grep`-based gate where practical (for example, the new symbol is defined exactly once).
 - **Contracts inventory.** Identifiers, keys, names and formats that an external source requires verbatim (config keys, schema fields, environment variables, file formats, event names) are listed in the spec's "Contracts inventory". Copy the exact entries a part needs into its `Inputs`, and add a gate that proves each is present verbatim. "None invented, none omitted": if a contract is not in the inventory, do not add it; if the inventory requires it for a touched area, a part must implement it.
 - Follow the patterns found in the repository (cited in the spec) rather than generic best practice.
+
+## Direction pages
+
+The target project may hold direction pages. Read the approved ones before you write the parts: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" context --tree "<tree>" --task-dir "$task_dir" '**'`, where `<tree>` is `worktree` of `$task_dir/state.json`, else the directory two levels above `task_dir`. No output with exit 0 means there is nothing to cite; any other exit code, or a `DEFERRED (` line, is reported in your reply and is never read as "no pages".
+
+- Cite in the `## Inputs` of each part, as `<aspect-id>#<entry-id>`, every page entry the part relies on.
+- A part whose `Files touched` fall under the `governs` paths of a page cites at least one live entry of that page, an entry the output of the call above shows.
+- Write the `#` form only for an entry that a page holds; the citation check refuses any other.
+- Write `Files touched` paths in backticks, relative to the tree or after `$WORKTREE/` or `$PROJECT_ROOT/`: the citation check skips a path that starts with another variable or a placeholder.
+- A part never takes a choice that goes to the owner (a choice of an `ask` aspect that no page holds, or one that spends money, adds an external service or contradicts a direction statement); list it in `_open_issues.md` with verdict requested `BLOCKER`.
 
 ## waves.json — REQUIRED for parallel execution
 

@@ -141,4 +141,63 @@ t_assert_contains "$sect" 'STAGE=direction' "research stage names the direction 
 # shellcheck disable=SC2016 # literal sentence with backticks
 t_assert_contains "$sect" '`research.topic.*` steps' "the parallel fan-out is the research.topic steps only"
 
+# ---- page citations of the plan parts
+# cite_call_ok <file>: exit 0 when the citation check runs after the gate lint and before the critic and fails closed.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+cite_call_ok() {
+  local f="$1" g c l
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- 'harness-direction" cite-check --tree "<tree>" --task-dir "$TASK_DIR" <plan part>...' "$f" || return 1
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- '`00-overview.md`' "$f" || return 1
+  grep -qF -- 'never passes the step' "$f" || return 1
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- 'A `cite-check` that exits 0 passes this check and the step goes on.' "$f" || return 1
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- 'Every `cite ` line is a blocking critique finding returned to the planner' "$f" || return 1
+  g="$(grep -nF 'gate-lint' "$f" | head -n 1 | cut -d: -f1)"
+  c="$(grep -nF 'harness-direction" cite-check' "$f" | head -n 1 | cut -d: -f1)"
+  l="$(grep -nF 'critique loop' "$f" | head -n 1 | cut -d: -f1)"
+  { [ -n "$g" ] && [ -n "$c" ] && [ -n "$l" ] && [ "$g" -lt "$c" ] && [ "$c" -lt "$l" ]; } || return 1
+  return 0
+}
+
+# cite_gate_ok <file>: exit 0 when the citation check runs only after applicable and only on its yes answer.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+cite_gate_ok() {
+  local f="$1" a c
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- 'harness-direction" applicable --tree "<tree>" --task-dir "$TASK_DIR"' "$f" || return 1
+  # shellcheck disable=SC2016 # literal Markdown and shell text
+  grep -qF -- 'When it prints `yes`' "$f" || return 1
+  a="$(grep -nF 'harness-direction" applicable' "$f" | head -n 1 | cut -d: -f1)"
+  c="$(grep -nF 'harness-direction" cite-check' "$f" | head -n 1 | cut -d: -f1)"
+  { [ -n "$a" ] && [ -n "$c" ] && [ "$a" -lt "$c" ]; } || return 1
+  return 0
+}
+
+t_assert_exit 0 cite_call_ok "$F"
+t_assert_exit 0 cite_gate_ok "$F"
+
+# Planted copies: each drops or changes one element, and its checker must fail.
+grep -vF 'harness-direction" cite-check' "$F" >"$wd/no-cite-call.md" || true
+t_assert_exit 1 cite_call_ok "$wd/no-cite-call.md"
+{ grep -vF 'harness-direction" cite-check' "$F" || true; grep -F 'harness-direction" cite-check' "$F" || true; } >"$wd/cite-call-last.md"
+t_assert_exit 1 cite_call_ok "$wd/cite-call-last.md"
+sed 's/00-overview/00-notes/g' "$F" >"$wd/no-overview.md"
+t_assert_exit 1 cite_call_ok "$wd/no-overview.md"
+sed 's/never passes the step/may pass the step/' "$F" >"$wd/fail-open.md"
+t_assert_exit 1 cite_call_ok "$wd/fail-open.md"
+grep -vF 'harness-direction" applicable' "$F" >"$wd/no-applicable-call.md" || true
+t_assert_exit 1 cite_gate_ok "$wd/no-applicable-call.md"
+# shellcheck disable=SC2016 # literal Markdown and shell text
+sed 's/When it prints `yes`/When it prints `no`/' "$F" >"$wd/yes-turned-no.md"
+t_assert_exit 1 cite_gate_ok "$wd/yes-turned-no.md"
+# shellcheck disable=SC2016 # literal Markdown and shell text
+sed 's/A `cite-check` that exits 0 passes this check and the step goes on\. //' "$F" >"$wd/no-success-case.md"
+t_assert_exit 1 cite_call_ok "$wd/no-success-case.md"
+# shellcheck disable=SC2016 # literal Markdown and shell text
+sed 's/Every `cite ` line is a blocking critique finding/Every `cite ` line is a note/' "$F" >"$wd/cite-lines-noted.md"
+t_assert_exit 1 cite_call_ok "$wd/cite-lines-noted.md"
+
 t_summary

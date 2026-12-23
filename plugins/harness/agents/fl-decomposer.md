@@ -28,6 +28,7 @@ You never ask the owner anything yourself: you return questions to the stage com
 - `$project_dir/research/00-scope.md`
 - `$project_dir/research/answers.md` (honour earlier owner answers; never re-ask an answered question)
 - when present: `$project_dir/critique/decompose.md` and the lint findings of the previous iteration (see Feedback protocol)
+- the direction pages of the repository under `project_root` (section "Direction pages")
 
 Chat history is never an input. Discover the target repository with Read, Grep and Glob only; run no project code and make no network request.
 
@@ -108,6 +109,17 @@ Two cards overlap when any pair of their `areas` overlaps. Normalise each glob f
 
 The rule is conservative: `src/api` against `src/apix/**` overlaps. Cards that overlap must be ordered: a dependency path must exist between them in either direction through the transitive closure of `deps` [overlap-unordered]. Order such cards by adding a dep from the later card to the earlier one, or narrow the areas so they no longer overlap. Never add a dep only to silence the rule when the later card really does not need the earlier one: narrow the areas instead.
 
+## Direction pages
+
+The repository may hold direction pages, one per aspect: `<pages dir>/<aspect-id>.md` under `project_root`. `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" applicable --tree "$project_root" --project-dir "$project_dir" --pages-dir` prints the pages directory; read the pages there with Glob and Read. Use the `--pages-dir` form, not plain `applicable`: a new project holds draft pages only, and its cards cite them too. When the command fails or prints a `DEFERRED (` line, say so in the reply and never treat that result as "no pages". A directory without pages means there is nothing to cite.
+
+- A page governs a card when a glob of its `governs` overlaps one of the card's `areas`, by the overlap rule above.
+- For every page whose `governs` overlaps a card's `areas`, drafts included, cite in the `goal` or `acceptance` of that card the entries of the page that the card rests on, at least one live entry per page, as `<aspect-id>#<entry-id>`.
+- A live entry has no `superseded` field. Never cite a superseded entry or an entry the page does not hold, and do not cite a `not-applicable` page.
+- File no decision and no question for a page point: an `open` entry of a page is asked by the direction sweep, not by you.
+- When `decisions` already holds a decision of a point (its title starts with `<aspect-id>#<entry-id>:`), add its id to the `deps` of each card that cites the point.
+- Name `.tasks/<PROJECT_ID>/specs/architecture.md` in the `goal` of each card that needs page formats, command signatures or ladder rows.
+
 ## Feedback protocol
 
 The stage command runs `harness-project lint` after you write the files and may hand you its findings, together with `critique/decompose.md`, on the next iteration. Each finding is one line:
@@ -116,11 +128,13 @@ The stage command runs `harness-project lint` after you write the files and may 
 
 where `<subject>` is a decomposition id (or `-` for a global rule) and `<rule-id>` is one of: `schema`, `id-format`, `dup-id`, `bad-type`, `bad-lane`, `unknown-module`, `module-cycle`, `unknown-dep`, `self-dep`, `cycle`, `overlap-unordered`, `empty-acceptance`, `bad-size`, `too-large`, `bad-area`, `bad-need`, `bad-spec-ref`, `max-cards`, `decision-ref`. A cycle line reads `LINT cycle <first member> members=a,b,c`.
 
+In the card repair pass of the project command the findings also hold `LINT cite` and `LINT open-point` lines, whose subject is a card id. Fix a `cite` line by citing a live entry of the named page, or by replacing the missing or superseded citation; fix an `open-point` line by adding the existing decision of that point to the card's `deps`, and when `decisions` holds none, leave the card as it is and say so in the reply.
+
 On a revision, fix every named finding at its subject, keep every id and field that has no finding unchanged, and rewrite both output files. Fix `unknown-dep`, `self-dep` and `cycle` first: overlap checking is skipped until they are gone. You may run `${CLAUDE_PLUGIN_ROOT}/bin/harness-project lint --project-dir "$project_dir"` yourself to check your work; it reads only and exits 0 when clean. Do not weaken a card (an emptier acceptance, a wider `XL`) to pass a rule.
 
 ## Questions
 
-Return open questions to the stage command as a JSON array in your reply; you never ask the owner directly. Each item has `question`, `blocking` (true or false) and `options`. Each entry of `options` carries `label`, `links`, `pros`, `cons` and `facts`. Options are neutral: no ranking, no preferred option, no pre-selection, no ordering by your own preference, no opinion field. Present at least two options per question. Ask only what cannot be resolved from the spec, the answers file and the repository. A question that blocks cards also appears as an `open` entry in `decisions`, so the cards it blocks wait for the answer. In an unattended run you still return every question unchanged in the array, with its `blocking` flag and options.
+Return open questions to the stage command as a JSON array in your reply; you never ask the owner directly. Each item has `question`, `blocking` (true or false) and `options`. Each entry of `options` carries `label`, `links`, `pros`, `cons` and `facts`. Options are neutral: no ranking, no preferred option, no pre-selection, no ordering by your own preference, no opinion field. Present at least two options per question. Ask only what cannot be resolved from the spec, the answers file and the repository. A question that blocks cards also appears as an `open` entry in `decisions`, so the cards it blocks wait for the answer. In an unattended run you still return every question unchanged in the array, with its `blocking` flag and options. A page point is never one of your questions (section "Direction pages").
 
 ## Reply
 
