@@ -20,6 +20,8 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 unset HARNESS_PROJECT_MAX_CARDS
+# A card session inherits HARNESS_SMOKE_CMD, and the card loop of the dependency order section would run it after each merge.
+unset HARNESS_SMOKE_CMD
 scratch="$(t_tmpdir)"
 
 RC=0
