@@ -114,11 +114,52 @@ Before it: `harness-preflight --stage sweep --task "<PROJECT_ID>" --plugin-root 
 
 ### Step sweep.questions
 
-1. Collect the questions of the scoping, the research topics, the decomposer and a pre-mortem per card. For every card ask: "what would make this card park when no one is watching?" and turn each real answer into a question. Merge duplicates and order the questions by the number of cards each one blocks, the largest first.
+The direction pages come first: do the list "Direction pages", then the list "Questions", which also holds the open points of the first list.
+
+Direction pages (the tree is `<HARNESS_ROOT>`, and every `harness-direction` call of this list takes `--tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR"`):
+
+- Drafts: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" applicable --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR" --drafts` prints one aspect id per draft page. Exit 2 or a `DEFERRED` line stops the step and is never read as no draft. The same call with `--pages-dir` in place of `--drafts` prints the pages directory.
+- For each `draft` page the sweep shows a summary of a few lines: its direction statements, its level, a proposed level change and a proposal that the aspect does not apply.
+- Ask one answer of three for each `draft` page: approve, change with the owner's words, or not applying with a reason.
+- The words and the reason are typed by the owner, in the answer or in a follow-up question. A page has no answer for later: an owner who gives none stops the sweep with nothing recorded and `phases.flow_sweep` still `in_progress`.
+- At most 4 questions stand in one `AskUserQuestion` call, for the pages, the proposed aspects and the open points.
+- The options of a direction question are neutral: none is ranked, preferred or pre-selected.
+- An aspect that research proposed beyond both sets (core and pack) is approved or dropped here.
+- `research/08-direction.md` and the drafter's questions name these proposals. The answer is only recorded, because `page write` refuses such an aspect.
+- Append every answer of this list to `research/answers.md` and to "Owner answers" of `research/spec.md`, as item 3 of "Questions" says.
+- Approvals, changes and answers given in the session are written to the pages with `harness-direction page write`.
+- You never write, edit or copy a file in the pages directory. For an answer, make a candidate `$TASK_DIR/sweep/<aspect-id>.md` from the current page with the Read and Write tools, then run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" page write --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR" "$TASK_DIR/sweep/<aspect-id>.md"`.
+- Candidate for approve: `approval: approved` and the body unchanged, superseded entries included.
+- Candidate for change: the owner's words are `## Direction` statements with `- source: owner answer`. A rewritten statement keeps its entry id, an added one gets a new id, a settled one loses `- proposal: yes`, and `approval` is `approved`. When the owner's words reject a proposed level change, `level` (in the frontmatter or on the entry) goes back to the default level of the aspect in the aspect data.
+- Candidate for not applying: `approval: not-applicable` and exactly one `reason:` line with the owner's reason. It replaces an existing one and does not start with a quote character.
+- On exit 1 fix the candidate from the finding lines and run again, bounded by `critic_cap`, and ask the owner again when a finding is about the owner's words. Exit 2 or a `DEFERRED` line means nothing was written: stop the step.
+- After the pages are written, the open points of `ask` aspects follow as questions in the question protocol.
+- Read the open points with `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" context --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR" '**'`. An entry with `- state: open` and level `ask` (the entry `level`, else the page `level`) is one question, and an `- answered:` entry is skipped.
+- Add the drafter's questions whose text starts `<aspect-id>#<entry-id>:`. Skip a point that has an open decision or an inbox question starting with its id (`harness-inbox list --task-dir "$TASK_DIR"`; exit 3 means no inbox).
+- The question of a point carries `question`, `blocking` and `options` with the fields `label`, `links`, `pros`, `cons` and `facts`, taken from the options on the page.
+- A point with more than four options lists every option with its parts in the question text. The tool options are then `answer with a typed label` and `answer later`, and no option is dropped or merged.
+- An answer to a point on a page turns that entry into `- state: decided` with `- by: owner`, with `field` and `value` updated where the point is compared.
+- A point under a kept approved page is written to that page as `decided` when the session answers it, else as `open`.
+- A new point gets a new `### <entry-id>` under `## Decision points` with `- source:` naming the brief line, and the page stays `approved`. A kept `not-applicable` page is not written and the answer is only recorded. A new `open` point holds the options of its question in the option layout of the page (`Option A: <label>` and its indented parts), so that each option is filed and a later answer can be matched to a label.
+- A deferred point that a card cites is filed with `harness-inbox ask` and `harness-project decide add` for the citing cards.
+- The citing cards are in the `open-point <card id> <aspect-id>#<entry-id>:` lines of `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" cite-check --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR" --open-points "$TASK_DIR/plan/decomposition.json"`. Exit 1 with such lines is expected; exit 2 or a `DEFERRED` line stops the step.
+- For a new point under a kept page, the cards that wait for it, as the pre-mortem shows them, take the place of the citing cards.
+- File a point with item 4 of "Questions". First choose a decision id of at most 40 characters (`^[a-z0-9]+(-[a-z0-9]+)*$`, used by no module, card or decision). Give one `--option` per option of the page, with no `|` inside its first four fields, and keep the decision title to one line of at most 200 characters.
+- The question text and the decision title start with `<aspect-id>#<entry-id>:`.
+- The question says to begin the answer with one option label: its `--text` ends with `Begin the answer with one option label.`
+- A deferred point that no card cites stays `open` and is not filed.
+- An unattended sweep parks: with the resolved setting `unattended` never call `AskUserQuestion`, and while a page is a draft or a proposed aspect has no answer, record no `sweep.questions` entry.
+- Parking files one blocking question per such page and aspect, unless `harness-inbox list` already shows it: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-inbox" ask --task-dir "$TASK_DIR" --id-prefix "<PROJECT_ID>-direction" --text "Direction page <aspect-id>: <summary>" --blocking --parked "sweep.questions" --option 'label|links|pros|cons|facts'` with the three answers, or approve and drop. Its text never starts with `<aspect-id>#<entry-id>:`.
+- After parking, leave `phases.flow_sweep` `in_progress`, do not run `sweep.access` or `sweep.readiness`, and end the stage with "needs owner". A resumed attended sweep asks again in session.
+- Unattended with no draft page and no unanswered proposal, an open point is handled as a deferred one and the step is recorded.
+
+Questions:
+
+1. Collect the questions of the scoping, the research topics, the decomposer and a pre-mortem per card, and the open points of the list above. For every card ask: "what would make this card park when no one is watching?" and turn each real answer into a question. Merge duplicates and order the questions by the number of cards each one blocks, the largest first.
 2. Each question carries `question`, `blocking` and `options` with the fields `label`, `pros`, `cons` and `facts`. Keep the options in the order returned and add no ranking, no preferred option and no pre-selection. Agents and you never answer a question yourself.
 3. Ask with `AskUserQuestion` in batches of 4 questions at most. Append every answer to `research/answers.md` (Read, then Edit; Write when absent) and to the section "Owner answers" of `research/spec.md`. An answer that changes a card goes back to the decomposer for one more iteration through the stage `decompose` rules, and lint and coverage run again.
 4. Deferral: a question the owner chooses to answer later becomes a decision card. Run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-inbox" ask --task-dir "$TASK_DIR" --id-prefix "<PROJECT_ID>-<decision id>" --text "<question>" --blocking --parked "<cards waiting>" --option 'label|links|pros|cons|facts'` (one `--option` per option), then `"${CLAUDE_PLUGIN_ROOT}/bin/harness-project" decide add --project-dir "$TASK_DIR" --id "<decision id>" --title "<title>" --blocks <card ids joined by commas> --inbox-id "<inbox question id>"`. Refusals of `decide add` are lint findings: fix the input and retry. When the owner answers later, `harness-inbox apply` closes the decision card and `harness-project decide answer --project-dir "$TASK_DIR" --id "<decision id>"` marks it answered.
-5. Record `harness-state step "$TASK_DIR" sweep.questions done --reason "<n answered, m deferred>" --stage sweep`.
+5. Record the step done only when no page is a draft: run the `--drafts` call of the list above again, and only when it exits 0 and prints nothing and every proposed aspect has an answer, run `harness-state step "$TASK_DIR" sweep.questions done --reason "<n answered, m deferred>" --stage sweep`.
 
 ### Step sweep.access
 

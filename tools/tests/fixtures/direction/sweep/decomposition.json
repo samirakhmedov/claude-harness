@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "project": "ABC-001-shop",
+  "modules": [
+    {"id": "app", "title": "Application", "deps": []}
+  ],
+  "decisions": [],
+  "cards": [
+    {
+      "id": "store",
+      "lane": "app",
+      "module": "app",
+      "type": "task",
+      "title": "Store the list",
+      "goal": "Store the list (data#retention).",
+      "acceptance": ["The list is still there after a restart."],
+      "deps": [],
+      "needs": [],
+      "areas": ["app/store"],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    },
+    {
+      "id": "report",
+      "lane": "app",
+      "module": "app",
+      "type": "task",
+      "title": "Report the stored lists",
+      "goal": "Report the stored lists (data#retention).",
+      "acceptance": ["The report names every stored list."],
+      "deps": [],
+      "needs": [],
+      "areas": ["app/report"],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    },
+    {
+      "id": "notes",
+      "lane": "app",
+      "module": "app",
+      "type": "task",
+      "title": "Write the usage notes",
+      "goal": "Write the usage notes.",
+      "acceptance": ["The notes name the two commands."],
+      "deps": [],
+      "needs": [],
+      "areas": ["notes"],
+      "spec_refs": ["FR-1"],
+      "size": "S"
+    }
+  ]
+}

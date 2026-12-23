@@ -271,4 +271,56 @@ t_assert_exit 1 web_log_ok "$pd/plant-late.md"
 grep -v -e '--web-log' "$F" >"$pd/plant-no-flag.md" || true
 t_assert_exit 1 web_log_ok "$pd/plant-no-flag.md"
 
+# ---- the sweep rules for the direction pages: one pinned sentence per rule, looked up inside the step only
+sweep_pins=(
+  "For each \`draft\` page the sweep shows a summary of a few lines"
+  "Ask one answer of three for each \`draft\` page: approve, change with the owner's words, or not applying with a reason."
+  "After the pages are written, the open points of \`ask\` aspects follow as questions in the question protocol."
+  "At most 4 questions stand in one \`AskUserQuestion\` call"
+  "The options of a direction question are neutral: none is ranked, preferred or pre-selected."
+  "An aspect that research proposed beyond both sets (core and pack) is approved or dropped here."
+  "Approvals, changes and answers given in the session are written to the pages with \`harness-direction page write\`."
+  "A deferred point that a card cites is filed with \`harness-inbox ask\` and \`harness-project decide add\` for the citing cards."
+  "The question text and the decision title start with \`<aspect-id>#<entry-id>:\`."
+  "The question says to begin the answer with one option label"
+  "A deferred point that no card cites stays \`open\` and is not filed."
+  "A point under a kept approved page is written to that page as \`decided\` when the session answers it, else as \`open\`."
+  "Record the step done only when no page is a draft"
+  "An unattended sweep parks:"
+  "When the owner's words reject a proposed level change, \`level\` (in the frontmatter or on the entry) goes back to the default level of the aspect"
+  "A new \`open\` point holds the options of its question in the option layout of the page"
+)
+
+# sweep_ok <file>: succeeds only when every pinned sentence stands inside the step sweep.questions.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+sweep_ok() {
+  local section p
+  section="$(awk '/^### Step sweep\.questions$/ { f = 1 } /^### Step sweep\.access$/ { f = 0 } f' "$1")"
+  for p in "${sweep_pins[@]}"; do
+    case "$section" in
+      *"$p"*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+t_assert_exit 0 sweep_ok "$F"
+i=0
+for p in "${sweep_pins[@]}"; do
+  i=$((i + 1))
+  t_assert_eq 1 "$(grep -cF -- "$p" "$F")" "sweep rule is on exactly one line: $p"
+  grep -vF -e "$p" "$F" >"$pd/cut-sweep-$i.md" || true
+  t_assert_exit 1 sweep_ok "$pd/cut-sweep-$i.md"
+done
+
+# the page approvals come before the open points
+sa="$(grep -nF -- "${sweep_pins[1]}" "$F" | head -n 1 | cut -d: -f1 || true)"
+sb="$(grep -nF -- "${sweep_pins[2]}" "$F" | head -n 1 | cut -d: -f1 || true)"
+if [ -n "$sa" ] && [ -n "$sb" ] && [ "$sa" -lt "$sb" ]; then
+  t_assert_eq 0 0 "page approvals precede the open points"
+else
+  t_assert_eq 0 1 "page approvals precede the open points"
+fi
+
 t_summary
