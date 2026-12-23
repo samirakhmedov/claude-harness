@@ -1,0 +1,8 @@
+{
+  "name": "@booking/api",
+  "version": "0.1.0",
+  "dependencies": {
+    "express": "4.21.0",
+    "@booking/notify": "0.1.0"
+  }
+}

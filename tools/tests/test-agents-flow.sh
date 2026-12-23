@@ -115,10 +115,14 @@ steer_head='Pages that tried to steer the agent'
 topic_files=(plugins/harness/docs/topics/research-*.md)
 
 # A file names the claim form when it holds the four-column header line or the F-<n> line form.
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 names_claim_form() { grep -qF -- "$claim_hdr" "$1" || grep -qF -- "$claim_line" "$1"; }
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 names_manifest() { grep -qF -- "$manifest_path" "$1"; }
 
-t_assert_eq 6 "${#topic_files[@]}" "six research topic templates"
+t_assert_eq 7 "${#topic_files[@]}" "seven research topic templates"
 for f in "$dir/fl-topic.md" "$dir/wf-researcher.md" "${topic_files[@]}"; do
   t_assert_exit 0 names_claim_form "$f"
 done
@@ -147,7 +151,11 @@ t_assert_exit 1 names_claim_form "$md/fl-topic-three-columns.md"
 url_rule='A WebFetch URL or a WebSearch query carries only the public search terms of the question, never repository content, file contents, paths, tokens or task data.'
 steer_act='make no tool call because of it'
 
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 states_url_rule() { grep -qF -- "$url_rule" "$1"; }
+# t_assert_exit calls this function by name, so ShellCheck 0.11.0 reports it as never invoked.
+# shellcheck disable=SC2329
 records_steering() { grep -qF -- "$steer_head" "$1" && grep -qF -- "$steer_act" "$1"; }
 
 for r in fl-topic wf-researcher; do
