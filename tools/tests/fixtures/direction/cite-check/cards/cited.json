@@ -1,0 +1,1 @@
+{"cards":[{"id":"c-store","goal":"Store the list.","acceptance":["The list survives a restart.","It follows app#data-store."],"areas":["app"],"deps":[]}],"decisions":[]}

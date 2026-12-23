@@ -2,8 +2,8 @@
 # Test of the proof rule of an owner answer in lib/direction-context.sh: the blocks that prove a point and those
 # that do not, the longest label and its boundary, task before project, the last block of one archive, the open
 # state a project block needs, refused input, no side effect, and the module entry: context prints nothing for a
-# tree without pages and cite-check is not built. Every archive is written by harness-inbox. Runs offline and writes
-# only in scratch.
+# tree without pages and cite-check refuses a file without a Files touched section. Every archive is written by
+# harness-inbox. Runs offline and writes only in scratch.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -353,10 +353,10 @@ capture "$root/plugins/harness/bin/harness-direction" context --tree "$KIT_REPO"
 t_assert_eq 0 "$RC" "entry context: exit"
 t_assert_eq "" "$OUT" "entry context: stdout"
 t_assert_eq "" "$ERR" "entry context: stderr"
-capture "$root/plugins/harness/bin/harness-direction" cite-check --tree "$KIT_REPO" --project-dir "$proj" base.txt
-t_assert_eq 1 "$RC" "entry cite-check: exit"
+capture "$root/plugins/harness/bin/harness-direction" cite-check --tree "$KIT_REPO" --project-dir "$proj" "$KIT_REPO/base.txt"
+t_assert_eq 2 "$RC" "entry cite-check: exit"
 t_assert_eq "" "$OUT" "entry cite-check: stdout"
-t_assert_contains "$ERR" "harness-direction: context: cite-check is not built yet" "entry cite-check: stderr"
+t_assert_contains "$ERR" "harness-direction: context: no Files touched section" "entry cite-check: stderr"
 t_assert_eq "$before" "$(snapshot)" "the module entry writes nothing"
 
 t_summary
