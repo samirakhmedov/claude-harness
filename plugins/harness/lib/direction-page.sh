@@ -1,12 +1,15 @@
 # shellcheck shell=bash
-# Page module of harness-direction: the parser of a direction page and the page lint. Writes no file and calls
-# no network or model. Sourced by bin/harness-direction and by other direction modules; never executed. Bash 3.2
-# compatible, Python 3.11 standard library only.
+# Page module of harness-direction: the parser of a direction page, the page lint and `page write`. It writes
+# direction pages, only through `page write`, and calls no network or model. Sourced by bin/harness-direction and by
+# other direction modules; never executed. Bash 3.2 compatible, Python 3.11 standard library only.
 #
 # Functions:
 #   direction_page_py
 #       prints the shared Python (read, parser, glob check, secret scans, path-like token test) for a module to
 #       put before its own program.
+#   direction_page_lint_py
+#       prints the Python of the lint (aspect size limits, record links, every rule), to put after the shared
+#       Python. It writes nothing.
 #   direction_page_parse <page file>
 #       stdout: {"schema": 1, "page": {the seven frontmatter keys}, "entries": [{id, section, line, end_line,
 #       state, level, source, proposal, rule, by, record, check, superseded, field, value}]}. section is
@@ -17,15 +20,25 @@
 #       loads the aspect data of <tree> and reports every finding; nothing on stdout. <pages dir> is the
 #       directory that holds decisions/. An empty or absent fourth argument means no previous version.
 #   direction_page <original arguments>
-#       the module entry; serves no subcommand yet, returns 1 and writes nothing.
+#       the module entry; serves `page write`. record, promote and merge-page are not built: they return 1 and
+#       write nothing. `page write` needs the lookup functions of the entry (direction_tree_path,
+#       direction_project_dir, direction_pages_dir, direction_bad_usage, direction_tool_absent).
 #
-# Exit codes: 0 clean, 1 findings (direction_page: a subcommand that is not built), 2 usage or missing or
-# unreadable input. A finding is one stderr line:
+# page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
+#   Writes each candidate to <tree>/<pages dir>/<candidate file name>, which ends in .md. The pages dir is the one
+#   the project of --task-dir or --project-dir configures, else docs/direction. Every candidate is linted against
+#   the page it replaces, and a draft over an approved or not-applicable page is refused. Any finding or refusal
+#   leaves every page as it was. Only then are the pages written, one atomic replace per file. Success prints
+#   nothing. Exit 0 written; 1 findings or refusal, or a DEFERRED line when jq is absent; 2 usage, missing or
+#   unreadable input (a page to be replaced that does not parse included), or a failed write.
+#
+# Exit codes: 0 clean, 1 findings or refusal (direction_page: also a subcommand that is not built), 2 usage or
+# missing or unreadable input. A finding is one stderr line:
 #   harness-direction: page: <file>:<line>: <rule>: <fixed message>
 # Rules: page-size, page-aspect, page-format, page-state, page-statement-mark, page-duplicate-id, page-value,
 # page-census-field, page-secret, page-secret-path, page-superseded-deleted, page-supersedes-missing.
 # Environment: HARNESS_DIRECTION_SELF_ROOT (plugin root, required). HARNESS_DIRECTION_DATA_ROOT is read by the
-# aspects loader only.
+# aspects loader only, HARNESS_BOARD_DIR by the project lookup of the entry only.
 # Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT. Python runs
 # through retro_py and files are opened with open_ro, both from lib/retro-common.sh.
 #
@@ -272,9 +285,13 @@ def page_names_secret_path(text):
     return False
 
 
+def page_shown(path):
+    """The form in which a message names a path."""
+    return "<page>" if page_has_secret(path) else short(path)
+
+
 def page_finding(path, line, rule, message):
-    shown = "<page>" if page_has_secret(path) else short(path)
-    return "harness-direction: page: %s:%d: %s: %s\n" % (shown, line, rule, message)
+    return "harness-direction: page: %s:%d: %s: %s\n" % (page_shown(path), line, rule, message)
 
 
 def page_head(lines, report):
@@ -523,6 +540,107 @@ def page_parse(data):
 PYEOF
 }
 
+# The lint on top of the shared Python: the lint program and the write program put it after direction_page_py.
+direction_page_lint_py() {
+  cat <<'PYEOF'
+def is_record_file(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def broken_links(pages, aspect):
+    """(record path, line) for every supersedes link of the aspect's records that names no record."""
+    found = []
+    # An aspect that is not an id must not become part of a file name.
+    if not PAGE_ID.fullmatch(aspect or ""):
+        return found
+    folder = os.path.join(pages, "decisions")
+    try:
+        os.lstat(folder)
+    except FileNotFoundError:
+        return found
+    for name in sorted(os.listdir(folder)):
+        if not (name.startswith(aspect + "-") and name.endswith(".md")):
+            continue
+        path = os.path.join(folder, name)
+        data = page_read(path, "a decision record")
+        try:
+            lines = page_lines(data.decode("utf-8-sig"))
+        except UnicodeDecodeError:
+            raise PageInputError("a decision record is not UTF-8")
+        if not lines or lines[0].strip(" \t") != "---":
+            continue
+        end = page_head_end(lines)
+        if end is None:
+            raise PageInputError("a decision record has an unclosed frontmatter")
+        for index in range(1, end):
+            if not lines[index].startswith("supersedes:"):
+                continue
+            stem = lines[index][len("supersedes:"):].strip(" \t")
+            if PAGE_STEM.fullmatch(stem) and is_record_file(os.path.join(folder, stem + ".md")):
+                continue
+            found.append((path, index + 1))
+    return found
+
+
+def page_limits():
+    """{aspect id: page_size_limit} of the aspect document on stdin."""
+    doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    return {aspect["id"]: aspect["page_size_limit"] for aspect in doc["aspects"]}
+
+
+def page_lint(path, data, pages, previous, limits):
+    """Returns (finding lines, head of data, head of previous or None); previous is bytes or None."""
+    page, entries, problems, head_at = page_parse(data)
+    old_page = None
+    old = []
+    # An empty previous page is b"": it is a page that does not parse, not an absent one.
+    if previous is not None:
+        old_page, old, broken, _ = page_parse(previous)
+        if any(rule == "page-format" for _, rule, _ in broken):
+            raise PageInputError("the previous page does not parse")
+
+    # A missing, empty or quoted aspect is a format finding already.
+    aspect = page["aspect"]
+    if aspect and not aspect.startswith(('"', "'")):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if aspect not in limits or aspect != stem:
+            message = "aspect is not in the aspect data or differs from the file name"
+            problems.append((head_at["aspect"], "page-aspect", message))
+        if aspect in limits:
+            count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            if count > limits[aspect]:
+                message = "more lines than the page_size_limit of the aspect"
+                problems.append((limits[aspect] + 1, "page-size", message))
+
+    first_lines = {}
+    marked = set()
+    for entry in entries:
+        ident = entry["id"]
+        if entry["section"] == "direction" and not entry["source"] and entry["proposal"] is None:
+            problems.append((entry["line"], "page-statement-mark", "a statement needs source or proposal"))
+        if ident in first_lines:
+            problems.append((entry["line"], "page-duplicate-id", "repeated entry id"))
+        else:
+            first_lines[ident] = entry["line"]
+        if entry["superseded"] is not None:
+            marked.add(ident)
+    for ident in dict.fromkeys(entry["id"] for entry in old if entry["superseded"] is not None):
+        if ident not in marked:
+            message = "a superseded entry of the previous page is missing or no longer marked"
+            problems.append((first_lines.get(ident, 1), "page-superseded-deleted", message))
+
+    problems.sort(key=lambda problem: problem[0])
+    findings = [page_finding(path, line, rule, message) for line, rule, message in problems]
+    for record, line in broken_links(pages, aspect):
+        message = "supersedes names no record"
+        findings.append(page_finding(record, line, "page-supersedes-missing", message))
+    return findings, page, old_page
+PYEOF
+}
+
 direction_page_parse() {
   if [ $# -ne 1 ]; then
     echo "harness-direction: page: parse: expected <page file>" >&2
@@ -581,96 +699,13 @@ direction_page_lint() {
   local aspects="" py="" rc=0
   aspects="$(direction_aspects_load "$tree")" || return 2
   IFS= read -r -d '' py <<'PYEOF' || true
-def is_record_file(path):
-    try:
-        return stat.S_ISREG(os.lstat(path).st_mode)
-    except FileNotFoundError:
-        return False
-
-
-def broken_links(pages, aspect):
-    """(record path, line) for every supersedes link of the aspect's records that names no record."""
-    found = []
-    # An aspect that is not an id must not become part of a file name.
-    if not PAGE_ID.fullmatch(aspect or ""):
-        return found
-    folder = os.path.join(pages, "decisions")
-    try:
-        os.lstat(folder)
-    except FileNotFoundError:
-        return found
-    for name in sorted(os.listdir(folder)):
-        if not (name.startswith(aspect + "-") and name.endswith(".md")):
-            continue
-        path = os.path.join(folder, name)
-        data = page_read(path, "a decision record")
-        try:
-            lines = page_lines(data.decode("utf-8-sig"))
-        except UnicodeDecodeError:
-            raise PageInputError("a decision record is not UTF-8")
-        if not lines or lines[0].strip(" \t") != "---":
-            continue
-        end = page_head_end(lines)
-        if end is None:
-            raise PageInputError("a decision record has an unclosed frontmatter")
-        for index in range(1, end):
-            if not lines[index].startswith("supersedes:"):
-                continue
-            stem = lines[index][len("supersedes:"):].strip(" \t")
-            if PAGE_STEM.fullmatch(stem) and is_record_file(os.path.join(folder, stem + ".md")):
-                continue
-            found.append((path, index + 1))
-    return found
-
-
 def main(path, pages, previous):
     if not os.path.isdir(pages):
         raise PageInputError("the pages directory is not a directory")
-    doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    limits = {aspect["id"]: aspect["page_size_limit"] for aspect in doc["aspects"]}
+    limits = page_limits()
     data = page_read(path, "the page")
-    page, entries, problems, head_at = page_parse(data)
-    old = []
-    if previous:
-        _, old, broken, _ = page_parse(page_read(previous, "the previous page"))
-        if any(rule == "page-format" for _, rule, _ in broken):
-            raise PageInputError("the previous page does not parse")
-
-    # A missing, empty or quoted aspect is a format finding already.
-    aspect = page["aspect"]
-    if aspect and not aspect.startswith(('"', "'")):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        if aspect not in limits or aspect != stem:
-            message = "aspect is not in the aspect data or differs from the file name"
-            problems.append((head_at["aspect"], "page-aspect", message))
-        if aspect in limits:
-            count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
-            if count > limits[aspect]:
-                message = "more lines than the page_size_limit of the aspect"
-                problems.append((limits[aspect] + 1, "page-size", message))
-
-    first_lines = {}
-    marked = set()
-    for entry in entries:
-        ident = entry["id"]
-        if entry["section"] == "direction" and not entry["source"] and entry["proposal"] is None:
-            problems.append((entry["line"], "page-statement-mark", "a statement needs source or proposal"))
-        if ident in first_lines:
-            problems.append((entry["line"], "page-duplicate-id", "repeated entry id"))
-        else:
-            first_lines[ident] = entry["line"]
-        if entry["superseded"] is not None:
-            marked.add(ident)
-    for ident in dict.fromkeys(entry["id"] for entry in old if entry["superseded"] is not None):
-        if ident not in marked:
-            message = "a superseded entry of the previous page is missing or no longer marked"
-            problems.append((first_lines.get(ident, 1), "page-superseded-deleted", message))
-
-    problems.sort(key=lambda problem: problem[0])
-    findings = [page_finding(path, line, rule, message) for line, rule, message in problems]
-    for record, line in broken_links(pages, aspect):
-        message = "supersedes names no record"
-        findings.append(page_finding(record, line, "page-supersedes-missing", message))
+    old = page_read(previous, "the previous page") if previous else None
+    findings = page_lint(path, data, pages, old, limits)[0]
     for finding in findings:
         sys.stderr.write(finding)
     return 1 if findings else 0
@@ -691,7 +726,8 @@ except BaseException as exc:
     sys.stderr.write("harness-direction: page: unexpected %s\n" % type(exc).__name__)
     sys.exit(2)
 PYEOF
-  retro_py "$(direction_page_py)"$'\n'"$py" "$page" "$pages" "$previous" <<<"$aspects" || rc=$?
+  retro_py "$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$py" "$page" "$pages" "$previous" \
+    <<<"$aspects" || rc=$?
   case "$rc" in
     0 | 1 | 2) return "$rc" ;;
   esac
@@ -699,10 +735,147 @@ PYEOF
   return 2
 }
 
+# direction_page_write page write <args...>: see the header. A plain call, so errexit is on in this body.
+direction_page_write() {
+  local orig candidates
+  local tree="" task="" project_arg="" project="" pages="" aspects="" py="" rc=0
+  orig=("$@")
+  shift 2
+  candidates=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tree | --task-dir | --project-dir)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          direction_bad_usage "page write: $1 needs a directory"
+        fi
+        case "$1" in
+          --tree)
+            [ -z "$tree" ] || direction_bad_usage "page write: repeated option: $1"
+            tree="$2"
+            ;;
+          --task-dir)
+            [ -z "$task" ] || direction_bad_usage "page write: repeated option: $1"
+            task="$2"
+            ;;
+          --project-dir)
+            [ -z "$project_arg" ] || direction_bad_usage "page write: repeated option: $1"
+            project_arg="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      -*) direction_bad_usage "page write: unknown option: $1" ;;
+      *)
+        [ -n "$1" ] || direction_bad_usage "page write: an empty candidate"
+        candidates[${#candidates[@]}]="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$tree" ] || direction_bad_usage "page write: --tree is required"
+  if [ -n "$task" ] && [ -n "$project_arg" ]; then
+    direction_bad_usage "page write: only one of --task-dir and --project-dir"
+  fi
+  [ "${#candidates[@]}" -gt 0 ] || direction_bad_usage "page write: a candidate is required"
+
+  tree="$(direction_tree_path "$tree")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  if [ -n "$task" ]; then
+    project="$(direction_project_dir --task-dir "$task")" || rc=$?
+  elif [ -n "$project_arg" ]; then
+    project="$(direction_project_dir --project-dir "$project_arg")" || rc=$?
+  fi
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  pages="$(direction_pages_dir "$tree" "$project")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
+  aspects="$(direction_aspects_load "$tree")" || return 2
+  IFS= read -r -d '' py <<'PYEOF' || true
+PAGE_WRITE_KEPT = ("approved", "not-applicable")
+
+
+def main(tree, pages, candidates):
+    limits = page_limits()
+    names = [os.path.basename(candidate) for candidate in candidates]
+    if len(set(names)) != len(names):
+        raise PageInputError("two candidates have the same file name")
+    directory = os.path.join(tree, pages)
+    # A linked pages directory must not lead a write out of the tree, for example into the main checkout.
+    real = os.path.realpath(directory)
+    if os.path.commonpath([tree, real]) != tree or secret_path(os.path.relpath(real, tree)):
+        raise PageInputError("the pages directory is outside the tree or is a secret path")
+    if os.path.lexists(directory) and not os.path.isdir(directory):
+        raise PageInputError("the pages directory is not a directory")
+
+    refused = []
+    writes = []
+    for candidate, name in zip(candidates, names):
+        shown = page_shown(candidate)
+        if not name.endswith(".md"):
+            refused.append("harness-direction: page: %s: a page file name ends in .md\n" % shown)
+            continue
+        data = page_read(candidate, "the candidate %s" % shown)
+        target = os.path.join(directory, name)
+        # Only a missing name is an absent page; a link or a directory there is refused by page_read.
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            previous = None
+        else:
+            previous = page_read(target, "the page %s" % page_shown(target))
+        findings, head, old = page_lint(candidate, data, directory, previous, limits)
+        refused.extend(findings)
+        if head["approval"] == "draft" and old is not None and old["approval"] in PAGE_WRITE_KEPT:
+            message = "a draft does not replace a page that is approved or not-applicable"
+            refused.append("harness-direction: page: %s: %s\n" % (shown, message))
+        # The linted bytes are the written bytes: a candidate is read once.
+        writes.append((target, data))
+    if refused:
+        sys.stderr.write("".join(refused))
+        return 1
+    os.makedirs(directory, exist_ok=True)
+    for target, data in writes:
+        write_text(target, data.decode("utf-8"))
+    return 0
+
+
+# Python exits 1 on a traceback, which would read as findings.
+try:
+    sys.exit(main(sys.argv[1], sys.argv[2], sys.argv[3:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: page: %s\n" % exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: page: cannot read an input or write a page\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: page: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$py" "$tree" "$pages" "${candidates[@]}" \
+    <<<"$aspects" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: page: the write failed with status $rc" >&2
+  return 2
+}
+
 direction_page() {
   local what="${1:-}"
   if [ "$what" = page ]; then
-    what="page write"
+    # Not tested with `||` or `if`: that would switch errexit off inside the write path.
+    direction_page_write "$@"
+    return
   fi
   printf 'harness-direction: page: %s is not built yet\n' "$what" >&2
   return 1
