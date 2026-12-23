@@ -71,7 +71,11 @@ Research web lint: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" research-lint "$T
 - A `DEFERRED (owner-consent)` line never passes the stage: print it. Unattended, park it through the same inbox sentence (what waits: the research stage) and end the stage with "needs owner". Attended, tell the owner the exact command.
 - Never glob, list or search the transcript root of the home folder, never read another session's file, and never `cat`, `grep` or print transcript text: it is data and can hold secrets.
 
-Follow "Stage research", full branch, of `commands/task.md`: the steps with agent `harness:fl-topic` from `harness-ladder steps --stage research --profile project ...`, spawned in parallel up to `max_parallel`, the merged questions through the question protocol of stage `sweep` (step `research.qa`), a host reported as blocked in `research/needs-delta.md`, the research web lint again to a clean result as the last action before the critic gate, then step `research.critic` through the critic gate with `STAGE=research`. Record each step, run the research audit, write `handoff/research.md`, then set `phases.research.status=done` and `phases.flow_research.status=done` with `--stage research`.
+Follow "Stage research", full branch, of `commands/task.md`: the `research.topic.*` steps (agent `harness:fl-topic`) from `harness-ladder steps --stage research --profile project ...`, spawned in parallel up to `max_parallel`, the merged questions through the question protocol of stage `sweep` (step `research.qa`), a host reported as blocked in `research/needs-delta.md`, the research web lint again to a clean result as the last action before the critic gate, then step `research.critic` through the critic gate with `STAGE=research`.
+
+Run the steps `research.direction` and `research.direction.critic` after `research.critic`, as their ladder rows say; neither is one of the parallel topic spawns.
+
+Record each step, run the research audit, write `handoff/research.md`, then set `phases.research.status=done` and `phases.flow_research.status=done` with `--stage research`.
 
 ## Stage spec
 

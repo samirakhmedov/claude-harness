@@ -694,6 +694,52 @@
       "note": ""
     },
     {
+      "id": "research.direction",
+      "stage": "research",
+      "order": 100,
+      "owner": "agent",
+      "agent": "fl-topic",
+      "model": "sonnet",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "project"
+      ],
+      "requires": {
+        "files": [
+          "task.md"
+        ]
+      },
+      "produces": [
+        "research/direction/"
+      ],
+      "assumption": "Assumes the model picks a direction silently while it plans, so a topic agent drafts a page for each undecided aspect with sourced options before anything is specified.",
+      "legacy": null,
+      "note": "drafts the candidate direction pages"
+    },
+    {
+      "id": "research.direction.critic",
+      "stage": "research",
+      "order": 110,
+      "owner": "agent",
+      "agent": "fl-critic",
+      "model": "opus",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "project"
+      ],
+      "requires": {
+        "files": []
+      },
+      "produces": [
+        "critique/direction.md"
+      ],
+      "assumption": "Assumes the drafting session overrates its own options and facts, so a separate stronger critic checks the draft before it reaches the owner.",
+      "legacy": null,
+      "note": "critic gate of the direction draft"
+    },
+    {
       "id": "research.researcher",
       "stage": "research",
       "order": 10,
