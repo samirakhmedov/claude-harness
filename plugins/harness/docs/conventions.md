@@ -219,7 +219,7 @@ Names follow section 9 conventions. Questions are asked only by the orchestrator
 - `fl-spec`: `task_dir`, `topic_path`, `project_root`, `iteration`, `mode` (`spec` or `agile-map`).
 - `fl-linter`: `task_dir`, `rules_path`, `paths`, `project_root`. Output: a JSON array of the section 11 finding schema plus a `rule_id` field.
 - `fl-release`: `task_dir`, `project_root`, `iteration`, `mode` (`e2e`, `uat` or `retro`).
-- `fl-critic`: `task_dir`, `stage` (`research`, `spec`, `decompose`, `build` or `release`), `rubric_path`, `artefact_paths`, `iteration`. Verdict PASS or FAIL, written to `critique/<stage>.md`.
+- `fl-critic`: `task_dir`, `stage` (`research`, `direction`, `spec`, `decompose`, `build` or `release`), `rubric_path`, `artefact_paths`, `iteration`. Verdict PASS or FAIL, written to `critique/<stage>.md`.
 
 Question rules:
 
