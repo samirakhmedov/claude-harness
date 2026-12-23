@@ -75,9 +75,9 @@ t_assert_eq "2" "$(jq -r '.critic_cap' "$D/templates/flow-config.json")" "critic
 t_assert_eq "2" "$(jq -r '.max_parallel' "$D/templates/flow-config.json")" "max_parallel default"
 t_assert_exit 0 jq empty "$D/templates/unattended-settings.json"
 
-# ---- twelve topics
+# ---- thirteen topics
 n="$(find "$D/topics" -name '*.md' | wc -l | tr -d ' ')"
-t_assert_eq 12 "$n" "topic count"
+t_assert_eq 13 "$n" "topic count"
 
 # ---- stream-log and research-lint contract documents
 RL="$D/run-logs.md"

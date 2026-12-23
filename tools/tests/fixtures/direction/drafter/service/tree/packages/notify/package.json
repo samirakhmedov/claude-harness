@@ -1,0 +1,7 @@
+{
+  "name": "@booking/notify",
+  "version": "0.1.0",
+  "dependencies": {
+    "pg": "8.13.0"
+  }
+}

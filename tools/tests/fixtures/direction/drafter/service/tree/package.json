@@ -1,0 +1,6 @@
+{
+  "name": "booking-service",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "engines": {"node": ">=20"}
+}

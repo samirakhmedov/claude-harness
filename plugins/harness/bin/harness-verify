@@ -1251,6 +1251,7 @@ RSL_REPO = re.compile(r"(?<![\w./-])[\w./-]*[A-Za-z_][\w./-]*:\d+(?:-\d+)?")
 RSL_ID = re.compile(r"\bF-(\d+)\b")
 RSL_CLAIM = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?F-(\d+)\b")
 RSL_UNVER = re.compile(r"\bunverified\b", re.I)
+RSL_PREFER = re.compile(r"\b(?:prefer(?:red|able|s(?!-))?|recommend(?:s|ed|ation|ations)?|favou?red)\b", re.I)
 RSL_FENCE_OPEN = re.compile(r"^\s{0,3}```\s*([A-Za-z0-9_-]*)")
 RSL_FENCE_CLOSE = re.compile(r"^\s{0,3}```\s*$")
 RSL_SEP = re.compile(r"^:?-+:?$")
@@ -1486,6 +1487,31 @@ def rsl_scan_md(display, text, spec=False, cites=None):
                     findings.append(rsl_f(display, n, "RSL-UNVERIFIED", "spec line cites unverified %s" % fid))
                     break
     return findings, nclaims, len(optfacts)
+
+
+def rsl_preferred(display, text):
+    """Findings for preference words in a Markdown file whose frontmatter holds an aspect: key."""
+    lines = text.splitlines()
+    if not lines or lines[0].lstrip("\ufeff").strip() != "---":
+        return []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return []
+        if line.startswith("aspect:"):
+            break
+    else:
+        return []
+    findings = []
+    fenced = False
+    for n, line in enumerate(lines, 1):
+        if fenced:
+            fenced = not RSL_FENCE_CLOSE.match(line)
+        elif RSL_FENCE_OPEN.match(line):
+            fenced = True
+        elif not RSL_CLAIM.match(line) and RSL_PREFER.search(RSL_URL.sub(" ", line)):
+            findings.append(rsl_f(display, n, "RSL-PREFERRED",
+                                  "a preference word marks a choice by merit; write pros, cons and facts without it"))
+    return findings
 
 
 def rsl_rerun_command(argv):
@@ -1839,6 +1865,7 @@ def cmd_research_lint(argv):
             nfacts += len(facts)
         else:
             got, claims, count = rsl_scan_md(display, text, rsl_is_spec(parts), cites)
+            got = got + rsl_preferred(display, text)
             nfacts += count
         if evidence is not None:
             got = got + rsl_web_findings(display, cites, evidence, manifest_urls)
