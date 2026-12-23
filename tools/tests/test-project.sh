@@ -307,6 +307,7 @@ t_assert_eq ok "$(shape_ok)" "max-cards 14 output shape"
 run "$P" lint --project-dir "$W" --max-cards 15
 t_assert_eq 0 "$RC" "max-cards 15 exit"
 t_assert_eq "lint: 0 finding(s)" "$OUT" "max-cards 15 is clean"
+# shellcheck disable=SC2016 # a literal jq filter; $c and $i are jq variables
 MANY='.cards as $c | .cards = [range(0;61) as $i | $c[0] | .id = "c\($i)" | .deps = [] | .areas = ["dir\($i)/f"]]'
 mutate "$MANY"
 t_assert_eq 61 "$(jq '.cards | length' "$W/plan/decomposition.json")" "61 card input built"
@@ -365,6 +366,7 @@ run "$P" lint --project-dir "$W"
 t_assert_eq 0 "$RC" "the transitive chain lints clean"
 
 # the nine pairs of the overlap rule, in both orders, with and without a dependency path
+# shellcheck disable=SC2016 # a literal jq filter; $a, $b and $d are jq variables
 PAIRF='.cards = [(.cards[0] | .id = "p1" | .deps = [] | .areas = [$a]), (.cards[0] | .id = "p2" | .areas = [$b] | .deps = $d)]'
 pair_case() { # areaA areaB expect(overlap|apart)
   local a="$1" b="$2" want="$3"
@@ -985,6 +987,7 @@ t_assert_eq 2 "$RC" "allow-rules on a missing project directory exit"
 for need in 'env:lower-case' 'foo:bar' 'cli:' 'cli'; do
   AB="$(acc_new "bad-$(printf '%s' "$need" | tr -c 'a-z0-9\n' '_')")"
   rm -f "$AB/plan/access.md"
+  # shellcheck disable=SC2016 # a literal jq filter; $n is a jq variable
   acc_mut "$AB" '(.cards[] | select(.id == "ci")).needs = [$n]' --arg n "$need"
   run "$P" access collect --project-dir "$AB"
   t_assert_eq 2 "$RC" "collect with need [$need] exit"
@@ -1589,6 +1592,7 @@ mz_new() {
   "$STATE_BIN" set "$d" "project.lane_prefix=${3:-}" >/dev/null
   echo "$d"
 }
+# shellcheck disable=SC1010 # done is a step status argument, not the loop keyword
 mz_approve() { "$STATE_BIN" step "$1" launch.approve done --stage launch >/dev/null; }
 # mz <project dir> [args]: materialize with the sibling tools.
 mz() {
@@ -1618,6 +1622,7 @@ mz_snap() {
   find "${1%/*}" | sort
 }
 # entries <project dir>: the number of entries next to the project directory in .tasks.
+# shellcheck disable=SC2012 # counts entries with ASCII id names
 entries() { ls -A "${1%/*}" | wc -l | tr -d ' '; }
 # fld <card file> <key>: a front-matter value; fhas <card file> <key>: yes or no.
 fld() {
@@ -1769,6 +1774,7 @@ for id in core api ui; do
   t_assert_eq yes "$([ -f "$M1/plan/bodies/$id.md" ] && echo yes || echo no)" "module $id: body file"
 done
 t_assert_eq "" "$(grep -h '^decomp: ' "$M1C"/*.md | sort | uniq -d)" "no decomposition id has two cards"
+# shellcheck disable=SC2034 # the assignment stops the run when no body file exists
 M1_BODIES="$(shasum "$M1"/plan/bodies/*)"
 
 # a lane prefix prefixes every card lane
@@ -1787,6 +1793,7 @@ t_assert_eq "MATERIALIZED modules=3 decisions=0 cards=15 new=15" "$OUT" "wrapped
 t_assert_eq 15 "$(scalls "$LOGS/wf1.state" alloc)" "one alloc per card"
 t_assert_eq 15 "$(bcalls "$LOGS/wf1.board" add)" "one add per card"
 t_assert_eq 3 "$(bcalls "$LOGS/wf1.board" module)" "one module call per module"
+# shellcheck disable=SC2012 # card file names are ASCII ids
 t_assert_eq "$(awk '$1 == "--board-dir" && $3 == "add" { print $5 } $1 == "--board-dir" && $3 == "module" { print $4 }' "$LOGS/wf1.board" | sort | tr '\n' ' ')" "$(ls "$WF/board/cards" | sed 's/\.md$//' | sort | tr '\n' ' ')" "the logged add and module calls equal the card files"
 t_assert_eq 18 "$(grep -c -- '--body-file ' "$LOGS/wf1.board")" "every add and module call passes a body file"
 for id in core api ui $(jq -r '.cards[].id' "$WF/plan/decomposition.json"); do
@@ -1874,6 +1881,7 @@ for k in 1 8; do
   t_assert_eq "$((k - 1))" "$(jq '.cards | length' "$IA/plan/materialized.json")" "alloc k=$k: only finished cards are recorded"
   t_assert_eq "$((k + 1))" "$(entries "$IA")" "alloc k=$k: the new directory exists"
   orphan=""
+  # shellcheck disable=SC2045 # task directory names are ASCII ids without spaces or globs
   for name in $(ls "${IA%/*}"); do
     case "$name" in ABC-001-shop) continue ;; esac
     if [ "$(jq -r --arg n "$name" '[.cards[]] | index($n) // "none"' "$IA/plan/materialized.json")" = none ]; then orphan="$name"; fi
@@ -1889,6 +1897,7 @@ for k in 1 8; do
   t_assert_eq 15 "$(jq '.cards | length' "$IA/plan/materialized.json")" "alloc k=$k: fifteen cards are mapped"
   t_assert_eq 0 "$(jq -r --arg n "$orphan" '[.cards[]] | index($n) // 0' "$IA/plan/materialized.json" | grep -c -E '^[1-9]')" "alloc k=$k: the orphan is not adopted"
   t_assert_eq 17 "$(entries "$IA")" "alloc k=$k: fifteen placeholders plus the orphan"
+  # shellcheck disable=SC2012 # card file names are ASCII ids
   t_assert_eq 18 "$(ls "$IA/board/cards" | wc -l | tr -d ' ')" "alloc k=$k: eighteen cards on the board"
   t_assert_eq "" "$(grep -h '^decomp: ' "$IA"/board/cards/*.md | sort | uniq -d)" "alloc k=$k: no decomposition id has two cards"
   t_assert_eq "$(mz_order "$IA")" "$(mz_map_order "$IA")" "alloc k=$k: numbers still follow the topological order"
@@ -2126,6 +2135,7 @@ cc "$CCID" --root "$CCR" --board-dir "$CCB" --out "$CCX/task.md"
 t_assert_eq 0 "$RC" "--out exit [$ERR]"
 t_assert_eq "" "$OUT" "--out prints nothing"
 t_assert_eq "$(shasum <"$CCX/expected.txt")" "$(shasum <"$CCX/task.md")" "--out file is byte-identical to the expected text"
+# shellcheck disable=SC2012 # the listed names are fixed ASCII fixture files
 t_assert_eq "body.md expected.txt task.md" "$(ls "$CCX" | tr '\n' ' ' | sed 's/ $//')" "no temp file is left next to the output"
 out_hash="$(shasum <"$CCX/task.md")"
 cc "$CCID" --root "$CCR" --board-dir "$CCB" --out "$CCX/task.md"
@@ -2277,6 +2287,7 @@ dop_listed() { printf '%s\n' "$1" | sed -n 's/^PLAN card \([^ :]*\): launch .*/\
 # dop_step_done <board dir> <card id>: the card moves to done one status at a time.
 dop_step_done() {
   local s
+  # shellcheck disable=SC1010 # done is a status word, not the loop keyword
   for s in planning critique implementation testing done; do
     dop_board "$1" move "$2" "$s" >/dev/null
   done
@@ -2470,6 +2481,7 @@ while [ "$sp_iter" -lt 40 ]; do
     t_assert_eq task "$(dop_board "$SPB" show "$sp_id" | awk -F': *' '/^type:/ { print $2; exit }')" "step $sp_iter: $sp_id is a task card"
     sp_deps="$(dop_board "$SPB" show "$sp_id" | awk -F': *' '/^deps:/ { print $2; exit }' | tr ',' ' ')"
     for sp_dep in $sp_deps; do
+      # shellcheck disable=SC1010 # done is a status word, not the loop keyword
       t_assert_eq done "$(dop_status "$SPB" "$sp_dep")" "step $sp_iter: dep $sp_dep of $sp_id is done"
     done
   done

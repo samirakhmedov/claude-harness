@@ -2,9 +2,9 @@
 # harness-project: project-level decomposition tooling (deterministic gates for /harness:project).
 set -euo pipefail
 #
-#   harness-project lint --project-dir DIR [--max-cards N]   check plan/decomposition.json (read-only)
+#   harness-project lint --project-dir DIR [--max-cards N]   check plan/decomposition.json and its citations (read-only)
 #   harness-project coverage ...                              requirement coverage of the cards
-#   harness-project readiness ...                             readiness, critical path, lanes, estimates
+#   harness-project readiness ...                             direction gate, readiness, critical path, lanes, estimates
 #   harness-project materialize --project-dir DIR [--preview] [--prune-orphans]
 #                                                             create the board from the decomposition
 #   harness-project card-context ...                          assemble the task text of one card
@@ -510,10 +510,10 @@ def cmd_lint(args):
     data = load_decomp(project_dir)
     name = os.path.basename(os.path.abspath(project_dir))
     rows = render_findings(lint_findings(data, name, max_cards))
-    out = ["LINT %s %s %s" % row for row in rows]
-    out.append("lint: %d finding(s)" % len(rows))
+    out = ["LINT %s %s %s" % row for row in rows] or direction_citations(project_dir)
+    out.append("lint: %d finding(s)" % len(out))
     sys.stdout.write("\n".join(out) + "\n")
-    sys.exit(1 if rows else 0)
+    sys.exit(1 if len(out) > 1 else 0)
 
 
 def parse_options(args, names):
@@ -1219,6 +1219,48 @@ def readiness_actions(data, row_by_need, over_a_day):
     return actions
 
 
+# The direction calls sit in cmd_lint and cmd_readiness, not in lint_findings: decide and materialize run
+# that one too, and at decompose only draft pages exist. A failed call never reads as a clean result: a
+# DEFERRED line of the sibling is relayed with exit 1, and every other unexpected result exits 2.
+def direction_call(project_dir, command, *extra):
+    """Runs one harness-direction subcommand for the project; returns its non-empty stdout lines."""
+    project = os.path.abspath(project_dir)
+    tree = os.path.dirname(os.path.dirname(project))
+    rc, out, err = run_tool(os.path.join(BIN_DIR, "harness-direction"),
+                            [command, "--tree", tree, "--project-dir", project] + list(extra))
+    lines = [line for line in out.split("\n") if line]
+    if command == "applicable":
+        if rc == 0 and (extra or lines in (["yes"], ["no"])):
+            return lines
+    elif rc == 0 and not out:
+        return []
+    elif rc == 1 and lines and all(line.startswith(("cite ", "open-point ")) for line in lines):
+        return lines
+    if rc == 1 and out.startswith("DEFERRED ("):
+        sys.stdout.write(out)
+        sys.exit(1)
+    first = err.strip().split("\n")[0] if err.strip() else "no message"
+    die(2, "harness-direction %s gave no usable result, exit %d: %s" % (command, rc, CTRL_RE.sub("?", first)))
+
+
+def direction_citations(project_dir, *flags):
+    """LINT lines of cite-check on the decomposition; [] while the project has no direction."""
+    if direction_call(project_dir, "applicable") != ["yes"]:
+        return []
+    decomp = os.path.join(os.path.abspath(project_dir), "plan", "decomposition.json")
+    return ["LINT " + line for line in direction_call(project_dir, "cite-check", *flags, decomp)]
+
+
+def direction_commit_action(project_dir):
+    """The owner action that asks for a commit while an approved page is not in HEAD as it is, else []."""
+    if not direction_call(project_dir, "applicable", "--uncommitted"):
+        return []
+    pages = direction_call(project_dir, "applicable", "--pages-dir")
+    if len(pages) != 1:
+        die(2, "harness-direction applicable printed no single pages directory")
+    return ["OWNER-ACTION: commit the direction pages under %s" % CTRL_RE.sub("?", pages[0])]
+
+
 def cmd_readiness(args):
     project_dir = None
     caps_flag = None
@@ -1259,6 +1301,14 @@ def cmd_readiness(args):
     if not cover_ok:
         sys.stdout.write("\n".join(cover) + "\n")
         sys.exit(1)
+    # Drafts are listed whatever plain `applicable` says: with no approved page yet it prints `no`.
+    found = ["LINT draft-page %s" % subject_of(i, "?") for i in direction_call(project_dir, "applicable", "--drafts")]
+    found += direction_citations(project_dir, "--open-points")
+    action = direction_commit_action(project_dir)
+    if found:
+        out = found + action + ["lint: %d finding(s)" % len(found)]
+        sys.stdout.write("\n".join(out) + "\n")
+        sys.exit(1)
     state = read_access(access_path(project_dir))
     access_rows = state[0] if state is not None else []
     row_by_need = dict((r["need"], r) for r in access_rows)
@@ -1292,6 +1342,7 @@ def cmd_readiness(args):
     out.append("RECOMMEND max-usd=%d until=%s lanes=%d" % (max_usd, until if until is not None else "none", recommended))
     for k, text in enumerate(actions, 1):
         out.append("OWNER-ACTION %d: %s" % (k, text))
+    out.extend(action)
     out.append("SUMMARY ready=%d needs-answer=%d needs-access=%d" % (
         counts["READY"], counts["NEEDS-ANSWER"], counts["NEEDS-ACCESS"]))
     sys.stdout.write("\n".join(out) + "\n")
