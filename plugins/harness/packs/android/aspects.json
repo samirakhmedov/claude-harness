@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "aspects": [
+    {
+      "id": "devices",
+      "title": "Devices and form factors",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "form-factors", "title": "Supported device classes"},
+        {"id": "screens-and-orientation", "title": "Screen sizes, orientation and resizing"},
+        {"id": "hardware-features", "title": "Required hardware features"},
+        {"id": "test-devices", "title": "Emulators and devices the app is tested on"}
+      ],
+      "page_template": "---\naspect: devices\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Devices and form factors\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### form-factors\n- state: <state>\n- rule: <rule>\nSupported device classes.\n\n### screens-and-orientation\n- state: <state>\n- rule: <rule>\nScreen sizes, orientation and resizing.\n\n### hardware-features\n- state: <state>\n- rule: <rule>\nRequired hardware features.\n\n### test-devices\n- state: <state>\n- rule: <rule>\nEmulators and devices the app is tested on.\n\n## Rules\n\n### device-support\n- rule: A change works on each supported device class and screen size\n- check: rubric item\n",
+      "checks": [
+        {"check": "A change works on each supported device class and screen size", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    },
+    {
+      "id": "store-rules",
+      "title": "Store rules and distribution",
+      "level": "decide-and-report",
+      "decision_points": [
+        {"id": "distribution-channels", "title": "Where the app is distributed"},
+        {"id": "release-format", "title": "Format of the released package"},
+        {"id": "target-api-level", "title": "Target API level and when it is raised"},
+        {"id": "account-and-testing", "title": "Developer account and testing required before release"},
+        {"id": "developer-verification", "title": "Verification of the developer identity"},
+        {"id": "store-declarations", "title": "Store declarations and the privacy policy"}
+      ],
+      "page_template": "---\naspect: store-rules\nlevel: <level>\napproval: draft\nspecialist: <specialist>\ngoverns: <governs>\ndrafted_by: <drafted_by>\n---\n# Store rules and distribution\n\n## Direction\n\n### statement\n- source: <source>\n<statement>\n\n## Decision points\n\n### distribution-channels\n- state: <state>\n- rule: <rule>\nWhere the app is distributed.\n\n### release-format\n- state: <state>\n- rule: <rule>\nFormat of the released package.\n\n### target-api-level\n- state: <state>\n- rule: <rule>\nTarget API level and when it is raised.\n\n### account-and-testing\n- state: <state>\n- rule: <rule>\nDeveloper account and testing required before release.\n\n### developer-verification\n- state: <state>\n- rule: <rule>\nVerification of the developer identity.\n\n### store-declarations\n- state: <state>\n- rule: <rule>\nStore declarations and the privacy policy.\n\n## Rules\n\n### store-compliance\n- rule: A release meets the current store rules for the choices on the page\n- check: rubric item\n",
+      "checks": [
+        {"check": "A release meets the current store rules for the choices on the page", "enforcer": "rubric item"}
+      ],
+      "page_size_limit": 500
+    }
+  ],
+  "additions": [
+    {
+      "aspect": "architecture-and-stack",
+      "checks": [
+        {"check": "Android module and package imports follow the declared layers", "enforcer": null}
+      ]
+    },
+    {
+      "aspect": "security-and-privacy",
+      "decision_points": [
+        {"id": "permissions", "title": "Permissions the app requests and why"}
+      ]
+    },
+    {
+      "aspect": "build-release-and-operations",
+      "decision_points": [
+        {"id": "app-signing", "title": "How the app is signed and who holds the signing credentials"}
+      ]
+    }
+  ]
+}
