@@ -111,6 +111,16 @@ Option A: <label>
 
 In a page, options stand as plain body lines, never inside a fence.
 
+### When may a choice get a spike?
+
+- A choice that research cannot separate may get one time-boxed spike.
+- The cap is 75 minutes and 8 USD per spike, whichever is reached first.
+- At the cap the spike stops, and the choice goes to the owner with what is known.
+- A spike is a scratch branch that is never merged.
+- A spike produces evidence only and takes no choice.
+- The owner takes the choice, also when the spike ends before the cap.
+- The spike and its cost are named in the evidence of the option.
+
 ### How does a candidate stay neutral?
 
 No option is marked or ordered by merit.
