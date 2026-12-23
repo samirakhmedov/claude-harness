@@ -1,8 +1,8 @@
 # shellcheck shell=bash
-# Context module of harness-direction: the proof rule of an owner answer and the selection of the pages that
-# govern paths. Writes no file and calls no network or model. Sourced by bin/harness-direction and by other
-# direction modules; never executed. Sourcing only defines functions. Bash 3.2 compatible, Python 3.11 standard
-# library only. Only the subcommand cite-check is not built yet and will live here.
+# Context module of harness-direction: the proof rule of an owner answer, the selection of the pages that govern
+# paths and the citation check of cards and plan parts. Writes no file and calls no network or model. Sourced by
+# bin/harness-direction and by other direction modules; never executed. Sourcing only defines functions. Bash 3.2
+# compatible, Python 3.11 standard library only.
 #
 # Functions:
 #   direction_context_py
@@ -18,16 +18,32 @@
 #       need not exist. An empty or absent fifth argument means no claim.
 #       stdout on a proof: one JSON line with the keys label and question. Not proved: no output at all.
 #   direction_context <original arguments>
-#       the module entry; serves context. Any other subcommand returns 1 and writes nothing.
+#       the module entry; serves context and cite-check. Any other subcommand returns 1 and writes nothing.
+#   direction_context_resolve <original arguments>
+#       reads the arguments of context or cite-check and resolves them into the caller's locals tree, project,
+#       pages, approved, task_dir and open_points and the caller's array operands. Returns 0 or 2; it exits 1 with
+#       the DEFERRED line when jq is needed and absent. Needs the lookup functions of bin/harness-direction.
 #   direction_context_select context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
 #       prints the approved pages whose governs overlap a path (the path ** selects every approved page), without
 #       superseded entries; an open point with proof reads "- answered: <label> (question <id>)". Draft pages are
 #       not read. Needs the lookup functions of bin/harness-direction.
+#   direction_context_cite cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
+#       checks the <aspect-id>#<entry-id> citations of plan parts and of decomposition files (a name ending in
+#       .json); files resolve against the current directory. A plan part is checked on the paths of its
+#       "## Files touched" list, each card on its areas. --open-points also reports the cited open ask points of
+#       cards. Findings are sorted stdout lines, <subject> being the card id or the file argument:
+#         cite <subject> <aspect-id>: no live entry of this governing page is cited
+#         cite <subject> <aspect-id>#<entry-id>: cited entry does not exist
+#         cite <subject> <aspect-id>#<entry-id>: cited entry is superseded
+#         open-point <subject> <aspect-id>#<entry-id>: open ask point with no open decision in deps and no archived question
+#       Needs the lookup functions of bin/harness-direction.
 #
 # Exit codes of direction_context_proof: 0 proved, 1 not proved, 2 usage or refused or unreadable input.
 # Exit codes of context: 0 printed or nothing selected, 1 jq needed and absent (DEFERRED line), 2 usage, refused or
 # unreadable input, or an approved page that does not parse.
-# Exit code of direction_context for a subcommand that is not built: 1.
+# Exit codes of cite-check: 0 clean and silent, 1 findings on stdout or jq needed and absent (DEFERRED line),
+# 2 usage, refused or unreadable input, with empty stdout.
+# Exit code of direction_context for any other subcommand: 1.
 # A refusal of this module is one stderr line "harness-direction: context: <fixed message>"; the lookup functions
 # report their own.
 # Environment: HARNESS_DIRECTION_SELF_ROOT (plugin root, required).
@@ -241,10 +257,10 @@ PYEOF
   return 2
 }
 
-# direction_context_select context <args...>: see the header. A plain call, so errexit is on in this body.
-direction_context_select() {
-  local orig tree="" task="" project_arg="" kind dir rc project pages scan rest line approved="" task_dir="" py=""
-  local -a paths=()
+# direction_context_resolve <original arguments>: see the header. Callers use it inside `||`, where `set -e` is
+# off, so every command that can fail is checked here.
+direction_context_resolve() {
+  local orig task="" project_arg="" kind dir rc scan rest line
   orig=("$@")
   shift
   while [ $# -gt 0 ]; do
@@ -279,12 +295,28 @@ direction_context_select() {
         esac
         shift 2
         ;;
+      --open-points)
+        if [ "${orig[0]}" != cite-check ]; then
+          echo "harness-direction: context: unknown option" >&2
+          return 2
+        fi
+        if [ -n "$open_points" ]; then
+          echo "harness-direction: context: repeated option: $1" >&2
+          return 2
+        fi
+        open_points=yes
+        shift
+        ;;
       -*)
         echo "harness-direction: context: unknown option" >&2
         return 2
         ;;
       *)
-        paths[${#paths[@]}]="$1"
+        if [ "${orig[0]}" = cite-check ] && [ -z "$1" ]; then
+          echo "harness-direction: context: a file argument is empty" >&2
+          return 2
+        fi
+        operands[${#operands[@]}]="$1"
         shift
         ;;
     esac
@@ -303,8 +335,12 @@ direction_context_select() {
     echo "harness-direction: context: exactly one of --task-dir and --project-dir is required" >&2
     return 2
   fi
-  if [ "${#paths[@]}" -eq 0 ]; then
-    echo "harness-direction: context: at least one path is required" >&2
+  if [ "${#operands[@]}" -eq 0 ]; then
+    if [ "${orig[0]}" = cite-check ]; then
+      echo "harness-direction: context: at least one file is required" >&2
+    else
+      echo "harness-direction: context: at least one path is required" >&2
+    fi
     return 2
   fi
 
@@ -335,6 +371,13 @@ direction_context_select() {
   if [ "$kind" = --task-dir ]; then
     task_dir="$(direction_tree_path "$dir")" || return 2
   fi
+}
+
+# direction_context_select context <args...>: see the header. A plain call, so errexit is on in this body.
+direction_context_select() {
+  local tree="" project="" pages="" approved="" task_dir="" open_points="" rc=0 py=""
+  local -a operands=()
+  direction_context_resolve "$@" || return $?
 
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
@@ -400,7 +443,7 @@ except BaseException as exc:
 PYEOF
   rc=0
   retro_py "$(direction_page_py)"$'\n'"$(direction_context_py)"$'\n'"$py" "$HARNESS_DIRECTION_SELF_ROOT" "$tree" \
-    "$pages" "$task_dir" "$project" "${approved%$'\n'}" ${paths[@]+"${paths[@]}"} || rc=$?
+    "$pages" "$task_dir" "$project" "${approved%$'\n'}" ${operands[@]+"${operands[@]}"} || rc=$?
   case "$rc" in
     0 | 2) return "$rc" ;;
   esac
@@ -408,9 +451,299 @@ PYEOF
   return 2
 }
 
+# direction_context_cite cite-check <args...>: see the header. A plain call, so errexit is on in this body.
+direction_context_cite() {
+  local tree="" project="" pages="" approved="" task_dir="" open_points="" aspects="" rc=0 py=""
+  local -a operands=()
+  direction_context_resolve "$@" || return $?
+
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-page.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
+  aspects="$(direction_aspects_load "$tree")" || return 2
+  IFS= read -r -d '' py <<'PYEOF' || true
+CITE = re.compile(r"(?<![A-Za-z0-9_./#{$-])([a-z][a-z0-9-]*)#([a-z][a-z0-9-]*)(?![A-Za-z0-9_-])")
+CITE_SECTION = re.compile(r"## Files [Tt]ouched[ \t]*")
+CITE_BULLET = re.compile(r"[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+(.*)")
+CITE_NONE = re.compile(r"(?i)none(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])")
+CITE_TICKS = re.compile(r"`+")
+
+
+def cite_aspects(tree, pages):
+    """The ids that make a token a#b a citation: the aspect data on stdin and the page files of the tree."""
+    document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    known = set(aspect["id"] for aspect in document["aspects"])
+    try:
+        names = os.listdir(os.path.join(tree, pages))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        stem = name[:-len(".md")]
+        if name.endswith(".md") and PAGE_ID.fullmatch(stem):
+            known.add(stem)
+    return known
+
+
+def cite_input(path):
+    """(name for messages, text) of one input file."""
+    name = page_shown(path)
+    data = page_read(path, "the input file %s" % name)
+    try:
+        return name, data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PageInputError("%s is not UTF-8 text" % name)
+
+
+def cite_strings(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def cite_cards(text, name, norm):
+    """One check per card of a decomposition file: (id, areas, text, titles of the open decisions in its deps)."""
+    ok, plan = page_decode(text)
+    if not ok or not isinstance(plan, dict):
+        raise PageInputError("%s is not one JSON object with unique keys" % name)
+    cards = plan.get("cards")
+    decisions = plan.get("decisions")
+    if not isinstance(cards, list) or not isinstance(decisions, list):
+        raise PageInputError("%s: cards and decisions must be arrays" % name)
+    for index, decision in enumerate(decisions):
+        if not isinstance(decision, dict) or not all(
+            isinstance(decision.get(key), str) for key in ("id", "title", "status")
+        ):
+            raise PageInputError("%s: decisions[%d] needs string id, title and status" % (name, index))
+
+    checks = []
+    for index, card in enumerate(cards):
+        if not (
+            isinstance(card, dict)
+            and isinstance(card.get("id"), str)
+            and card["id"]
+            and isinstance(card.get("goal"), str)
+            and all(cite_strings(card.get(key)) for key in ("areas", "acceptance", "deps"))
+        ):
+            raise PageInputError(
+                "%s: cards[%d] needs a non-empty id, a string goal and string arrays areas, acceptance and deps"
+                % (name, index))
+        for area in card["areas"]:
+            if area.startswith("/") or ".." in area.split("/") or not norm(area):
+                raise PageInputError(
+                    "%s: cards[%d]: an area must be relative to the tree, not empty and without a .. segment"
+                    % (name, index))
+        titles = [item["title"] for item in decisions if item["status"] == "open" and item["id"] in card["deps"]]
+        checks.append((card["id"], card["areas"], "\n".join([card["goal"]] + card["acceptance"]), titles))
+    return checks
+
+
+def cite_tokens(text):
+    """The path tokens of one bullet: its backtick spans outside parentheses, else its first word. None when a
+    backtick run or a parenthesis stays open, because either one could hide a path."""
+    spans = []
+    depth = 0
+    index = 0
+    while index < len(text):
+        opening = CITE_TICKS.match(text, index)
+        if opening:
+            size = len(opening.group())
+            later = CITE_TICKS.finditer(text, opening.end())
+            closing = next((run for run in later if len(run.group()) == size), None)
+            if closing is None:
+                return None
+            if depth == 0:
+                spans.append(text[opening.end():closing.start()])
+            index = closing.end()
+            continue
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")" and depth:
+            depth -= 1
+        index += 1
+    if depth:
+        return None
+    if spans:
+        return spans
+    words = text.split()
+    first = words[0].rstrip(",:;") if words else ""
+    return [first] if "/" in first or "." in first else []
+
+
+def cite_listed(text, name):
+    """The path tokens of the Files touched sections of a plan part, as written."""
+    tokens = []
+    fence = None
+    inside = False
+    found = False
+    for line in page_lines(text):
+        if fence is not None:
+            match = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= fence[1]:
+                fence = None
+            continue
+        opening = PAGE_FENCE.match(line)
+        if opening:
+            fence = (opening.group(1)[0], len(opening.group(1)))
+            continue
+        if CITE_SECTION.fullmatch(line):
+            inside = found = True
+            continue
+        if line.startswith(("# ", "## ")):
+            inside = False
+            continue
+        bullet = CITE_BULLET.fullmatch(line) if inside else None
+        if bullet is None or CITE_NONE.match(bullet.group(1)):
+            continue
+        spans = cite_tokens(bullet.group(1))
+        if spans is None:
+            raise PageInputError("an unclosed backtick run or parenthesis in a Files touched bullet of %s" % name)
+        tokens.extend(spans)
+    if fence is not None:
+        raise PageInputError("an unclosed code fence in %s" % name)
+    if not found:
+        raise PageInputError("no Files touched section in %s" % name)
+    return tokens
+
+
+def cite_paths(text, name, known, tree, skipped, norm):
+    """The paths of a plan part relative to the tree. skipped holds the task and project directories."""
+    paths = []
+    for token in cite_listed(text, name):
+        token = token.strip()
+        citation = CITE.fullmatch(token)
+        if re.search(r"\s", token) or (citation and citation.group(1) in known):
+            continue
+        for prefix in ("$WORKTREE/", "${WORKTREE}/", "$PROJECT_ROOT/", "${PROJECT_ROOT}/", tree + "/"):
+            if token.startswith(prefix):
+                token = token[len(prefix):]
+                break
+        if token.startswith(("$", "<")) or not norm(token):
+            continue
+        if any(token == folder or token.startswith(folder + "/") for folder in skipped):
+            continue
+        if token.startswith("/") or ".." in token.split("/"):
+            raise PageInputError("a path of %s is absolute or has a .. segment" % name)
+        paths.append(token)
+    return paths
+
+
+def cite_page(cache, tree, pages, aspect):
+    """(page, entries) of the page of an aspect whatever its approval, None when there is no page."""
+    if aspect not in cache:
+        path = os.path.join(tree, pages, aspect + ".md")
+        cache[aspect] = None
+        if proof_exists(path, "a cited page"):
+            page, entries, problems, _ = page_parse(page_read(path, "a cited page"))
+            if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems):
+                raise PageInputError("a cited page does not parse")
+            cache[aspect] = (page, entries)
+    return cache[aspect]
+
+
+def cite_subject(value):
+    """The subject word of a finding line: the form of subject_of in harness-project, never truncated."""
+    if page_has_secret(value):
+        return "<subject>"
+    return re.sub(r"\s", "_", PAGE_CONTROL.sub("?", value))
+
+
+def cite_id(value):
+    return "<id>" if page_has_secret(value) else value
+
+
+def cite_asks(page, entry):
+    if entry["state"] != "open":
+        return False
+    return effective_level({"level": page["level"]}, {}, entry["level"], page["level"]) == "ask"
+
+
+def main(args):
+    root, tree, pages, task_dir, project_dir, approved, open_points = args[:7]
+    known = cite_aspects(tree, pages)
+    overlap, norm = select_rule(root)
+    skipped = [folder for folder in (task_dir, project_dir) if folder]
+
+    # Every input is read before the first check: one bad file refuses the whole call.
+    checks = []
+    for path in args[7:]:
+        name, text = cite_input(path)
+        if path.endswith(".json"):
+            checks.extend(cite_cards(text, name, norm))
+        else:
+            checks.append((path, cite_paths(text, name, known, tree, skipped, norm), text, None))
+
+    cache = {}
+    found = set()
+    for subject, paths, text, titles in checks:
+        shown = cite_subject(subject)
+        live = set()
+        for match in CITE.finditer(text):
+            aspect, ident = match.groups()
+            if aspect not in known:
+                continue
+            point = "%s#%s" % (aspect, ident)
+            loaded = cite_page(cache, tree, pages, aspect)
+            entries = [entry for entry in loaded[1] if entry["id"] == ident] if loaded else []
+            if not entries:
+                found.add("cite %s %s: cited entry does not exist" % (shown, cite_id(point)))
+                continue
+            if any(entry["superseded"] is not None for entry in entries):
+                found.add("cite %s %s: cited entry is superseded" % (shown, cite_id(point)))
+                continue
+            live.add(aspect)
+            # Only a card has deps, so titles is None for a plan part.
+            if not open_points or titles is None or not any(cite_asks(loaded[0], entry) for entry in entries):
+                continue
+            if any(title.startswith(point + ":") for title in titles):
+                continue
+            if project_dir and proof_deciding(project_dir, point) is not None:
+                continue
+            found.add("open-point %s %s: open ask point with no open decision in deps and no archived question"
+                      % (shown, cite_id(point)))
+        for rel, _, _ in select_pages(tree, approved.split("\n") if approved else [], paths, overlap, norm):
+            aspect = os.path.basename(rel)[:-len(".md")]
+            if aspect not in live:
+                found.add("cite %s %s: no live entry of this governing page is cited" % (shown, cite_id(aspect)))
+
+    if not found:
+        return 0
+    # One write at the end: a refusal leaves stdout empty. Bytes, because of the C locale.
+    sys.stdout.buffer.write("".join(line + "\n" for line in sorted(found)).encode("utf-8", "surrogateescape"))
+    sys.stdout.buffer.flush()
+    return 1
+
+
+# Python exits 1 on a traceback, which would read as a finding.
+try:
+    sys.exit(main(sys.argv[1:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: context: %s\n" % exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: context: cannot read an input or write the result\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: context: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  rc=0
+  retro_py "$(direction_page_py)"$'\n'"$(direction_context_py)"$'\n'"$(direction_aspects_py)"$'\n'"$py" \
+    "$HARNESS_DIRECTION_SELF_ROOT" "$tree" "$pages" "$task_dir" "$project" "${approved%$'\n'}" "$open_points" \
+    ${operands[@]+"${operands[@]}"} <<<"$aspects" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: context: the citation check failed with status $rc" >&2
+  return 2
+}
+
 direction_context() {
   case "${1:-}" in
     context) direction_context_select "$@" ;;
+    cite-check) direction_context_cite "$@" ;;
     *)
       printf 'harness-direction: context: %s is not built yet\n' "${1:-}" >&2
       return 1
