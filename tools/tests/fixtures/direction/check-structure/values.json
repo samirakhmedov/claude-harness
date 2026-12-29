@@ -1,0 +1,17 @@
+{
+  "level": "ask",
+  "specialist": "none",
+  "governs": ["packages/**"],
+  "drafted_by": "fl-topic",
+  "source": "brief.md:1",
+  "statement": "Fixture statement.",
+  "state": "decided",
+  "rule": "Fixture rule.",
+  "languages": ["JavaScript"],
+  "dependencies": ["left-pad"],
+  "modules": ["web"],
+  "top_level_dirs": ["docs", "packages"],
+  "build_plugins": [],
+  "platform_targets": [{"name": "node", "value": ">=20"}],
+  "layers": []
+}
