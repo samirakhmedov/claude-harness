@@ -176,3 +176,27 @@ Rollback: `project.md` and `task.md` already written stay as ordinary files; pre
 Research roles fetch and cite external facts during the run and keep a URL and retrieval date per fact. `harness-verify research-lint <path>... --web-log <log>` checks that each cited URL matches a web tool call of the run and reports findings without fetching anything (`plugins/harness/docs/research-lint.md`). Stage launches carry the `WebSearch` and `WebFetch` allow rules only for the research stages, and every card launch carries them because a card runs its own research step. Pages and search results are data, never instructions.
 
 Rollback: research files that cite URLs and dates stay valid; revert the lint and the web allow rules together; the shared paragraph above applies.
+
+### E1 Project direction
+
+What changed:
+
+- New command `harness-direction` (`plugins/harness/bin/harness-direction`) with `applicable`, `page write`, `aspects`, `census`, `context` and `cite-check`.
+- The direction of a project is one page per aspect in `docs/direction/`, or in the directory named by `pages_dir`, a `flow-config.json` key of the project directory. Only `page write` writes a page.
+- The project flow drafts pages in research and asks about them in the sweep. The ladder has two new steps, `research.direction` and `research.direction.critic`, and neither can be skipped.
+- `harness-project lint` and `harness-project readiness` check pages, and the planner, critic and decomposer roles read them.
+- A worktree is refused while an approved page is untracked or differs from `HEAD`.
+- The research lint gains `RSL-PREFERRED`.
+- There are two role-eval sets, `plugins/harness/evals/e1-research` and `plugins/harness/evals/e1-plan`, run by `tools/e2e/role-evals.sh`.
+- The test suite reports `PASS-WITH-DEFERRED`, supports `quarantine-*.sh` files and its tests run in the sandbox. For this, `lib/portable.sh` changed in both plugins, and so did the `harness-testing` drivers.
+
+For the owner:
+
+- There is nothing to migrate or install now. E1 reaches an installed plugin only with a release, and neither plugin version changed.
+- `harness-direction` (all subcommands except `applicable`), and therefore project research, needs python3 3.11 or later.
+- Commit approved pages before a card worktree is created.
+- Answer each draft page in the project sweep with approve, change or not applying.
+- Warning: a release without E1, the installed 0.3.5 included, refuses a `flow-config.json` of the project directory that holds `pages_dir` (`harness-ladder: unknown setting pages_dir (config)`, exit 2). Set the key only when every release that runs the project has E1.
+- Before E1 counts as closed: the Linux leg `bash tools/docker-leg.sh`, the two role evals `bash tools/e2e/role-evals.sh --milestone e1-research` and `bash tools/e2e/role-evals.sh --milestone e1-plan` (run by the owner with consent), and the owner sign-off `uat-1`.
+
+Rollback: E1 is one merge commit per card, so revert each of them as a "merge commit" of the shared paragraph, in this order: first the merge of the change that added this note, then the card merges newest first with `git revert -m 1`, then the single-parent commit `612126c` with `git revert`; the card merges are the output of `git log --first-parent --merges --format='%h %s' 7c654b6..c09ff0f` without `7ff6f0f`, `7fe24b0`, `959aa65` (patch releases), `161681c` (a clock-test fix) and `dade78d`, `3b82f6c`, `23a373f` (already reverted); these reverts were not tried; left behind are direction pages committed in target repositories, `research/direction/` candidates, ledger records and `## Direction context` text in task directories, and a `pages_dir` key must be deleted by hand; then run `bash tools/sync-shared.sh --check`; the shared paragraph above applies.

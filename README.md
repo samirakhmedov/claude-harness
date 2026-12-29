@@ -138,6 +138,23 @@ The runner never runs the accept step. The results file it writes is read by the
 
 Owner steps for the first real pass: run `harness-retro` from the main working tree of the repository, outside the card loop (this is your procedure, no code enforces it), read the first report, pick the 5 replay tasks from it and record the five ids in the project answers, then run `tools/e2e/retro-replay.sh` live with `execution/live-budget.json` present in `$TASK_DIR`.
 
+## Project direction: harness-direction
+
+`plugins/harness/bin/harness-direction` handles the direction pages of a project, one page per aspect (architecture, testing and so on) in `docs/direction/`, or in the directory named by the key `pages_dir` in the `flow-config.json` of the project directory; only `page write` writes pages.
+
+| Subcommand | What it does |
+|---|---|
+| `harness-direction applicable --tree DIR (--task-dir DIR \| --project-dir DIR) [--drafts \| --uncommitted \| --pages-dir]` | prints `yes` or `no`, whether the tree has a direction (an approved page, now or at the merge base); a flag instead lists draft pages, uncommitted approved pages or the pages directory; needs bash, jq and git, no python3 |
+| `harness-direction page write --tree DIR [--task-dir DIR \| --project-dir DIR] <candidate>...` | lints every candidate and writes the pages; any finding leaves every page unchanged; silent on success |
+| `harness-direction aspects` | prints the merged core and pack aspect data as JSON |
+| `harness-direction census --tree DIR` | prints one JSON object describing the tracked files and manifests of a git checkout; runs no build tool and makes no network request |
+| `harness-direction context --tree DIR (--task-dir DIR \| --project-dir DIR) <path>...` | prints the approved pages that govern the paths (`**` selects all), without superseded entries |
+| `harness-direction cite-check --tree DIR (--task-dir DIR \| --project-dir DIR) [--open-points] <file>...` | checks the `<aspect-id>#<entry-id>` citations of plan parts and decomposition files; findings are `cite` and `open-point` lines and the exit code is 1 |
+
+Every subcommand except `applicable` needs python3 3.11 or later: an older one exits 2, and an absent one prints a DEFERRED line and exits 1. Exit codes are 0 for clean, 1 for findings or refusal, and 2 for usage or missing input.
+
+The usage text lists further subcommands that are not built yet; they exit 1.
+
 ## Testing plugin: pool and drivers
 
 The pool hands out devices through drivers and knows nothing about any platform. Bundled drivers:
