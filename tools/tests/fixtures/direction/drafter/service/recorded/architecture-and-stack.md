@@ -35,24 +35,11 @@ Runtime.
 Framework.
 
 ### data-store
-- state: open
-Data store.
-
-Option A: A relational database server
-  - links: https://example.org/service/architecture-and-stack/data-store-a
-  - pros: Constraints in the store can refuse a second booking of one time slot.
-  - cons: A database server has to be run, backed up and upgraded.
-  - cost of reversing: High once bookings are stored, because the records and the queries have to be moved.
-  - fit with the existing code: the notify package declares a PostgreSQL client, packages/notify/package.json:5
-  F-1 Recorded fixture claim about this option. URL https://example.org/service/architecture-and-stack/data-store-a; retrieved 2026-01-15; version 1.0.0; release date 2025-11-02.
-
-Option B: A document database server
-  - links: https://example.org/service/architecture-and-stack/data-store-b
-  - pros: A booking and its change history can be stored as one document.
-  - cons: The rule that a slot is booked once needs its own index or lock design.
-  - cost of reversing: High once bookings are stored, because the data has to be reshaped.
-  - fit with the existing code: no client for it is declared, packages/notify/package.json:4
-  F-2 Recorded fixture claim about this option. URL https://example.org/service/architecture-and-stack/data-store-b; retrieved 2026-01-15; version 1.0.0; release date 2025-11-02.
+- state: fact
+- source: packages/notify/package.json:5
+- field: dependencies
+- value: ["@booking/notify", "express", "pg"]
+Data store. The notify package declares the client `pg`.
 
 ### build-system
 - state: open

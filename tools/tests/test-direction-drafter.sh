@@ -91,6 +91,11 @@ T2 | What the census found is `state: fact` with its census field and value, nev
 T3 | A choice that spends money, adds an external service or contradicts a direction statement is `open` at every level.
 T4 | For an `ask` aspect the drafter takes no choice.
 T5 | Where the default level of an aspect does not fit, propose another level with its reason.
+T6 | A point whose choice the census or a manifest already shows records what the code uses, names its evidence in `- source: <file>:<line>`, holds no option and is not `open`; recording it takes no choice.
+T7 | A point stays `open` when the brief asks to change the choice the code makes, with `source:` naming that line of the brief and at least two options; this wins over the rules for a settled point, for what the census found and for a value that the brief states, also when the brief names the replacement.
+T8 | A point stays `open` when the code does not settle it, or settles it only in part.
+T9 | `data-store` takes `dependencies` as its `fact` when a dependency is a data store or its client, and `build-system` takes `build_plugins` as its `fact` when a build plugin names the build; the value is the whole census list, and the entry text names the member that settles the point.
+T10 | A point that a manifest shows and no census field holds is `state: inferred` with `source: <file>:<line>`, and so is `layers` when the modules of the code already form layers.
 V1 | Write every value a check compares as `- field:` and `- value:` lines; a value in prose only is not a value.
 N1 | Every item of `decision_points` and `checks` gets an entry, also one that a pack adds.
 O1 | Each open point of an `ask` aspect has at least two real options.
@@ -129,7 +134,7 @@ while IFS= read -r row; do
   t_assert_exit 0 test -s "$io/planted-topic.md"
   t_assert_exit 1 has_literal "$how" "$literal" "$io/planted-topic.md"
 done <"$io/literals"
-t_assert_eq 44 "$rows" "literal rows read"
+t_assert_eq 49 "$rows" "literal rows read"
 
 # ---- topic wording -----------------------------------------------------------------------------------------
 
@@ -406,10 +411,10 @@ for entry in facts:
 PY
 }
 
-# fact_values <page> <field>: the sorted values of the fact entries of a string field, on one line.
+# fact_values <page> <entry id> <field>: the sorted values of that fact entry of a string field, on one line.
 fact_values() {
   direction_page_parse "$1" |
-    jq -r --arg f "$2" '.entries[] | select(.state == "fact" and .field == $f) | .value[]' |
+    jq -r --arg i "$2" --arg f "$3" '.entries[] | select(.state == "fact" and .field == $f and .id == $i) | .value[]' |
     LC_ALL=C sort | tr '\n' ' '
 }
 
@@ -435,12 +440,14 @@ for edit in 's/^\(- value: \["@booking\/notify", "express"\), "pg"\]$/\1]/' \
   t_assert_exit 1 assert_stack "$stack_plant" "$io/service/census.json"
 done
 
-t_assert_eq "@booking/notify express pg " "$(fact_values "$service_stack" dependencies)" "service dependencies"
-t_assert_eq "@booking/api @booking/notify " "$(fact_values "$service_stack" modules)" "service modules"
-t_assert_eq "JavaScript " "$(fact_values "$service_stack" languages)" "service languages"
-t_assert_eq "androidx.room:room-runtime " "$(fact_values "$mobile_stack" dependencies)" "mobile dependencies"
-t_assert_eq ":app :core-storage " "$(fact_values "$mobile_stack" modules)" "mobile modules"
-t_assert_eq "Kotlin " "$(fact_values "$mobile_stack" languages)" "mobile languages"
+t_assert_eq "@booking/notify express pg " "$(fact_values "$service_stack" dependencies dependencies)" \
+  "service dependencies"
+t_assert_eq "@booking/api @booking/notify " "$(fact_values "$service_stack" modules modules)" "service modules"
+t_assert_eq "JavaScript " "$(fact_values "$service_stack" language languages)" "service languages"
+t_assert_eq "androidx.room:room-runtime " "$(fact_values "$mobile_stack" dependencies dependencies)" \
+  "mobile dependencies"
+t_assert_eq ":app :core-storage " "$(fact_values "$mobile_stack" modules modules)" "mobile modules"
+t_assert_eq "Kotlin " "$(fact_values "$mobile_stack" language languages)" "mobile languages"
 
 # ---- research lint -----------------------------------------------------------------------------------------
 
