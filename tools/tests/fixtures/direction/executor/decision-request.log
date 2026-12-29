@@ -1,0 +1,3 @@
+Part 02-store - FAIL - blocked-decision architecture-and-stack#data-store - Architecture and stack: which data store the service uses; blocks: the storage module; options: Use SQLite [unverified] / Use plain files [grep -c sqlite app/store.py: 0]
+option: Use SQLite||One file holds the data|A schema change needs a migration|unverified
+option: Use plain files||No new dependency|No transactions|command output: grep -c sqlite app/store.py | 0
