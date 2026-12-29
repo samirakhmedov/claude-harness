@@ -62,6 +62,18 @@ set -euo pipefail
 #   direction_head_value <key>   (text on stdin)
 #       prints the front matter value of the key, an empty line when the head has no such key; returns 0,
 #       or 1 when the text has no head.
+#   direction_has_git <tree>
+#       prints the nearest directory, the tree or above it, that has a .git entry; returns 0, or 1 when none has one.
+#   direction_scan_pages <tree> <pages dir>
+#       prints "approved <path>" or "draft <path>" per page of the tree; returns 0 or 2.
+#   direction_has_commit <tree> <repo>   (repo: what direction_has_git printed; the caller has tested h_have git)
+#       prints nothing; returns 0 when HEAD names a commit, 1 on an unborn branch, 2 when git failed or cannot
+#       be trusted.
+#   direction_base_revision <tree> <task dir or empty>
+#       prints HEAD for a task in place, else the merge base sha, else nothing (no main branch or no common
+#       ancestor); returns 0, 1 or 2.
+#   direction_base_approved <tree> <pages dir> <revision>
+#       prints the file name of each approved page at the revision, one per line; returns 0 or 2.
 
 export LC_ALL=C TZ=UTC
 
@@ -397,7 +409,8 @@ direction_scan_pages() {
   done
 }
 
-# direction_md_blobs: from `git ls-tree -z` records, one line per page: the blob sha, `link` or `secret`.
+# direction_md_blobs: from `git ls-tree -z` records, one line per page: "<sha> <file name>", `link` or `secret`.
+# A newline in a name becomes `?`, so that a name never makes a marker line.
 # It reads to the end, so that git cannot die of SIGPIPE.
 direction_md_blobs() {
   local record meta name
@@ -415,7 +428,8 @@ direction_md_blobs() {
         if direction_secret_path "$name"; then
           echo secret
         else
-          printf '%s\n' "${meta##* }"
+          name="${name//$'\n'/?}"
+          printf '%s %s\n' "${meta##* }" "$name"
         fi
         ;;
       120000) echo link ;;
@@ -424,9 +438,9 @@ direction_md_blobs() {
   return 0
 }
 
-# direction_base_approved <tree> <pages dir> <revision>: `yes` when a page at the revision is approved.
+# direction_base_approved <tree> <pages dir> <revision>: the file name of each approved page at the revision.
 direction_base_approved() {
-  local tree="$1" pages="$2" rev="$3" list rest sha text value found=""
+  local tree="$1" pages="$2" rev="$3" list rest line sha name text value found=""
   if ! list="$(git -C "$tree" ls-tree -z "$rev" -- "./$pages/" | direction_md_blobs)"; then
     echo "harness-direction: git failed in $tree" >&2
     return 2
@@ -443,17 +457,19 @@ direction_base_approved() {
   esac
   rest="$list"
   while [ -n "$rest" ]; do
-    sha="${rest%%$'\n'*}"
-    rest="${rest#"$sha"}"
+    line="${rest%%$'\n'*}"
+    rest="${rest#"$line"}"
     rest="${rest#$'\n'}"
+    sha="${line%% *}"
+    name="${line#* }"
     if ! text="$(git -C "$tree" cat-file blob "$sha")" ||
       ! value="$({ direction_head_value approval || [ $? -eq 1 ]; } <<<"$text")"; then
       echo "harness-direction: git failed in $tree" >&2
       return 2
     fi
-    [ "$value" != approved ] || found=yes
+    [ "$value" != approved ] || found="$found$name"$'\n'
   done
-  [ -z "$found" ] || printf '%s\n' "$found"
+  printf '%s' "$found"
 }
 
 # direction_ref_damaged <tree> <ref>: asked when git reports the ref as missing; 0 when that cannot be trusted
@@ -469,10 +485,70 @@ direction_ref_damaged() {
   [ -f "$file" ] || [ -L "$file" ] || direction_unreachable "${file%/*}"
 }
 
+# direction_has_commit <tree> <repo>: 0 when HEAD names a commit, 1 on an unborn branch, 2 when git cannot be
+# trusted. A caller may turn errexit off with `||`, so every command is checked here.
+direction_has_commit() {
+  local tree="$1" repo="$2" top ref rc=0
+  # git passes over a .git it cannot use and answers from an enclosing repository, which may hold no page.
+  if top="$(git -C "$tree" rev-parse --show-toplevel)" && [ "$top" -ef "$repo" ]; then
+    git -C "$tree" rev-parse --verify -q HEAD >/dev/null || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    # Exit 1 means "no commit" only for an unborn branch; a damaged or unreadable ref gives it too.
+    if [ "$rc" -eq 1 ] && ref="$(git -C "$tree" symbolic-ref -q HEAD)" && ! direction_ref_damaged "$tree" "$ref"; then
+      return 1
+    fi
+  fi
+  echo "harness-direction: git failed in $tree" >&2
+  return 2
+}
+
+# direction_base_revision <tree> <task dir or empty>: the revision the branch started from, or nothing.
+# It runs inside $( ), so every failure is a return code.
+direction_base_revision() {
+  local tree="$1" task="${2:-}" task_path isolation branch main="" base rc
+  if [ -n "$task" ]; then
+    task_path="$(direction_tree_path "$task")" || return 2
+    if direction_present "$task_path/state.json"; then
+      rc=0
+      direction_object_file "$task_path/state.json" || rc=$?
+      [ "$rc" -eq 0 ] || return "$rc"
+      isolation="$(jq -r 'if .isolation == "in-place" then "in-place" else "other" end' "$task_path/state.json")" ||
+        return 2
+      if [ "$isolation" = in-place ]; then
+        echo HEAD
+        return 0
+      fi
+    fi
+  fi
+  # The choice of harness-merge, which cannot be sourced.
+  for branch in "${HARNESS_MAIN_BRANCH:-}" main master; do
+    [ -n "$branch" ] || continue
+    rc=0
+    git -C "$tree" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      main="$branch"
+      break
+    fi
+    if [ "$rc" -ne 1 ] || direction_ref_damaged "$tree" "refs/heads/$branch"; then
+      echo "harness-direction: git failed in $tree" >&2
+      return 2
+    fi
+  done
+  [ -n "$main" ] || return 0
+  rc=0
+  base="$(git -C "$tree" merge-base HEAD "refs/heads/$main")" || rc=$?
+  [ "$rc" -ne 1 ] || return 0
+  if [ "$rc" -ne 0 ]; then
+    echo "harness-direction: git failed in $tree" >&2
+    return 2
+  fi
+  printf '%s\n' "$base"
+}
+
 # direction_applicable applicable <args...>: see the header. A plain call, so errexit is on in this body.
 direction_applicable() {
   local orig tree="" task="" project_arg="" flag="" kind dir rc project pages scan
-  local rest line rel list="" task_path isolation branch main="" base found head_sha tree_sha repo top ref
+  local rest line rel list="" base found head_sha tree_sha repo
   orig=("$@")
   shift
   while [ $# -gt 0 ]; do
@@ -574,17 +650,9 @@ direction_applicable() {
   fi
 
   h_have git || direction_tool_absent git "${orig[@]}"
-  top="$(git -C "$tree" rev-parse --show-toplevel)" || direction_git_failed "$tree"
-  # git passes over a .git it cannot use and answers from an enclosing repository, which may hold no page.
-  [ "$top" -ef "$repo" ] || direction_git_failed "$tree"
   rc=0
-  git -C "$tree" rev-parse --verify -q HEAD >/dev/null || rc=$?
+  direction_has_commit "$tree" "$repo" || rc=$?
   if [ "$rc" -eq 1 ]; then
-    # Exit 1 means "no commit" only for an unborn branch; a damaged or unreadable ref gives it too.
-    ref="$(git -C "$tree" symbolic-ref -q HEAD)" || direction_git_failed "$tree"
-    if direction_ref_damaged "$tree" "$ref"; then
-      direction_git_failed "$tree"
-    fi
     # No commit: no page has a HEAD copy, and there is no merge base.
     if [ "$flag" = --uncommitted ]; then
       printf '%s' "$list"
@@ -593,7 +661,7 @@ direction_applicable() {
     fi
     return 0
   fi
-  [ "$rc" -eq 0 ] || direction_git_failed "$tree"
+  [ "$rc" -eq 0 ] || exit 2
 
   if [ "$flag" = --uncommitted ]; then
     # Collected first: a later git failure must leave stdout empty.
@@ -618,49 +686,17 @@ direction_applicable() {
     return 0
   fi
 
-  base=""
-  if [ "$kind" = --task-dir ]; then
-    task_path="$(direction_tree_path "$task")" || exit 2
-    if direction_present "$task_path/state.json"; then
-      rc=0
-      direction_object_file "$task_path/state.json" || rc=$?
-      [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
-      [ "$rc" -eq 0 ] || exit "$rc"
-      isolation="$(jq -r 'if .isolation == "in-place" then "in-place" else "other" end' "$task_path/state.json")" ||
-        exit 2
-      [ "$isolation" != in-place ] || base=HEAD
-    fi
-  fi
+  rc=0
+  base="$(direction_base_revision "$tree" "$task")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || exit "$rc"
   if [ -z "$base" ]; then
-    # The choice of harness-merge, which cannot be sourced.
-    for branch in "${HARNESS_MAIN_BRANCH:-}" main master; do
-      [ -n "$branch" ] || continue
-      rc=0
-      git -C "$tree" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || rc=$?
-      if [ "$rc" -eq 0 ]; then
-        main="$branch"
-        break
-      fi
-      [ "$rc" -eq 1 ] || direction_git_failed "$tree"
-      if direction_ref_damaged "$tree" "refs/heads/$branch"; then
-        direction_git_failed "$tree"
-      fi
-    done
-    if [ -z "$main" ]; then
-      echo no
-      return 0
-    fi
-    rc=0
-    base="$(git -C "$tree" merge-base HEAD "refs/heads/$main")" || rc=$?
-    if [ "$rc" -eq 1 ]; then
-      echo no
-      return 0
-    fi
-    [ "$rc" -eq 0 ] || direction_git_failed "$tree"
+    echo no
+    return 0
   fi
 
   found="$(direction_base_approved "$tree" "$pages" "$base")" || exit 2
-  if [ "$found" = yes ]; then
+  if [ -n "$found" ]; then
     echo yes
   else
     echo no
