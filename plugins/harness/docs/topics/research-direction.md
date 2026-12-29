@@ -59,6 +59,9 @@ Inputs:
 - A value that the brief states is `state: inferred` with `source:`.
 - An unmade choice is `state: open`, without `field` and `value`.
 - The drafter never writes `state: decided`, because it needs a decision record.
+- A point whose choice the census or a manifest already shows records what the code uses, names its evidence in `- source: <file>:<line>`, holds no option and is not `open`; recording it takes no choice.
+- A point stays `open` when the brief asks to change the choice the code makes, with `source:` naming that line of the brief and at least two options; this wins over the rules for a settled point, for what the census found and for a value that the brief states, also when the brief names the replacement.
+- A point stays `open` when the code does not settle it, or settles it only in part.
 
 ### How does the census map to entries?
 
@@ -78,6 +81,8 @@ Inputs:
 - `runtime` also takes `platform_targets` as its `fact` when the census item names a language runtime (for example `node`). Otherwise it follows the brief or stays open.
 - A census item is an object, so the page value holds its `name` (or `name` and `value` for `build_settings` and `platform_targets`), de-duplicated across manifests.
 - `layers` is not a census field and is never `fact`.
+- `data-store` takes `dependencies` as its `fact` when a dependency is a data store or its client, and `build-system` takes `build_plugins` as its `fact` when a build plugin names the build; the value is the whole census list, and the entry text names the member that settles the point.
+- A point that a manifest shows and no census field holds is `state: inferred` with `source: <file>:<line>`, and so is `layers` when the modules of the code already form layers.
 - `languages`, `dependencies`, `modules`, `top_level_dirs`, `build_plugins` and `platform_targets` with no item are `fact` with `value: []` when the census lists at least one language, and give no `fact` entry otherwise.
 - `frameworks`, `build_settings`, `tests` and `ci` give a `fact` only when they hold an item.
 

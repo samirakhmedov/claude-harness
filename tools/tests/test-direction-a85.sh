@@ -222,6 +222,54 @@ for entry in facts:
 PY
 }
 
+# settled_ok <pages dir> <tree> <aspect#entry>...: every named point exists, is live, is a fact or inferred, holds no
+# option and names a non-blank line of a file of the tree as its source. 1 it does not or no point is named, 2 the
+# pages cannot be parsed, 3 the check itself failed.
+# shellcheck disable=SC2329 # called by name through t_assert_exit
+settled_ok() {
+  parse_pages "$1" "$io/settled.json" || return 2
+  python3 -I - "$io/settled.json" "$1" "$2" "${@:3}" <<'PY'
+import json
+import os
+import re
+import sys
+
+sys.excepthook = lambda *error: os._exit(3)
+
+pages = json.load(open(sys.argv[1], encoding="utf-8"))
+tree = sys.argv[3]
+named = sys.argv[4:]
+for point in named:
+    aspect, _, ident = point.partition("#")
+    found = [
+        entry
+        for parsed in pages
+        if parsed["page"]["aspect"] == aspect
+        for entry in parsed["entries"]
+        if entry["id"] == ident
+    ]
+    if len(found) != 1:
+        sys.exit(1)
+    entry = found[0]
+    if entry["superseded"] is not None or entry["state"] not in ("fact", "inferred"):
+        sys.exit(1)
+    lines = open(os.path.join(sys.argv[2], aspect + ".md"), encoding="utf-8").read().split("\n")
+    if any(re.match(r"Option [A-Z]: ", line) for line in lines[entry["line"] - 1:entry["end_line"]]):
+        sys.exit(1)
+    match = re.fullmatch(r"(.+):([1-9][0-9]*)", entry["source"] or "")
+    if not match or os.path.isabs(match.group(1)) or ".." in match.group(1).split("/"):
+        sys.exit(1)
+    target = os.path.join(tree, match.group(1))
+    if not os.path.isfile(target):
+        sys.exit(1)
+    text = open(target, encoding="utf-8").read().split("\n")
+    number = int(match.group(2))
+    if number > len(text) or not text[number - 1].strip():
+        sys.exit(1)
+sys.exit(0 if named else 1)
+PY
+}
+
 # census_projection <census.json>: the planted facts of a census in one stable line.
 census_projection() {
   jq -cS '{languages: ([.languages[].name] | unique), dependencies: ([.dependencies[].name] | unique),
@@ -331,6 +379,31 @@ draft_checks() {
   capture "$direction" applicable --tree "$KIT_REPO" --project-dir "$proj" --drafts
   t_assert_eq 0 "$RC" "$set: drafts [$ERR]"
   t_assert_eq "$(cat "$ids")" "$(printf '%s\n' "$OUT" | LC_ALL=C sort)" "$set: every page is a draft"
+
+# condition: settled-points-are-not-asked
+  local -a settled
+  local point entry kind
+  if [ "$set" = mobile ]; then
+    settled=('architecture-and-stack#data-store' 'architecture-and-stack#build-system' 'architecture-and-stack#layers')
+  else
+    settled=('architecture-and-stack#data-store')
+  fi
+  t_assert_exit 0 settled_ok "$pages" "$fx/$set/tree" "${settled[@]}"
+  for point in "${settled[@]}"; do
+    entry="${point#*#}"
+    plant="$io/settled-$set-$entry"
+    mkdir -p "$plant/state" "$plant/option"
+    awk -v head="### $entry" '/^##/ { on = ($0 == head) } on && /^- state: (fact|inferred)$/ { $0 = "- state: open" }
+      { print }' "$pages/architecture-and-stack.md" >"$plant/state/architecture-and-stack.md"
+    awk -v head="### $entry" '/^##/ { if (on) print "Option A: x"; on = ($0 == head) } { print }
+      END { if (on) print "Option A: x" }' "$pages/architecture-and-stack.md" >"$plant/option/architecture-and-stack.md"
+    for kind in state option; do
+      t_assert_exit 1 cmp -s "$pages/architecture-and-stack.md" "$plant/$kind/architecture-and-stack.md"
+      t_assert_exit 1 settled_ok "$plant/$kind" "$fx/$set/tree" "$point"
+    done
+  done
+  mkdir -p "$io/settled-empty-$set"
+  t_assert_exit 2 settled_ok "$io/settled-empty-$set" "$fx/$set/tree" "${settled[@]}"
 
 # condition: open-ask-points-reach-owner
   open_list
@@ -459,7 +532,6 @@ t_assert_eq 1 "$RC" "a preferred option: exit"
 t_assert_contains "$OUT" "RSL-PREFERRED"
 
 approve_all service 'architecture-and-stack#build-system
-architecture-and-stack#data-store
 architecture-and-stack#layers
 data#data-model
 data#retention
@@ -475,10 +547,7 @@ kit_repo
 project_setup mobile mobile-app.md
 draft_checks mobile 14 '{"dependencies":["androidx.room:room-runtime"],"frameworks":["Android"],"languages":["Kotlin"],"modules":[{"depends_on":[":core-storage"],"name":":app"},{"depends_on":[],"name":":core-storage"}],"platform_targets":[{"name":"minSdk","value":"26"},{"name":"targetSdk","value":"35"}]}'
 
-mobile_open='architecture-and-stack#build-system
-architecture-and-stack#data-store
-architecture-and-stack#layers
-data#data-model
+mobile_open='data#data-model
 data#retention
 data#schema-changes
 data#sync-method
@@ -632,7 +701,7 @@ awk '/^##/ { on = ($0 == "### dependencies") } on && /^- (field|value):/ { next 
 t_assert_exit 1 cmp -s "$io/approved-mobile/architecture-and-stack.md" "$io/stack-open/architecture-and-stack.md"
 write_pages "$io/stack-open/architecture-and-stack.md"
 open_list
-t_assert_eq 11 "$(grep -c '' "$io/open" || true)" "a fact rewritten as open: open ask points"
+t_assert_eq 8 "$(grep -c '' "$io/open" || true)" "a fact rewritten as open: open ask points"
 t_assert_exit 1 no_match "$io/open" -xF -f "$io/fact-ids"
 readiness
 t_assert_contains "$OUT" "LINT open-point store architecture-and-stack#dependencies:"
@@ -648,7 +717,7 @@ write_pages "$io/sync-inferred/data.md"
 readiness
 t_assert_exit 0 grep -qxF -e 'CARD store READY' "$io/out"
 open_list
-t_assert_eq 9 "$(grep -c '' "$io/open" || true)" "a settled point: open ask points"
+t_assert_eq 6 "$(grep -c '' "$io/open" || true)" "a settled point: open ask points"
 sed 's/^level: ask$/level: decide-and-report/' "$io/approved-mobile/data.md" >"$io/data-report/data.md"
 t_assert_exit 1 cmp -s "$io/approved-mobile/data.md" "$io/data-report/data.md"
 write_pages "$io/data-report/data.md"
@@ -837,6 +906,63 @@ for answer in 'Add the aspect' 'Drop the aspect'; do
   t_assert_eq 0 "$RC" "$answer: apply [$OUT$ERR]"
   t_assert_exit 0 grep -qE -e "^- $id \([0-9]{4}-[0-9]{2}-[0-9]{2}\): $answer\$" "$dir/research/answers.md"
   number=$((number + 1))
+done
+
+# ---- the brief asks to replace a choice of the code --------------------------------------------------------
+
+# condition: replace-request-stays-open
+# replace_kept <pages dir>: every open ask point holds its options, and data-store is open on the line of the brief
+# that asks to replace it. 1 it does not, 3 the option check itself failed.
+# shellcheck disable=SC2329 # called by name through t_assert_exit
+replace_kept() {
+  options_ok "$1" || return $?
+  parse_page "$1/architecture-and-stack.md" |
+    jq -e '[.entries[] | select(.id == "data-store" and .state == "open" and .source == "task.md:34")]
+      | length == 1' >/dev/null
+}
+
+{ cat "$KIT_BRIEFS/service.md"
+  printf '\n## Data store\n\nReplace the current data store. The replacing store is not chosen yet.\n'
+} >"$io/replace-brief.md"
+t_assert_eq 'Replace the current data store. The replacing store is not chosen yet.' \
+  "$(sed -n '34p' "$io/replace-brief.md")" "replace brief: line 34"
+kit_repo
+project_setup service service.md
+cp "$io/replace-brief.md" "$proj/task.md"
+
+replace_page="$a85/replace-store/architecture-and-stack.md"
+rc=0
+KIT_CLAUDE_REPLAY="$replace_page" claude -p "draft architecture-and-stack" \
+  >"$proj/research/direction/architecture-and-stack.md" || rc=$?
+t_assert_eq 0 "$rc" "replace: replay architecture-and-stack"
+write_pages "$proj/research/direction/architecture-and-stack.md"
+capture "$verify" research-lint "$proj/research/direction/architecture-and-stack.md" --web-log "$weblog"
+t_assert_eq 0 "$RC" "replace: research lint [$OUT]"
+t_assert_exit 0 replace_kept "$KIT_REPO/docs/direction"
+
+approve_copies replace
+write_pages "$io/approved-replace"/*.md
+open_list
+t_assert_eq 'architecture-and-stack#build-system
+architecture-and-stack#data-store
+architecture-and-stack#layers' "$(cat "$io/open")" "replace: the open ask points"
+
+# Failing controls: the point taken as a fact, one option only, and no line of the brief.
+mkdir -p "$io/replace-fact" "$io/replace-option" "$io/replace-source"
+awk '/^##/ { on = ($0 == "### data-store"); drop = 0 }
+  on && /^Option A: / { drop = 1 }
+  drop { next }
+  on && $0 == "- state: open" { print "- state: fact"; next }
+  on && /^- source: / {
+    print; print "- field: dependencies"; print "- value: [\"@booking/notify\", \"express\", \"pg\"]"; next
+  }
+  { print }' "$replace_page" >"$io/replace-fact/architecture-and-stack.md"
+awk '!done && /^Option B: / { done = 1; next } { print }' "$replace_page" \
+  >"$io/replace-option/architecture-and-stack.md"
+sed '/^- source: task\.md:34$/d' "$replace_page" >"$io/replace-source/architecture-and-stack.md"
+for kind in fact option source; do
+  t_assert_exit 1 cmp -s "$replace_page" "$io/replace-$kind/architecture-and-stack.md"
+  t_assert_exit 1 replace_kept "$io/replace-$kind"
 done
 
 # ---- no other program was called ---------------------------------------------------------------------------
