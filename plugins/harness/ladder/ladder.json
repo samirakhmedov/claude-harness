@@ -83,6 +83,7 @@
       "spec.architecture",
       "plan.planner",
       "plan.critique",
+      "build.direction-check",
       "build.final-verifier",
       "build.snapshots",
       "build.executors",
@@ -1219,6 +1220,32 @@
       }
     },
     {
+      "id": "build.direction-check",
+      "stage": "build",
+      "order": 65,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "execution/executor-log.md"
+        ]
+      },
+      "produces": [],
+      "assumption": "Assumes a worker can leave the approved direction without saying so, so a script compares the built tree with the pages before the final verifier.",
+      "legacy": null,
+      "note": "only for a tree with a direction; the check reads the pending entries of the task",
+      "applies_when": {
+        "direction": true
+      }
+    },
+    {
       "id": "release.e2e",
       "stage": "release",
       "order": 10,
@@ -1719,6 +1746,16 @@
       },
       {
         "from": "fail",
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "pass",
+        "to": "in_progress",
+        "stage": "build"
+      },
+      {
+        "from": "pass_with_deferred",
         "to": "in_progress",
         "stage": "build"
       }
