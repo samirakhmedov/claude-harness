@@ -58,7 +58,8 @@ set -euo pipefail
 # is stopped by the stuck timer and counts as linger too. An unfinished, not parked card stopped for linger is
 # `blocked` with its own report line, is not counted as a failed card and is not launched again.
 # Stops: window over (--until), no ready cards while no other lane has a card in flight (an idle lane waits
-# HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready), USD cap
+# HARNESS_RUN_WAIT_S between picks as long as a running card may still make others ready; the in-flight set is
+# read before the pick, so the pick that ends a lane began after the set was seen empty), USD cap
 # (--max-usd or HARNESS_MAX_USD_PER_RUN, summed over every lane), usage limit, authentication expiry,
 # 2 consecutive failed cards per lane, smoke red, max cards, a STOP file. Fail closed: a real run needs a cap
 # or --allow-unbudgeted.
@@ -90,7 +91,8 @@ set -euo pipefail
 # HARNESS_RUN_STUCK_MIN, HARNESS_RUN_KILL_GRACE_S, HARNESS_RUN_RESULT_GRACE_S, HARNESS_RUN_PERMISSION_MODE
 # (dontAsk; any other value is refused), HARNESS_RUN_WAIT_S (30), HARNESS_RUN_CLOCK_FILE (test clock),
 # HARNESS_MAX_USD_PER_RUN, HARNESS_RUN_RESUME_MAX (2; continuations of one card, 0 = none),
-# HARNESS_MERGE_LOCK_TIMEOUT (1800; the wait of a recovery for the merge lock).
+# HARNESS_MERGE_LOCK_TIMEOUT (the wait for the merge lock, of a card merge and of a recovery; when the owner sets
+# none and HARNESS_SMOKE_CMD is set, the loop sets (lanes - 1) x HARNESS_SMOKE_TIMEOUT_S + 1800; else 1800).
 
 CARDS_SELF="${BASH_SOURCE[0]}"
 CARDS_HERE="${CARDS_SELF%/*}"
@@ -201,6 +203,11 @@ cards_parse() {
   done
   [ "$POLL_S" -gt 0 ] || cards_die "HARNESS_RUN_POLL_S must be positive"
   [ "$WAIT_S" -gt 0 ] || cards_die "HARNESS_RUN_WAIT_S must be positive"
+  # the merge of a card waits while each other lane holds the lock for its smoke run; 1800 s cover the rest of that
+  # hold. An owner's value is kept.
+  if [ -n "${HARNESS_SMOKE_CMD:-}" ] && [ -z "${HARNESS_MERGE_LOCK_TIMEOUT:-}" ]; then
+    export HARNESS_MERGE_LOCK_TIMEOUT=$(((OPT_LANES - 1) * 10#$SMOKE_TIMEOUT + 1800))
+  fi
   # unset or empty means dontAsk; any other value is refused (the guard prints `launch refused: ...`), also in the dry run
   rc__guard_mode || exit 2
   PERM_MODE="$RC_MODE"
@@ -1049,7 +1056,7 @@ lane_stop() { # REASON RC GLOBAL
 }
 
 run_lane() {
-  local id n total prc waiting=no
+  local id n total prc waiting=no busy
   CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
   STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD="" LAUNCH_REFUSED=""
   trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; card_git_stop; unlock_merge' EXIT
@@ -1075,11 +1082,15 @@ run_lane() {
       lane_stop "max cards ($OPT_MAX_CARDS) reached" 0 no
       break
     fi
+    # read before the pick: a card leaves the in-flight set only after its board moves, so an empty set here means
+    # the pick below sees every finished card
+    busy=no
+    if inflight_any; then busy=yes; fi
     prc=0
     id="$(pick_card)" || prc=$?
     h_lock_release "$RUN_DIR/pick.lock"
     if [ "$prc" != 0 ]; then
-      if inflight_any; then
+      if [ "$busy" = yes ]; then
         if [ "$waiting" = no ]; then report "WAIT lane $LANE_NO: no ready cards, waiting for the cards in flight"; fi
         waiting=yes
         sleep "$WAIT_S"
