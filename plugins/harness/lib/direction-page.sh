@@ -1,13 +1,14 @@
 # shellcheck shell=bash
-# Page module of harness-direction: the parser of a direction page, the page lint, `page write` and `record`. It
-# writes direction pages, only through `page write` and `record`, and decision records, only through `record`; it
-# calls no network or model. Sourced by bin/harness-direction and by other direction modules; never executed. Bash
-# 3.2 compatible, Python 3.11 standard library only.
+# Page module of harness-direction: the parser of a direction page, the page lint, `page write`, `record` and
+# `merge-page`. It writes direction pages, only through `page write`, `record` and `merge-page`, and decision
+# records, only through `record`; it calls no network or model. Sourced by bin/harness-direction and by other
+# direction modules; never executed. Bash 3.2 compatible, Python 3.11 standard library only.
+# `merge-page` combines two written versions of one page and writes no content of its own.
 #
 # Functions:
 #   direction_page_py
-#       prints the shared Python (read, parser, glob check, secret scans, path-like token test) for a module to
-#       put before its own program.
+#       prints the shared Python (read, parser, heading scan, glob check, secret scans, path-like token test) for a
+#       module to put before its own program.
 #   direction_page_lint_py
 #       prints the Python of the lint (aspect size limits, record links, every rule) and the containment check of
 #       a directory below the tree, to put after the shared Python. It writes nothing.
@@ -24,9 +25,10 @@
 #       loads the aspect data of <tree> and reports every finding; nothing on stdout. <pages dir> is the
 #       directory that holds decisions/. An empty or absent fourth argument means no previous version.
 #   direction_page <original arguments>
-#       the module entry; serves `page write` and `record`. promote and merge-page are not built: they return 1 and
-#       write nothing. Both served commands need the lookup functions of the entry (direction_tree_path,
-#       direction_project_dir, direction_pages_dir, direction_bad_usage, direction_tool_absent).
+#       the module entry; serves `page write`, `record` and `merge-page`. Only promote is not built: it returns 1
+#       and writes nothing. `page write` and `record` need the lookup functions of the entry (direction_tree_path,
+#       direction_project_dir, direction_pages_dir, direction_bad_usage, direction_tool_absent); `merge-page` needs
+#       direction_bad_usage only.
 #
 # page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
 #   Writes each candidate to <tree>/<pages dir>/<candidate file name>, which ends in .md. The pages dir is the one
@@ -46,8 +48,18 @@
 #   needs an owner answer and has none, a secret, a lint finding) or a DEFERRED line when jq is absent; 2 usage,
 #   missing, unreadable or malformed input, or a failed write.
 #
-# Exit codes: 0 clean, 1 findings or refusal (direction_page: also a subcommand that is not built), 2 usage or
-# missing or unreadable input. A finding is one stderr line:
+# merge-page <base> <main> <card>
+#   A three-way merge of one page by unit: each frontmatter key, the title, each section heading with the text
+#   before its first entry, and each entry by its id. A unit changed on one side is taken. A unit changed on both
+#   sides is taken when both texts are equal or, for an entry, when both have the same rule and are equal in
+#   section, state, field, value and superseded mark (the text of main stays); else it is a conflict. Entries added
+#   under different ids are all kept, those of the card after those of main at the end of their section. As a git
+#   merge driver it is called as `merge-page %O %A %B`; an empty base holds no unit. <main> is replaced only on
+#   exit 0. Exit 0 merged; 1 conflict, a version that does not parse, a repeated id or an invalid result, one
+#   stderr line each; 2 usage, missing, unreadable or over-long input, or a failed write.
+#
+# Exit codes: 0 clean, 1 findings or refusal (direction_page: also a merge conflict or a subcommand that is not
+# built), 2 usage or missing or unreadable input. A finding is one stderr line:
 #   harness-direction: page: <file>:<line>: <rule>: <fixed message>
 # Rules: page-size, page-aspect, page-format, page-state, page-statement-mark, page-duplicate-id, page-value,
 # page-census-field, page-secret, page-secret-path, page-superseded-deleted, page-supersedes-missing.
@@ -551,6 +563,34 @@ def page_parse(data):
         report(number, "page-secret-path", "a path that must not be read")
     problems.sort(key=lambda problem: problem[0])
     return page, entries, problems, head_at
+
+
+def record_shown(point):
+    return "<id>" if page_has_secret(point) else short(point)
+
+
+def record_bare(line):
+    return line[:-1] if line.endswith("\r") else line
+
+
+def record_headings(lines):
+    """[(index, section)] of the ## headings of the body; a heading inside a code fence is not one."""
+    found = []
+    fence = None
+    bare = [record_bare(line) for line in lines]
+    for index in range(page_head_end(bare) + 1, len(bare)):
+        line = bare[index]
+        if fence is not None:
+            match = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
+                fence = None
+        elif line.startswith("## "):
+            found.append((index, PAGE_SECTIONS.get(line.rstrip(" \t"))))
+        else:
+            opening = PAGE_FENCE.match(line)
+            if opening:
+                fence = opening.group(1)
+    return found
 PYEOF
 }
 
@@ -1049,10 +1089,6 @@ direction_page_record() {
 RECORD_EVIDENCE = re.compile(r"[ \t]+(links|facts):(.*)")
 
 
-def record_shown(point):
-    return "<id>" if page_has_secret(point) else short(point)
-
-
 def record_text(path, what):
     try:
         return page_read(path, what).decode("utf-8")
@@ -1138,10 +1174,6 @@ def record_page(page_dir, aspect, point):
     return {"path": path, "data": data, "text": data.decode("utf-8")}
 
 
-def record_bare(line):
-    return line[:-1] if line.endswith("\r") else line
-
-
 def record_field_block(lines, entry):
     """(start, end) of the field lines of an entry; empty and right after the heading without any."""
     last = entry["end_line"]
@@ -1154,26 +1186,6 @@ def record_field_block(lines, entry):
     if end == start:
         return entry["line"], entry["line"]
     return start, end
-
-
-def record_headings(lines):
-    """[(index, section)] of the ## headings of the body; a heading inside a code fence is not one."""
-    found = []
-    fence = None
-    bare = [record_bare(line) for line in lines]
-    for index in range(page_head_end(bare) + 1, len(bare)):
-        line = bare[index]
-        if fence is not None:
-            match = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
-            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
-                fence = None
-        elif line.startswith("## "):
-            found.append((index, PAGE_SECTIONS.get(line.rstrip(" \t"))))
-        else:
-            opening = PAGE_FENCE.match(line)
-            if opening:
-                fence = opening.group(1)
-    return found
 
 
 def record_insert(lines, block, eol):
@@ -1460,6 +1472,253 @@ PYEOF
   return 2
 }
 
+# direction_page_merge merge-page <base> <main> <card>: see the header. A plain call, so errexit is on in this body.
+direction_page_merge() {
+  [ $# -eq 4 ] || direction_bad_usage "merge-page: expected <base> <main> <card>"
+  shift
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  local py="" rc=0
+  IFS= read -r -d '' py <<'PYEOF' || true
+def merge_say(text):
+    sys.stderr.write("harness-direction: merge-page: %s\n" % text)
+
+
+def merge_parse(side, data):
+    """Returns (page, entries, line of each frontmatter key), else None after one line per reason to refuse."""
+    page, entries, problems, head_at = page_parse(data)
+    refusals = [problem for problem in problems if problem[1] in PAGE_PARSE_RULES]
+    seen = set()
+    for entry in entries:
+        if entry["id"] in seen:
+            refusals.append((entry["line"], "page-duplicate-id", "repeated entry id"))
+        seen.add(entry["id"])
+    for line, rule, message in sorted(refusals, key=lambda refusal: refusal[0]):
+        merge_say("%s version: line %d: %s: %s" % (side, line, rule, message))
+    return None if refusals else (page, entries, head_at)
+
+
+def merge_split(data, parsed):
+    """A version that parses, cut into units. Lines keep their "\r". "head" maps a frontmatter key to its line.
+    "blocks" maps ("title",), ("section", name) and ("entry", id) to their lines, in page order."""
+    page, entries, head_at = parsed
+    lines = data.decode("utf-8").split("\n")
+    newline = lines[-1] == ""
+    if newline:
+        lines.pop()
+    eol = "\r" if lines[0].endswith("\r") else ""
+    lone_cr = not newline and lines[-1].endswith("\r")
+    # A last line without its newline has no CR either, and it may move up in the result.
+    if not newline and eol and not lone_cr:
+        lines[-1] += eol
+    end = page_head_end([record_bare(line) for line in lines])
+    headings = record_headings(lines)
+    blocks = {("title",): lines[end + 1:headings[0][0] if headings else len(lines)]}
+    for position, (start, section) in enumerate(headings):
+        stop = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        own = [entry for entry in entries if start < entry["line"] - 1 < stop]
+        blocks["section", section] = lines[start:own[0]["line"] - 1 if own else stop]
+        for entry in own:
+            blocks["entry", entry["id"]] = lines[entry["line"] - 1:entry["end_line"]]
+    return {
+        "aspect": page["aspect"], "lines": lines, "end": end, "newline": newline, "eol": eol, "lone_cr": lone_cr,
+        "head_at": head_at, "head": {key: lines[number - 1] for key, number in head_at.items()},
+        "blocks": blocks, "entries": {entry["id"]: entry for entry in entries},
+    }
+
+
+def merge_trimmed(block):
+    """(content, trailing blank lines) of a block."""
+    end = len(block)
+    while end and not record_bare(block[end - 1]).strip(" \t"):
+        end -= 1
+    return block[:end], block[end:]
+
+
+def merge_value(version, unit):
+    """What the unit rule compares; None for an absent unit."""
+    if unit[0] == "head":
+        line = version["head"].get(unit[1])
+        return None if line is None else record_bare(line)
+    block = version["blocks"].get(unit)
+    if block is None:
+        return None
+    text = [record_bare(line) for line in merge_trimmed(block)[0]]
+    return (version["entries"][unit[1]]["section"], text) if unit[0] == "entry" else text
+
+
+def merge_pick(base, main, card):
+    """The side a unit is taken from, "main" or "card"; None when the two changed it in different ways."""
+    if main == card:
+        return "main"
+    if main == base:
+        return "card"
+    if card == base:
+        return "main"
+    return None
+
+
+def merge_same_choice(main, card):
+    """The equality exception: two entries that hold one choice under one rule, so the text of main stays."""
+    if main is None or card is None or not main["rule"]:
+        return False
+    if any(main[name] != card[name] for name in ("section", "state", "rule", "field", "superseded")):
+        return False
+    return row_canonical(main["field"], main["value"]) == row_canonical(card["field"], card["value"])
+
+
+def merge_units(base, main, card):
+    """Returns ({unit of the result: side it is taken from}, conflict messages)."""
+    sides = {"main": main, "card": card}
+    sections = list(PAGE_SECTIONS.values())
+    idents = dict.fromkeys(ident for version in (main, card, base) for ident in version["entries"])
+    units = [("head", key) for key in PAGE_HEAD_KEYS] + [("title",)]
+    units += [("section", name) for name in sections] + [("entry", ident) for ident in idents]
+
+    chosen = {}
+    conflicted = set()
+    for unit in units:
+        side = merge_pick(*(merge_value(version, unit) for version in (base, main, card)))
+        if side is None and unit[0] == "entry":
+            if merge_same_choice(main["entries"].get(unit[1]), card["entries"].get(unit[1])):
+                side = "main"
+        if side is None:
+            conflicted.add(unit)
+        elif merge_value(sides[side], unit) is not None:
+            chosen[unit] = side
+
+    needed = {sides[side]["entries"][unit[1]]["section"] for unit, side in chosen.items() if unit[0] == "entry"}
+    aspect = record_shown(main["aspect"])
+    messages = []
+    for unit in units:
+        if unit[0] == "entry":
+            name = record_shown("%s#%s" % (main["aspect"], unit[1]))
+        elif unit[0] == "head":
+            name = "%s: frontmatter key %s" % (aspect, unit[1])
+        elif unit[0] == "section":
+            name = "%s: section %s" % (aspect, unit[1])
+        else:
+            name = "%s: title" % aspect
+        if unit in conflicted:
+            messages.append("%s: changed on both sides" % name)
+        elif unit[0] == "section" and unit not in chosen and unit[1] in needed:
+            messages.append("%s: removed on one side while an entry of it is kept" % name)
+    return chosen, messages
+
+
+def merge_assemble(main, card, chosen):
+    """The bytes of the result: main is the skeleton."""
+    sides = {"main": main, "card": card}
+    eol = main["eol"]
+
+    def from_card(lines):
+        return [record_bare(line) + eol for line in lines]
+
+    out = [main["lines"][0]]
+    keys = {number - 1: key for key, number in main["head_at"].items()}
+    for index in range(1, main["end"]):
+        key = keys.get(index)
+        if key is None or chosen.get(("head", key)) == "main":
+            out.append(main["lines"][index])
+        elif ("head", key) in chosen:
+            out += from_card([card["head"][key]])
+    out += from_card([line for key, line in card["head"].items() if key not in main["head"] and ("head", key) in chosen])
+    out.append(main["lines"][main["end"]])
+
+    rank = list(PAGE_SECTIONS.values()).index
+    sections = [unit[1] for unit in main["blocks"] if unit[0] == "section" and unit in chosen]
+    for unit in card["blocks"]:
+        if unit[0] == "section" and unit in chosen and unit[1] not in sections:
+            at = next((i for i, name in enumerate(sections) if rank(name) > rank(unit[1])), len(sections))
+            sections.insert(at, unit[1])
+
+    def kept(version, name):
+        """The entries of the result that stand in this section, in the order of the version."""
+        return [
+            unit for unit in version["blocks"]
+            if unit[0] == "entry" and unit in chosen and version["entries"][unit[1]]["section"] == name
+            and sides[chosen[unit]]["entries"][unit[1]]["section"] == name
+        ]
+
+    order = [("title",)]
+    for name in sections:
+        stayed = kept(main, name)
+        order += [("section", name)] + stayed + [unit for unit in kept(card, name) if unit not in stayed]
+
+    # The pairs of blocks that are neighbours in main; they stay as main has them.
+    neighbours = set(zip(main["blocks"], list(main["blocks"])[1:]))
+    previous = None
+    blanks = []
+    for unit in order:
+        if previous is not None and not blanks and (previous, unit) not in neighbours:
+            out.append(eol)
+        content = merge_trimmed(sides[chosen[unit]]["blocks"][unit])[0]
+        out += from_card(content) if chosen[unit] == "card" else content
+        if unit in main["blocks"]:
+            blanks = merge_trimmed(main["blocks"][unit])[1]
+        else:
+            blanks = from_card(merge_trimmed(card["blocks"][unit])[1])
+        if unit != order[-1] or unit == list(main["blocks"])[-1]:
+            out += blanks
+        previous = unit
+
+    newline = main["newline"] or order[-1] not in main["blocks"]
+    if not newline and eol and not main["lone_cr"]:
+        out[-1] = record_bare(out[-1])
+    return ("\n".join(out) + ("\n" if newline else "")).encode("utf-8")
+
+
+def main(base_path, main_path, card_path):
+    inputs = (("base", base_path), ("main", main_path), ("card", card_path))
+    data = {side: page_read(path, "the %s version" % side) for side, path in inputs}
+    versions = {}
+    for side, raw in data.items():
+        # An empty base is an add/add: it holds no unit and is not a page.
+        if side == "base" and not raw:
+            versions[side] = {"head": {}, "blocks": {}, "entries": {}}
+            continue
+        parsed = merge_parse(side, raw)
+        if parsed is not None:
+            versions[side] = merge_split(raw, parsed)
+    if len(versions) != len(data):
+        return 1
+
+    chosen, conflicts = merge_units(versions["base"], versions["main"], versions["card"])
+    for message in conflicts:
+        merge_say(message)
+    if conflicts:
+        return 1
+    result = merge_assemble(versions["main"], versions["card"], chosen)
+    if merge_parse("merged", result) is None:
+        return 1
+    if result != data["main"]:
+        write_text(main_path, result.decode("utf-8"))
+    return 0
+
+
+# Python exits 1 on a traceback, which would read as a conflict.
+try:
+    sys.exit(main(*sys.argv[1:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    merge_say(exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    merge_say("cannot read an input or write the result")
+    sys.exit(2)
+except BaseException as exc:
+    merge_say("unexpected %s" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$(direction_page_rows_py)"$'\n'"$py" "$@" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: merge-page: the program failed with status $rc" >&2
+  return 2
+}
+
 direction_page() {
   local what="${1:-}"
   if [ "$what" = page ]; then
@@ -1469,6 +1728,10 @@ direction_page() {
   fi
   if [ "$what" = record ]; then
     direction_page_record "$@"
+    return
+  fi
+  if [ "$what" = merge-page ]; then
+    direction_page_merge "$@"
     return
   fi
   printf 'harness-direction: page: %s is not built yet\n' "$what" >&2
