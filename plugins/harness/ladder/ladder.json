@@ -88,6 +88,7 @@
       "build.snapshots",
       "build.executors",
       "build.owner-checks",
+      "release.direction-promote",
       "release.close"
     ],
     "always_on": [
@@ -246,7 +247,11 @@
             "executing"
           ],
           "phases": {
-            "execution": "done"
+            "execution": "done",
+            "verification": [
+              "pass",
+              "pass_with_deferred"
+            ]
           }
         },
         "files": [
@@ -1338,6 +1343,32 @@
       "assumption": "Assumes the release session overrates its own checks, so a separate critic reviews the stage against the rubric.",
       "legacy": "flow-release",
       "note": ""
+    },
+    {
+      "id": "release.direction-promote",
+      "stage": "release",
+      "order": 80,
+      "owner": "script",
+      "agent": null,
+      "model": "haiku",
+      "skippable": "no",
+      "lean": "keep",
+      "profiles": [
+        "light",
+        "full"
+      ],
+      "requires": {
+        "files": [
+          "verification/verification.md"
+        ]
+      },
+      "produces": [],
+      "assumption": "Assumes choices taken during a task are lost unless one step writes them to the pages and checks the tree before the close.",
+      "legacy": null,
+      "note": "only for a tree with a direction; records the decisions of the task, then checks the tree with no pending entries",
+      "applies_when": {
+        "direction": true
+      }
     },
     {
       "id": "release.close",

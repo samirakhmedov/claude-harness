@@ -88,6 +88,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 | `release.uat` | agent | sonnet | defer | defer | full |  |
 | `release.retro` | agent | sonnet | yes | skip | full |  |
 | `release.critic` | agent | opus | yes | skip | full |  |
+| `release.direction-promote` | script | haiku | no | keep | light+full | applies when {"direction": true} |
 | `release.close` | command | sonnet | no | keep | light+full |  |
 
 ### decompose
@@ -154,6 +155,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 - `build.snapshots`
 - `build.executors`
 - `build.owner-checks`
+- `release.direction-promote`
 - `release.close`
 
 Always on: `task-id-regex`, `preflight`, `state-writes`, `handoffs`, `safety-rules`, `live-call-budget`, `plan-defect-rules`, `fail-closed-gates`

@@ -18,6 +18,7 @@ set -euo pipefail
 #   4. only with --task: the TASK_ID regex (exit 11), then the stage `requires` of the ladder and, when
 #      `audit_prev` is set, the CUMULATIVE step ledger audit of every earlier stage of the resolved
 #      profile (harness-ladder audit --through <previous stage>)    exit 12
+#      A list under `requires.state.phases` means "one of these statuses".
 #   5. only with --task: isolation. Stage prepare with --ensure-isolation creates the task directory,
 #      the worktree .worktrees/<TASK_ID> (git repository with a commit) or records in-place, writes
 #      state.json and the prepare step records; every other stage validates the recorded worktree  exit 13
@@ -395,7 +396,10 @@ phases = state.get("phases") if isinstance(state.get("phases"), dict) else {}
 for name, val in (want.get("phases") or {}).items():
     ph = phases.get(name)
     cur = ph.get("status") if isinstance(ph, dict) else None
-    if cur != val:
+    if isinstance(val, list):
+        if cur not in val:
+            stop("phase %s is %r, stage %s needs one of %s" % (name, cur, stage, ",".join(val)))
+    elif cur != val:
         stop("phase %s is %r, stage %s needs %r" % (name, cur, stage, val))
 for rel in req.get("files") or []:
     if not os.path.exists(os.path.join(task_dir, rel)):
