@@ -40,7 +40,17 @@
     {
       "aspect": "architecture-and-stack",
       "checks": [
-        {"check": "Android module and package imports follow the declared layers", "enforcer": null}
+        {
+          "check": "Android module and package imports follow the declared layers",
+          "enforcer": "ArchUnit, else native scan",
+          "tool": {
+            "files": "**/src/test/**/*.[jk]*[at]",
+            "pattern": "@(?:[\\w.]+\\.)?AnalyzeClasses\\b|\\A(?s:(?=.*@(?:[\\w.]+\\.)?(?:Arch)?Test\\b).*\\bClassFileImporter\\s*\\()",
+            "languages": ["Java", "Kotlin"],
+            "command": "./gradlew test --rerun-tasks --continue",
+            "result": "**/build/test-results/test*/TEST-*.{name}.xml"
+          }
+        }
       ]
     },
     {

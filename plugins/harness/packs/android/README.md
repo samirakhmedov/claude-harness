@@ -35,7 +35,7 @@ The pack never starts, boots, kills or installs into an emulator or device, neve
 
 ## Aspect data
 
-`aspects.json` is read by `harness-direction aspects` for a project whose root passes `detect`. It adds the aspects `devices` and `store-rules`, one check to `architecture-and-stack`, the decision point `permissions` to `security-and-privacy` and the decision point `app-signing` to `build-release-and-operations`. The JSON names topics only and states no dated or versioned value; the facts behind the topics are recorded here.
+`aspects.json` is read by `harness-direction aspects` for a project whose root passes `detect`. It adds the aspects `devices` and `store-rules`, one check to `architecture-and-stack`, the decision point `permissions` to `security-and-privacy` and the decision point `app-signing` to `build-release-and-operations`. The JSON names topics and the layer tool only and states no dated or versioned value; the facts behind them are recorded here. The layer check names ArchUnit: a project test is a `.java` or `.kt` file under `src/test` that holds `@AnalyzeClasses`, or a test annotation and `ClassFileImporter`, its recorded results decide Java and Kotlin, and without one the native scan decides.
 
 F-1 From 2026-08-31 new apps and app updates must target Android 16 (API level 36) or higher to be submitted to Google Play, except Wear OS and Android Automotive OS apps (API level 35 or higher) and Android TV and Android XR apps (API level 34 or higher); existing apps must target API level 35 or higher to remain available to new users on devices running an Android version higher than the app's target API level, and apps that target API level 34 or lower, including API level 33 or lower for Wear OS, Android TV and Android XR apps and API level 31 or lower for Android Automotive OS apps, will only be available on devices running an Android version the same as or lower than the app's target API level; permanently private apps that are restricted to users in a specific organization and intended for internal distribution only are excepted. URL https://developer.android.com/google/play/requirements/target-sdk; retrieved 2026-12-23; version n/a; release date n/a.
 
@@ -51,6 +51,16 @@ F-6 Every developer with an app published on Google Play must complete the Data 
 
 F-7 Android 17 (API level 37) was released on 2026-06-16, and it removes the developer opt-out from orientation and resizability restrictions on large screens (smallest width above 600 dp) for apps that target API level 37, games excepted. URL https://developer.android.com/blog/posts/android-17-is-here?hl=en; retrieved 2026-12-22; version 17; release date 2026-06-16.
 
+F-8 The latest release of `com.tngtech.archunit:archunit` in Maven Central is 1.5.1. URL https://repo1.maven.org/maven2/com/tngtech/archunit/archunit/maven-metadata.xml; retrieved 2026-12-30; version 1.5.1; release date 2026-09-25.
+
+F-9 The ArchUnit user guide names the test-scope artifacts `archunit`, `archunit-junit4`, `archunit-junit5` and `archunit-junit6` under the group `com.tngtech.archunit`; ArchUnit analyses Java bytecode, and `@AnalyzeClasses` or `ClassFileImporter` import the classes that a rule checks. URL https://www.archunit.org/userguide/html/000_Index.html; retrieved 2026-12-30; version 1.5.1; release date 2026-09-25.
+
+F-10 The Gradle `test` task runs the local unit tests of each module of an Android project, `testVariantNameUnitTest` runs one variant, and the XML results are in `module_name/build/test-results/`. URL https://developer.android.com/studio/test/command-line; retrieved 2026-12-30; version n/a; release date n/a.
+
+F-11 Gradle writes the JUnit XML of a test task to `test-results/$testTaskName` below the build directory, one file per test class. URL https://docs.gradle.org/current/userguide/java_testing.html; retrieved 2026-12-30; version 9.9.4; release date 2026-12-10.
+
+F-12 The option `--rerun-tasks` executes the requested task and all its dependencies even when they are up to date, and `--continue` runs every task whose dependencies succeeded after another task has failed. URL https://docs.gradle.org/current/userguide/command_line_interface.html; retrieved 2026-12-30; version 9.9.4; release date 2026-12-10.
+
 | pack entry | facts |
 |---|---|
 | `devices#form-factors` | F-1 |
@@ -62,8 +72,9 @@ F-7 Android 17 (API level 37) was released on 2026-06-16, and it removes the dev
 | `store-rules#developer-verification` | F-4 |
 | `store-rules#store-declarations` | F-6 |
 | `build-release-and-operations#app-signing` | F-2 |
+| `architecture-and-stack`, the layer check | F-8, F-9, F-10, F-11, F-12 |
 
-The points `hardware-features` and `test-devices` of `devices`, the point `permissions` and the layer check state no external fact.
+The points `hardware-features` and `test-devices` of `devices` and the point `permissions` state no external fact.
 
 ## Unattended settings and host list
 
