@@ -144,7 +144,7 @@ Direction pages (the tree is `<HARNESS_ROOT>`, and every `harness-direction` cal
 - A deferred point that a card cites is filed with `harness-inbox ask` and `harness-project decide add` for the citing cards.
 - The citing cards are in the `open-point <card id> <aspect-id>#<entry-id>:` lines of `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" cite-check --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR" --open-points "$TASK_DIR/plan/decomposition.json"`. Exit 1 with such lines is expected; exit 2 or a `DEFERRED` line stops the step.
 - For a new point under a kept page, the cards that wait for it, as the pre-mortem shows them, take the place of the citing cards.
-- File a point with item 4 of "Questions". First choose a decision id of at most 40 characters (`^[a-z0-9]+(-[a-z0-9]+)*$`, used by no module, card or decision). Give one `--option` per option of the page, with no `|` inside its first four fields, and keep the decision title to one line of at most 200 characters.
+- File a point with item 4 of "Questions". First choose a decision id of at most 40 characters (`^[a-z0-9]+(-[a-z0-9]+)*$`, used by no module, card or decision). Give one `--option` per option of the page, with no `|` inside its first four fields, and keep the decision title to one line of at most 200 characters. When the point is compared (its entry has `- field:`, or the answer is to be a compared value), each option's facts start with `value: <field> <one line of JSON>; `.
 - The question text and the decision title start with `<aspect-id>#<entry-id>:`.
 - The question says to begin the answer with one option label: its `--text` ends with `Begin the answer with one option label.`
 - A deferred point that no card cites stays `open` and is not filed.

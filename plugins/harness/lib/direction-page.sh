@@ -15,8 +15,10 @@
 #       a directory below the tree, to put after the shared Python. It writes nothing.
 #   direction_page_rows_py
 #       prints the Python of the row file execution/aspect-decisions.md (parser, value comparison, the
-#       written-by-an-earlier-run rule and the needs-owner rule of a row), to put after the shared Python. It writes
-#       nothing.
+#       written-by-an-earlier-run rule, the needs-owner and no-widening rules of a row), of the holders of the approved
+#       pages, of the readers of the inbox archive and of replaced records, and the one verdict per point that `record`
+#       and `check` share, to put after the shared Python. It writes nothing. The verdict functions also need the lint,
+#       context and aspects text.
 #   direction_page_parse <page file>
 #       stdout: {"schema": 1, "page": {the seven frontmatter keys}, "entries": [{id, section, line, end_line,
 #       state, level, source, proposal, rule, by, record, check, superseded, field, value}]}. section is
@@ -33,7 +35,8 @@
 #       the module entry; serves `page write`, `record`, `merge-page` and `report`. Only promote is not built: it
 #       returns 1 and writes nothing. `page write`, `record` and `report` need the lookup functions of the entry
 #       (direction_tree_path, direction_project_dir, direction_pages_dir, direction_bad_usage,
-#       direction_tool_absent); `merge-page` needs direction_bad_usage only.
+#       direction_tool_absent; `record` and `report` also direction_scan_pages); `merge-page` needs
+#       direction_bad_usage only.
 #
 # page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
 #   Writes each candidate to <tree>/<pages dir>/<candidate file name>, which ends in .md. The pages dir is the one
@@ -47,11 +50,14 @@
 #   Writes the choices of a task into the pages of --tree and one decision record each below <pages dir>/decisions/.
 #   Inputs, read only and each optional: <task dir>/execution/aspect-decisions.md (the rows),
 #   <task dir>/inbox/archive.md (the answers of the owner) and the inbox archive of the project of the task, which
-#   proves a row that names its question. An entry that already holds its choice is skipped, so a second run
-#   changes nothing. All or nothing: a refusal for one point leaves every file as it was; the writes themselves are
-#   one atomic replace per file. Success prints nothing. Exit 0 written or nothing to do; 1 refusal (a choice that
-#   needs an owner answer and has none, a secret, a lint finding) or a DEFERRED line when jq is absent; 2 usage,
-#   missing, unreadable or malformed input, or a failed write.
+#   proves a row that names its question. A proven point also needs the chosen option to state the field and value
+#   that its entry will hold: the row's, else the entry's own, when either has a field. Without that it is refused at
+#   every level. An unproven row also needs the owner when it adds a member to a list field whose value the owner
+#   decided. An entry that already holds its choice is skipped, so a second run changes nothing. All or nothing:
+#   a refusal for one point leaves every file as it was; the writes themselves are one atomic replace per file.
+#   Success prints nothing. Exit 0 written or nothing to do; 1 refusal (a choice that needs an owner answer and has
+#   none, a secret, a lint finding) or a DEFERRED line when jq is absent; 2 usage, missing, unreadable or malformed
+#   input, or a failed write.
 #
 # merge-page <base> <main> <card>
 #   A three-way merge of one page by unit: each frontmatter key, the title, each section heading with the text
@@ -711,6 +717,15 @@ def row_holds(entry, rule, field, value):
     return entry["field"] == field and row_canonical(field, entry["value"]) == row_canonical(field, value)
 
 
+def row_held(row, live):
+    """(field, value, from the row) that the entry holds once the point is applied, else None."""
+    if "field" in row:
+        return row["field"], row["value"], True
+    if live is not None and live["field"] is not None:
+        return live["field"], live["value"], False
+    return None
+
+
 def row_written(live, aspect, claim, field, value):
     """True when the entry holds what an earlier run wrote for the claimed answer {"question", "label"}."""
     return bool(
@@ -720,7 +735,12 @@ def row_written(live, aspect, claim, field, value):
     )
 
 
-def row_needs_owner(aspects, aspect, ident, page, live, row, own):
+def row_decided(entry):
+    """True when the entry holds a choice of the owner."""
+    return entry["by"] != "agent" and entry["state"] != "open" and (entry["state"] == "decided" or entry["by"] == "owner")
+
+
+def row_needs_owner(aspects, aspect, ident, page, live, row, own, widens=False):
     """Returns (level, needs): the effective level of the point, and whether only the owner may take its choice."""
     # The caller puts the text of direction_aspects_py, which holds the level rule, into the same program.
     shipped = aspects.get(aspect, {"level": "ask"})
@@ -729,15 +749,297 @@ def row_needs_owner(aspects, aspect, ident, page, live, row, own):
         shipped, data_point, live["level"] if live else "",
         page["level"] if page["approval"] == "approved" else "",
     )
-    decided = (
-        live is not None and live["by"] != "agent" and live["state"] != "open"
-        and (live["state"] == "decided" or live["by"] == "owner")
-    )
     needs = bool(
         level != "decide-and-report" or (live and live["section"] == "direction")
-        or "owner-only" in row or decided or own
+        or "owner-only" in row or (live and row_decided(live)) or own or widens
     )
     return level, needs
+
+
+def field_holders(tree, pages, approved_names):
+    """({field: [(stem, page level, entry)]}, [(stem, page level, rules entry)]).
+
+    Both hold the live, non-open entries of the approved pages that parse.
+    """
+    held = {}
+    rules = []
+    for name in sorted(approved_names, key=lambda item: item[:-len(".md")]):
+        data = page_read(os.path.join(tree, pages, name), "the page %s" % page_shown("%s/%s" % (pages, name)))
+        page, entries, problems, _ = page_parse(data)
+        if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems):
+            continue
+        for entry in entries:
+            if entry["superseded"] is not None or entry["state"] == "open":
+                continue
+            holder = (name[:-len(".md")], page["level"], entry)
+            if entry["field"] is not None:
+                held.setdefault(entry["field"], []).append(holder)
+            if entry["section"] == "rules":
+                rules.append(holder)
+    return held, rules
+
+
+def overlaid(held, aspect, items):
+    """A copy of held with the rows of one aspect applied as record writes them."""
+    held = {field: list(holders) for field, holders in held.items()}
+    for item in items:
+        row, live = item["row"], item["live"]
+        old = live or {}
+        held_pair = row_held(row, live)
+        entry = {
+            "id": item["ident"],
+            "state": "decided" if live is None or live["section"] == "decision-points" or live["state"] else None,
+            "level": old.get("level"),
+            "section": old.get("section", "decision-points"),
+            "field": held_pair[0] if held_pair else None,
+            "value": held_pair[1] if held_pair else None,
+            "superseded": None,
+            "line": old.get("line", 0),
+        }
+        position = None
+        for field, holders in held.items():
+            kept = []
+            for holder in holders:
+                if holder[0] != aspect or holder[2]["id"] != item["ident"]:
+                    kept.append(holder)
+                elif field == entry["field"] and position is None:
+                    position = len(kept)
+            held[field] = kept
+        if entry["field"] is not None:
+            holders = held.setdefault(entry["field"], [])
+            holders.insert(len(holders) if position is None else position, (aspect, item["level"], entry))
+    return held
+
+
+def row_after(holders, rows, verdicts, approved_names):
+    """(holders with the proven points applied, the (aspect, field) pairs they write); verdicts holds only those."""
+    written, applied = [], {}
+    for point, verdict in verdicts.items():
+        if verdict["kind"] != "apply":
+            continue
+        aspect, ident = point.split("#")
+        row = rows.get(point, {})
+        held = row_held(row, verdict["live"])
+        if held:
+            written.append((aspect, held[0]))
+        if verdict["parses"] and not verdict["superseded"] and aspect + ".md" in approved_names:
+            item = {"ident": ident, "row": row, "live": verdict["live"], "level": verdict["page"]["level"]}
+            applied.setdefault(aspect, []).append(item)
+    for aspect, items in applied.items():
+        holders = overlaid(holders, aspect, items)
+    return holders, written
+
+
+def row_widens(aspect, row, before, after, written):
+    """True when the row adds a member to a list that the owner decided; layers is compared inside the aspect."""
+    field = row.get("field")
+
+    def entries(holders):
+        return [entry for stem, _, entry in holders.get(field, []) if field != "layers" or stem == aspect]
+
+    if field is None or not (
+        any(entry["section"] == "direction" or row_decided(entry) for entry in entries(before))
+        or any(name == field and (field != "layers" or stem == aspect) for stem, name in written)
+    ):
+        return False
+    listed = [entry["value"] for entry in entries(after)]
+    if field == "layers":
+        layers = [item for value in listed + [row["value"]] for item in value]
+        imported = {name for item in layers for name in item["imports"]}
+        starts = [(item["name"], re.split(r"[*?\[]", path)[0]) for item in layers for path in item["paths"]]
+
+        # A path matters when its layer may be imported or when it may hold a file of another layer.
+        def matters(layer, path):
+            start = re.split(r"[*?\[]", path)[0]
+            return layer in imported or any(
+                name != layer and (start.startswith(other) or other.startswith(start)) for name, other in starts
+            )
+
+        def members(value):
+            pairs = {(item["name"], "imports", name) for item in value for name in item["imports"]}
+            return pairs | {
+                (item["name"], "paths", path) for item in value for path in item["paths"] if matters(item["name"], path)
+            }
+    elif field in PAGE_PAIR_FIELDS:
+        def members(value):
+            return {(item["name"], item["value"]) for item in value}
+    else:
+        members = set
+    return bool(members(row["value"]).difference(*map(members, listed)))
+
+
+# The functions below call the context and lint text, which the record and check programs put before this one.
+def record_text(path, what):
+    try:
+        return page_read(path, what).decode("utf-8")
+    except UnicodeDecodeError:
+        raise PageInputError("%s is not UTF-8 text" % what)
+
+
+def record_blocks(folder):
+    """The archived blocks of the inbox archive of a directory; none without an archive."""
+    path = os.path.join(folder, "inbox", "archive.md")
+    if not proof_exists(path, "the inbox archive"):
+        return []
+    return proof_blocks(page_lines(record_text(path, "the inbox archive")))
+
+
+def record_question(body):
+    """The question lines of an archive block, else an empty list."""
+    try:
+        start = body.index("### Question")
+        end = body.index("### Answer", start + 1)
+    except ValueError:
+        return []
+    return body[start + 1:end]
+
+
+def record_asked(body):
+    """The point that the question of an archive block names, else None."""
+    for line in record_question(body):
+        if line.startswith("Question:"):
+            text = line[len("Question:"):].strip()
+            match = ROW_POINT.match(text)
+            return match.group(0) if match and text.startswith(":", match.end()) else None
+    return None
+
+
+def record_replaced(path):
+    """True when the record file exists and carries the mark of a later record."""
+    return is_record_file(path) and any(
+        line.startswith("- superseded by:") for line in page_lines(record_text(path, "a decision record"))
+    )
+
+
+def row_own_folder(task, project):
+    """The project argument of the proof of an own answer: one directory as task and project is a project."""
+    same = bool(project) and os.path.isdir(project) and os.path.samefile(project, task)
+    return task if same else ""
+
+
+def row_own_answers(task, project, page_dir):
+    """{point: proof} of the answers that the inbox archive of the task itself proves."""
+    folder = row_own_folder(task, project)
+    owns = {}
+    for point in sorted({record_asked(body) for _, body in record_blocks(task)} - {None}):
+        found = answer_proof(task, folder, page_dir, point)
+        if found is not None:
+            owns[point] = found
+    return owns
+
+
+def row_repeated(record_dir, stem, point, entries, claim, own, rule, field, value):
+    """True when an unproven item only repeats an older copy: what a newer record replaced must not come back."""
+    aspect, ident = point.split("#")
+    repeated = False
+    if claim and record_replaced(os.path.join(record_dir, "%s-%s.md" % (aspect, claim["question"]))):
+        written = "%s-%s" % (aspect, claim["question"])
+        repeated = (own is None or own["question"] == claim["question"]) and any(
+            copy["superseded"] == ident and copy["record"] == written and copy["rule"] == claim["label"]
+            and (field is None or row_holds(copy, None, field, value)) for copy in entries
+        )
+    # The row of a claim that proved nothing was written under the record of this task.
+    if not repeated and own is None and record_replaced(os.path.join(record_dir, stem + ".md")):
+        repeated = any(
+            copy["superseded"] == ident and copy["record"] == stem and row_holds(copy, rule, field, value)
+            for copy in entries
+        )
+    return repeated
+
+
+def row_verdicts(aspects, tree, pages, approved_names, rows, owns, task, project, unreadable):
+    """{point: verdict} in point order for every point with a row or an own answer, from the pages on disk. kind is
+    skip, refuse, unbound or apply. A page with a rule of unreadable has no entries. Writes nothing."""
+    page_dir = os.path.join(tree, pages)
+    record_dir = page_directory(tree, os.path.join(pages, "decisions"))
+    task_id = os.path.basename(task)
+    own_folder = row_own_folder(task, project)
+    claims = {}
+    for point in sorted(set(rows) | set(owns)):
+        row = rows.get(point, {})
+        # A row that names no question claims nothing and never takes the id of the own answer.
+        claim = None if row else owns.get(point)
+        proof = claim
+        if "question" in row:
+            claim = {"question": row["question"], "label": row["label"]}
+            found = answer_proof(task, project, page_dir, point, row["label"])
+            if found is not None and found["question"] == row["question"]:
+                proof = found
+        claims[point] = claim, proof
+
+    before = after = field_holders(tree, pages, approved_names)[0]
+    written = []
+    # Proven points come first: what they write bounds what an unproven row may list.
+    order = sorted(claims, key=lambda point: not claims[point][1])
+    unproven = next((point for point in order if not claims[point][1]), None)
+    books, verdicts = {}, {}
+    for point in order:
+        if point == unproven:
+            after, written = row_after(before, rows, verdicts, approved_names)
+        aspect, ident = point.split("#")
+        if aspect not in books:
+            books[aspect] = {"approval": None, "level": None}, [], False
+            path = os.path.join(page_dir, aspect + ".md")
+            if proof_exists(path, "the page"):
+                what = "the page %s" % page_shown("%s/%s.md" % (pages, aspect))
+                parsed = page_parse(page_read(path, what))
+                broken = {rule for _, rule, _ in parsed[2]}
+                if not broken.intersection(unreadable):
+                    books[aspect] = parsed[0], parsed[1], not broken.intersection(PAGE_PARSE_RULES)
+        page, entries, parses = books[aspect]
+        with_id = [entry for entry in entries if entry["id"] == ident]
+        live = next((entry for entry in with_id if entry["superseded"] is None), None)
+
+        row = rows.get(point, {})
+        own = owns.get(point)
+        claim, proof = claims[point]
+        field = row.get("field")
+        value = row.get("value")
+        if proof:
+            key, rule = proof["question"], proof["label"]
+        else:
+            key, rule = "%s-%s" % (task_id, ident), row.get("rule")
+        stem = "%s-%s" % (aspect, key)
+        target = os.path.join(record_dir, stem + ".md")
+        widens = not proof and row_widens(aspect, row, before, after, written)
+        level, needs = row_needs_owner(aspects, aspect, ident, page, live, row, own, widens)
+
+        kind, message = "skip", None
+        held = row_held(row, live) if proof else None
+        unbound = None
+        if held:
+            folder = project if row else own_folder
+            try:
+                answer_proof(task, folder, page_dir, point, proof["label"], held)
+            except ProofUnbound as exc:
+                unbound = "needs an owner answer and has none: %s" % exc
+        # The answer was recorded and has been replaced since.
+        if proof and record_replaced(target):
+            pass
+        # Before the skips below: an untied value is never accepted silently.
+        elif unbound:
+            kind, message = "unbound", unbound
+        # Written by an earlier run. A project answer proves nothing once the point is no longer open.
+        elif row_written(live, aspect, claim, field, value) and (own is None or own["question"] == claim["question"]):
+            pass
+        # The entry holds the choice already; a proved answer still replaces the mark of an agent.
+        elif live and row_holds(live, rule, field, value) and (live["by"] != "agent" if proof else own is None):
+            pass
+        elif not proof and row_repeated(record_dir, stem, point, entries, claim, own, rule, field, value):
+            pass
+        # A changed row of a replaced record is neither dropped silently nor written over that record.
+        elif not proof and own is None and record_replaced(target):
+            kind, message = "refuse", "the record of this task was replaced and the row states another value"
+        elif not proof and needs:
+            kind, message = "refuse", "needs an owner answer and has none"
+        else:
+            kind = "apply"
+        verdicts[point] = {
+            "kind": kind, "message": message, "level": level, "proof": proof, "key": key, "rule": rule,
+            "stem": stem, "target": target, "page": page, "live": live, "parses": parses,
+            "superseded": bool(with_id) and live is None,
+        }
+    return dict(sorted(verdicts.items()))
 PYEOF
 }
 
@@ -1081,6 +1383,7 @@ PYEOF
 direction_page_record() {
   local orig
   local tree="" task="" project="" pages="" aspects="" py="" rc=0
+  local scan="" rest="" line="" approved=""
   orig=("$@")
   shift
   while [ $# -gt 0 ]; do
@@ -1118,6 +1421,16 @@ direction_page_record() {
   [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
   [ "$rc" -eq 0 ] || return "$rc"
   task="$(direction_tree_path "$task")" || return 2
+  scan="$(direction_scan_pages "$tree" "$pages")" || return 2
+  rest="$scan"
+  while [ -n "$rest" ]; do
+    line="${rest%%$'\n'*}"
+    rest="${rest#"$line"}"
+    rest="${rest#$'\n'}"
+    if [ "${line%% *}" = approved ]; then
+      approved="$approved${line##*/}"$'\n'
+    fi
+  done
 
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
@@ -1128,41 +1441,6 @@ direction_page_record() {
   aspects="$(direction_aspects_load "$tree")" || return 2
   IFS= read -r -d '' py <<'PYEOF' || true
 RECORD_EVIDENCE = re.compile(r"[ \t]+(links|facts):(.*)")
-
-
-def record_text(path, what):
-    try:
-        return page_read(path, what).decode("utf-8")
-    except UnicodeDecodeError:
-        raise PageInputError("%s is not UTF-8 text" % what)
-
-
-def record_blocks(folder):
-    """The archived blocks of the inbox archive of a directory; none without an archive."""
-    path = os.path.join(folder, "inbox", "archive.md")
-    if not proof_exists(path, "the inbox archive"):
-        return []
-    return proof_blocks(page_lines(record_text(path, "the inbox archive")))
-
-
-def record_question(body):
-    """The question lines of an archive block, else an empty list."""
-    try:
-        start = body.index("### Question")
-        end = body.index("### Answer", start + 1)
-    except ValueError:
-        return []
-    return body[start + 1:end]
-
-
-def record_asked(body):
-    """The point that the question of an archive block names, else None."""
-    for line in record_question(body):
-        if line.startswith("Question:"):
-            text = line[len("Question:"):].strip()
-            match = ROW_POINT.match(text)
-            return match.group(0) if match and text.startswith(":", match.end()) else None
-    return None
 
 
 def record_options(body):
@@ -1257,13 +1535,6 @@ def record_head(text):
     return "" if end is None else "\n".join(text.split("\n")[:end + 1]) + "\n"
 
 
-def record_replaced(path):
-    """True when the record file exists and carries the mark of a later record."""
-    return is_record_file(path) and any(
-        line.startswith("- superseded by:") for line in page_lines(record_text(path, "a decision record"))
-    )
-
-
 def record_mark(path, stem, records, marks):
     """Adds the superseded by line to a record, once; two marks on one file accumulate."""
     pending = records if path in records else marks
@@ -1287,27 +1558,23 @@ def record_differs(path, data):
     return page_read(path, "an output file") != data
 
 
-def main(tree, pages, task, project):
+def main(tree, pages, task, project, approved_text):
     document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     aspects = {aspect["id"]: aspect for aspect in document["aspects"]}
     limits = {ident: aspects[ident]["page_size_limit"] for ident in aspects}
     page_dir = page_directory(tree, pages)
     record_dir = page_directory(tree, os.path.join(pages, "decisions"))
-    task_id = os.path.basename(task)
 
     row_path = os.path.join(task, "execution", "aspect-decisions.md")
     rows = {}
     if proof_exists(row_path, "the row file"):
         rows = row_parse(page_read(row_path, "the row file"), row_path)
-    # One directory as task and project is a project for the proof rule.
-    same = bool(project) and os.path.isdir(project) and os.path.samefile(project, task)
-    owns = {}
-    for point in sorted({record_asked(body) for _, body in record_blocks(task)} - {None}):
-        found = answer_proof(task, task if same else "", page_dir, point)
-        if found is not None:
-            owns[point] = found
+    owns = row_own_answers(task, project, page_dir)
     if not rows and not owns:
         return 0
+    # Every verdict is taken from the pages on disk, before the first edit.
+    approved_names = [name for name in approved_text.split("\n") if name]
+    verdicts = row_verdicts(aspects, tree, pages, approved_names, rows, owns, task, project, ("page-format",))
 
     books = {}
     records = {}
@@ -1319,67 +1586,23 @@ def main(tree, pages, task, project):
         book = books.get(aspect)
         if book is None:
             book = books[aspect] = record_page(page_dir, aspect, point)
-        page, entries = page_parse(book["text"].encode("utf-8"))[:2]
+        entries = page_parse(book["text"].encode("utf-8"))[1]
         with_id = [entry for entry in entries if entry["id"] == ident]
         live = next((entry for entry in with_id if entry["superseded"] is None), None)
         if with_id and live is None:
             refused.append("%s: every entry with this id is superseded" % shown)
             continue
 
+        verdict = verdicts[point]
+        if verdict["kind"] == "skip":
+            continue
+        if verdict["kind"] in ("refuse", "unbound"):
+            refused.append("%s: %s" % (shown, verdict["message"]))
+            continue
         row = rows.get(point, {})
-        own = owns.get(point)
-        # A row that names no question claims nothing and never takes the id of the own answer.
-        claim = None if row else own
-        proof = None if row else own
-        if "question" in row:
-            claim = {"question": row["question"], "label": row["label"]}
-            found = answer_proof(task, project, page_dir, point, row["label"])
-            if found is not None and found["question"] == row["question"]:
-                proof = found
-        field = row.get("field")
-        value = row.get("value")
-        if proof:
-            taker, key, rule = "owner", proof["question"], proof["label"]
-        else:
-            taker, key, rule = "agent", "%s-%s" % (task_id, ident), row.get("rule")
-        stem = "%s-%s" % (aspect, key)
-        target = os.path.join(record_dir, stem + ".md")
-
-        # Written by an earlier run. A project answer proves nothing once the point is no longer open.
-        if row_written(live, aspect, claim, field, value) and (own is None or own["question"] == claim["question"]):
-            continue
-        # The entry holds the choice already; a proved answer still replaces the mark of an agent.
-        if live and row_holds(live, rule, field, value) and (live["by"] != "agent" if proof else own is None):
-            continue
-        # The answer was recorded and has been replaced since.
-        if proof and record_replaced(target):
-            continue
-        if not proof:
-            # A later run must not bring back what a newer record replaced: the item only repeats an older copy.
-            repeated = False
-            if claim and record_replaced(os.path.join(record_dir, "%s-%s.md" % (aspect, claim["question"]))):
-                written = "%s-%s" % (aspect, claim["question"])
-                repeated = (own is None or own["question"] == claim["question"]) and any(
-                    copy["superseded"] == ident and copy["record"] == written and copy["rule"] == claim["label"]
-                    and (field is None or row_holds(copy, None, field, value)) for copy in entries
-                )
-            # The row of a claim that proved nothing was written under the record of this task.
-            if not repeated and own is None and record_replaced(target):
-                repeated = any(
-                    copy["superseded"] == ident and copy["record"] == stem and row_holds(copy, rule, field, value)
-                    for copy in entries
-                )
-            if repeated:
-                continue
-            # A changed row of a replaced record is neither dropped silently nor written over that record.
-            if own is None and record_replaced(target):
-                refused.append("%s: the record of this task was replaced and the row states another value" % shown)
-                continue
-
-            needs = row_needs_owner(aspects, aspect, ident, page, live, row, own)[1]
-            if needs:
-                refused.append("%s: needs an owner answer and has none" % shown)
-                continue
+        held = row_held(row, live)
+        proof, key, rule, stem, target = (verdict[name] for name in ("proof", "key", "rule", "stem", "target"))
+        taker = "owner" if proof else "agent"
 
         old = live or {}
         fields = {
@@ -1390,12 +1613,10 @@ def main(tree, pages, task, project):
             "record": stem,
             "check": old.get("check"),
             "source": stem if old.get("section") == "direction" else old.get("source"),
-            "field": field or old.get("field"),
+            "field": held[0] if held else None,
         }
-        if field:
-            fields["value"] = json.dumps(value, ensure_ascii=False)
-        elif old.get("field"):
-            fields["value"] = json.dumps(old["value"], ensure_ascii=False)
+        if held:
+            fields["value"] = json.dumps(held[1], ensure_ascii=False)
         new = ["- %s: %s" % (name, content) for name, content in fields.items() if content]
 
         # Lines keep their "\r", so that an untouched line keeps its bytes.
@@ -1488,7 +1709,7 @@ except BaseException as exc:
     sys.exit(2)
 PYEOF
   retro_py "$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_context_py)"$'\n'"$(direction_aspects_py)"$'\n'"$(direction_page_rows_py)"$'\n'"$py" \
-    "$tree" "$pages" "$task" "$project" <<<"$aspects" || rc=$?
+    "$tree" "$pages" "$task" "$project" "$approved" <<<"$aspects" || rc=$?
   case "$rc" in
     0 | 1 | 2) return "$rc" ;;
   esac

@@ -69,7 +69,10 @@ ask() {
   shift 3
   for label in "$@"; do
     options[${#options[@]}]=--option
-    options[${#options[@]}]="$label|||"
+    case "$label" in
+      *'|'*) options[${#options[@]}]="$label" ;;
+      *) options[${#options[@]}]="$label|||" ;;
+    esac
   done
   QID="$("$I" ask --task-dir "$dir" --id-prefix "$prefix" --text "$text" ${options[@]+"${options[@]}"})"
 }
@@ -227,7 +230,8 @@ t_assert_exit 1 grep -qxF -- '### import-order' "$TREE/docs/direction/$C.md"
 # ---- A proven answer for an `ask` row (A-3, A-5)
 new_case
 use_rows ask-claimed.md
-ask "$TASK" card "$store: which store? Begin the answer with one option label." 'Use SQLite' 'Use plain files'
+ask "$TASK" card "$store: which store? Begin the answer with one option label." \
+  'Use SQLite||||value: dependencies ["org.xerial:sqlite-jdbc"]' 'Use plain files'
 answer "$TASK" 'Use SQLite. Keep it small.'
 apply_inbox "$TASK"
 run_record "$TREE" "$TASK"
@@ -283,7 +287,7 @@ expect_refused "row that claims an answer without a label" 1 "$S#cache: $needs" 
 project="$KIT_REPO/.tasks/ABC-900-shop"
 mkdir -p "$project" "$HARNESS_BOARD_DIR/cards"
 ask "$project" ABC-900-shop "$store: which store? Begin the answer with one option label." \
-  'Use SQLite' 'Use plain files'
+  'Use SQLite||||value: dependencies ["org.xerial:sqlite-jdbc"]' 'Use plain files'
 project_qid="$QID"
 answer "$project" 'Use SQLite.'
 apply_inbox "$project"
@@ -457,7 +461,10 @@ expect_ok "project answer replaced, first task"
 block="$(entry_block "$TREE/docs/direction/$S.md" data-store)"
 has_line "project answer replaced, first task" "$block" '- rule: Use SQLite'
 has_line "project answer replaced, first task" "$block" "- record: $S-$project_qid"
-answered "$second" "$store" 'Use plain files.' 'Use SQLite' 'Use plain files'
+answered "$second" "$store" 'Use plain files.' \
+  'Use SQLite||||value: dependencies ["org.xerial:sqlite-jdbc"]' \
+  'Use plain files||||value: dependencies []'
+add_row "$store" 'rule: Use plain files' 'field: dependencies' 'value: []' 'question: card-Q1' 'label: Use plain files'
 run_record "$TREE" "$second"
 expect_ok "project answer replaced, second task"
 rerun_kept "rerun after a project answer was replaced" "$store" "$project_qid" card-Q1 'Use plain files'

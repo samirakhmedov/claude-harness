@@ -99,7 +99,11 @@ use_rows() {
 }
 
 # claim <fixture name> <label>: the claimed row file that names the question QID and the label.
-claim() { use_rows "$1" -e "s/@QID@/$QID/" -e "s/@LABEL@/$2/"; }
+claim() {
+  local name="$1" label="$2"
+  shift 2
+  use_rows "$name" -e "s/@QID@/$QID/" -e "s/@LABEL@/$label/" "$@"
+}
 
 # answered <dir> <id prefix> <point> <reply> <label>...: files the question with harness-inbox, answers it, applies the
 # answer to the archive of the directory and sets QID.
@@ -109,7 +113,10 @@ answered() {
   shift 4
   for label in "$@"; do
     options[${#options[@]}]=--option
-    options[${#options[@]}]="$label|||"
+    case "$label" in
+      *'|'*) options[${#options[@]}]="$label" ;;
+      *) options[${#options[@]}]="$label|||" ;;
+    esac
   done
   QID="$("$I" ask --task-dir "$dir" --id-prefix "$prefix" \
     --text "$point: which one? Begin the answer with one option label." ${options[@]+"${options[@]}"})"
@@ -197,7 +204,8 @@ t_assert_eq "blocked $X#dependencies -"$'\n'"blocked $X#dependencies -" "$(recor
 
 new_case
 plant_right_pad
-answered "$task" card "$X#dependencies" 'Allow right-pad.' 'Allow' 'Allow right-pad'
+answered "$task" card "$X#dependencies" 'Allow right-pad.' 'Allow' \
+  'Allow right-pad||||value: dependencies ["left-pad","right-pad"]'
 claim dependencies-claimed.md 'Allow right-pad'
 pend
 expect "case 5" 0 "$pending_ask"
@@ -450,7 +458,7 @@ page_edit "$page" '$0 == "### dependencies" { skip = 1; cut = 1 }
   END { exit !(cut && added) }'
 use_rows dependencies.md -e 's/#dependencies$/#padding/' -e 's/^- value: .*/- value: ["right-pad"]/'
 pend
-expect "case 33, a direction statement holds the field" 1 "blocked $X#statement $R $DEP"
+expect "case 33, a direction statement holds the field" 1 "blocked $X#statement $R $DEP"$'\n'"blocked $X#padding $R $ROW"
 
 new_case
 dar
@@ -463,9 +471,9 @@ expect "case 34, the row causes a finding" 1 \
 new_case
 plant_import
 dar
-answered "$task" card "$X#layers" 'Narrow the layer.' 'Narrow the layer' 'Keep the layer'
 narrow='[{"name":"web","paths":["packages/web/index.js"],"imports":[]},'
 narrow+='{"name":"util","paths":["packages/util/**"],"imports":[]}]'
+answered "$task" card "$X#layers" 'Narrow the layer.' "Narrow the layer||||value: layers $narrow" 'Keep the layer'
 use_rows layers.md -e "s|^- value: .*|- value: $narrow|"
 {
   printf -- '- question: %s\n- label: Narrow the layer\n\n' "$QID"
@@ -474,6 +482,216 @@ use_rows layers.md -e "s|^- value: .*|- value: $narrow|"
 } >>"$task/execution/aspect-decisions.md"
 pend
 expect "case 35, the finding returns with all rows applied" 1 "blocked $X#layers $R $IMPORT"
+
+# ---- A row whose record a newer task replaced is not pending
+new_case
+dar
+plant_right_pad
+use_rows dependencies.md
+run_record "replaced record, first task"
+first="$task"
+task="$c/.tasks/ABC-900-other"
+mkdir -p "$task/execution"
+use_rows dependencies.md -e 's/^- value: .*/- value: ["left-pad"]/'
+run_record "replaced record, second task"
+task="$first"
+pend
+expect "replaced record, build" 1 "$blocked_dar"
+run_record "replaced record, rerun"
+plain
+expect "replaced record, close" 1 "$blocked_dar"
+
+# ---- An owner answer without a row gives the same lines at build and at close
+new_case
+# shellcheck disable=SC2016 # an awk program, not a shell expansion
+page_edit "$page" '/^### / { at = $0 }
+  at == "### modules" && /^- state:/ { $0 = "- state: open"; hit = 1 }
+  { print }
+  END { exit !hit }'
+put packages/api/package.json '{"name": "api"}'
+answered "$task" card "$X#modules" 'Keep the modules.' 'Keep the modules||||value: modules ["web"]' 'Add a module'
+pend
+t_assert_eq 1 "$RC" "rowless answer, build: exit (stderr: $ERR)"
+t_assert_contains "$FOUND" "new module: api" "rowless answer, build: the finding"
+built="$FOUND"
+run_record "rowless answer"
+plain
+expect "rowless answer, close" 1 "$built"
+
+# ---- An owner answer covers a point only with the value that the chosen option states
+UNNAMED="$ROW: the chosen option names no value"
+OTHER="$ROW: the row states another value than the chosen option"
+HELD="$ROW: the page holds another value than the chosen option"
+needs="needs an owner answer and has none"
+
+# record_refused <label> <needle>: record exits 1, names the needle on stderr and leaves every file as it was.
+record_refused() {
+  local rc=0 before
+  before="$(snapshot)"
+  "$BASH" "$entry" record --tree "$c" --task-dir "$task" </dev/null >"$w/out" 2>"$w/err" || rc=$?
+  t_assert_eq 1 "$rc" "$1: record exit (stderr: $(cat "$w/err"))"
+  t_assert_contains "$(cat "$w/err")" "$2" "$1: record stderr"
+  t_assert_eq "$before" "$(snapshot)" "$1: record changed a file"
+}
+
+other=('Allow right-pad||||value: dependencies ["left-pad","right-pad"]' 'Reject||||value: dependencies ["left-pad"]')
+
+new_case
+plant_right_pad
+answered "$task" card "$X#dependencies" 'Reject.' "${other[@]}"
+claim dependencies-claimed.md Reject
+pend
+expect "tie other value, build" 1 "$blocked_ask"$'\n'"blocked $X#dependencies $A $OTHER"
+plain
+expect "tie other value, close" 1 "$blocked_ask"$'\n'"blocked $X#dependencies $A $OTHER"
+record_refused "tie other value" \
+  "$X#dependencies: $needs: the row states another value than the chosen option"
+
+new_case
+answered "$task" card "$X#dependencies" 'Reject.' "${other[@]}"
+claim dependencies-claimed.md Reject -e 's/^- value: .*/- value: ["left-pad"]/'
+pend
+expect "tie chosen value, build" 0 ""
+run_record "tie chosen value"
+plain
+expect "tie chosen value, close" 0 ""
+
+new_case
+plant_right_pad
+answered "$task" card "$X#dependencies" 'Allow right-pad.' 'Allow' 'Allow right-pad'
+claim dependencies-claimed.md 'Allow right-pad'
+pend
+expect "tie old archive, build" 1 "$blocked_ask"$'\n'"blocked $X#dependencies $A $UNNAMED"
+plain
+expect "tie old archive, close" 1 "$blocked_ask"$'\n'"blocked $X#dependencies $A $UNNAMED"
+record_refused "tie old archive" "names no value"
+
+new_case
+dar
+plant_right_pad
+answered "$task" card "$X#dependencies" 'Reject.' "${other[@]}"
+claim dependencies-claimed.md Reject
+pend
+expect "tie dar other value, build" 1 "$blocked_dar"$'\n'"blocked $X#dependencies $R $OTHER"
+record_refused "tie dar other value" \
+  "$X#dependencies: $needs: the row states another value than the chosen option"
+
+new_case
+plant_right_pad
+answered "$task" card "$X#dependencies" 'Allow right-pad.' 'Allow right-pad||||value: dependencies {"name": "right-pad"}'
+claim dependencies-claimed.md 'Allow right-pad'
+pend
+expect "tie malformed value, build" 1 "$blocked_ask"$'\n'"blocked $X#dependencies $A $UNNAMED"
+
+# padding_entry <state> [awk statements]: adds the entry padding, whose value of dependencies is right-pad.
+padding_entry() {
+  # shellcheck disable=SC2016 # an awk program, not a shell expansion
+  page_edit "$page" '$0 == "### modules" { print "### padding"; print "- state: '"$1"'"; '"${2:-}"' print "- field: dependencies"; print "- value: [\"right-pad\"]"; print ""; hit = 1 } { print } END { exit !hit }'
+}
+kept=('Allow right-pad||||value: dependencies ["right-pad"]' 'Reject||||value: dependencies []')
+nofield=(-e 's/#dependencies$/#padding/' -e 's/^- field: .*/- rule: Allow right-pad./' -e '/^- value: /d')
+kept_needle="$X#padding: $needs: the page holds another value than the chosen option"
+
+new_case
+plant_right_pad
+padding_entry open
+answered "$task" card "$X#padding" 'Reject.' "${kept[@]}"
+claim dependencies-claimed.md Reject "${nofield[@]}"
+pend
+expect "tie kept value row, build" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $HELD"
+plain
+expect "tie kept value row, close" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $HELD"
+record_refused "tie kept value row" "$kept_needle"
+
+new_case
+plant_right_pad
+padding_entry open
+answered "$task" card "$X#padding" 'Reject.' "${kept[@]}"
+pend
+expect "tie kept value no row, build" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $HELD"
+plain
+expect "tie kept value no row, close" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $HELD"
+record_refused "tie kept value no row" "$kept_needle"
+
+# agent_padding: a decide-and-report page whose entry padding an agent decided.
+agent_padding() {
+  dar
+  plant_right_pad
+  padding_entry decided 'print "- rule: Pad."; print "- by: agent"; print "- record: architecture-and-stack-ABC-1-x-padding";'
+}
+
+new_case
+agent_padding
+answered "$task" card "$X#padding" 'Reject.' "${kept[@]}"
+claim dependencies-claimed.md Reject "${nofield[@]}"
+pend
+expect "tie kept value agent entry, build" 1 "blocked $X#padding $R $HELD"
+plain
+expect "tie kept value agent entry, close" 1 "blocked $X#padding $R $HELD"
+record_refused "tie kept value agent entry" "$kept_needle"
+
+new_case
+agent_padding
+answered "$task" card "$X#padding" 'Reject.' "${kept[@]}"
+claim dependencies-claimed.md Reject -e 's/#dependencies$/#padding/' -e 's/^- value: .*/- value: []/'
+run_record "tie kept value control"
+block="$(awk '$0 == "### padding" { on = 1; print; next } on && /^##/ { exit } on { print }' "$c/$page")"
+t_assert_contains "$block" "- value: []" "tie kept value control: the value of padding"
+plain
+expect "tie kept value control, close" 1 "$blocked_dar"
+
+new_case
+plant_right_pad
+padding_entry open
+answered "$task" card "$X#padding" 'Reject.' 'Allow right-pad' 'Reject'
+pend
+expect "tie kept value old archive, build" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $UNNAMED"
+plain
+expect "tie kept value old archive, close" 1 "$blocked_ask"$'\n'"blocked $X#padding $A $UNNAMED"
+record_refused "tie kept value old archive" "names no value"
+
+# ---- An unproven row does not widen a list whose value the owner decided
+new_case
+dar
+# shellcheck disable=SC2016 # an awk program, not a shell expansion
+page_edit "$page" '/^### / { at = $0 }
+  at == "### dependencies" && /^- state:/ { $0 = "- state: decided"; hit = 1 }
+  { print }
+  END { exit !hit }'
+plant_right_pad
+use_rows dependencies.md -e 's/#dependencies$/#padding/' -e 's/^- value: .*/- value: ["right-pad"]/'
+pend
+expect "owner list entry, build" 1 "$blocked_dar"$'\n'"blocked $X#padding $R $ROW"
+plain
+expect "owner list entry, close" 1 "$blocked_dar"
+record_refused "owner list entry" "$X#padding: $needs"
+
+new_case
+dar
+plant_right_pad
+answered "$task" card "$X#dependencies" 'Reject.' "${other[@]}"
+claim dependencies-claimed.md Reject -e 's/^- value: .*/- value: ["left-pad"]/'
+{
+  printf '\n'
+  sed -e '1,2d' -e 's/#dependencies$/#padding/' -e 's/^- value: .*/- value: ["right-pad"]/' "$fx/rows/dependencies.md"
+} >>"$task/execution/aspect-decisions.md"
+pend
+expect "owner list proven, build" 1 "$blocked_dar"$'\n'"blocked $X#padding $R $ROW"
+record_refused "owner list proven" "$X#padding: $needs"
+
+new_case
+dar
+plant_import
+# shellcheck disable=SC2016 # an awk program, not a shell expansion
+page_edit "$page" '/^### / { at = $0 }
+  at == "### layers" && /^- state:/ { $0 = "- state: decided"; hit = 1 }
+  { print }
+  END { exit !hit }'
+use_rows layers.md -e 's/#layers$/#more-layers/' \
+  -e 's|^- value: .*|- value: [{"name":"web","paths":["packages/web/**","packages/util/**"],"imports":[]}]|'
+pend
+expect "owner list layers, build" 1 "blocked $X#layers $R $IMPORT"$'\n'"blocked $X#more-layers $R $ROW"
+record_refused "owner list layers" "$X#more-layers: $needs"
 
 # ---- The check program is one argument of python3, which Linux limits to 131072 bytes
 mkdir -p "$w/bin"
