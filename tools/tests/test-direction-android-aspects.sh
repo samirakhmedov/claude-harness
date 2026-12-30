@@ -242,7 +242,7 @@ done
 verify="$root/plugins/harness/bin/harness-verify"
 capture bash "$verify" research-lint "$readme"
 t_assert_eq 0 "$RC" "fact record: exit"
-t_assert_contains "$OUT" "7 claim(s)" "fact record: claim count"
+t_assert_contains "$OUT" "12 claim(s)" "fact record: claim count"
 
 broken="$io/README.md"
 sed '/^F-1 /s/ retrieved [0-9-]*;//' "$readme" >"$broken"
