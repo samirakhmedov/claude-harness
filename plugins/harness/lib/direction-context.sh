@@ -7,9 +7,9 @@
 # Functions:
 #   direction_context_py
 #       prints the shared Python for a module to put before its own program, after retro_common_py and
-#       direction_page_py. It defines answer_proof(task_dir, project_dir, pages_dir, point, claim=""), which
-#       returns {"question": <id>, "label": <label>} or None and raises PageInputError on refused or unreadable
-#       input. For the selection it defines select_rule(plugin root), which returns (areas_overlap, norm_area) as
+#       direction_page_py. It defines answer_proof(task_dir, project_dir, pages_dir, point, claim="", held=None),
+#       which returns {"question": <id>, "label": <label>} or None and raises PageInputError on refused or unreadable
+#       input, and ProofUnbound when held is given and the chosen option does not state it. For the selection it defines select_rule(plugin root), which returns (areas_overlap, norm_area) as
 #       loaded from bin/harness-project, and select_pages(tree, approved, paths, overlap, norm), which returns
 #       [(page path, page bytes, entries)] of the approved pages that govern one of the paths. Both raise
 #       PageInputError.
@@ -60,6 +60,9 @@
 #     One directory given as task and project is a project.
 #   - The answer begins with an option label of the question. The longest such label counts and must be followed
 #     by the end of the answer or by a character that is not a letter or digit. Comparison is exact.
+#   - A caller that passes held, the field and value that the entry will hold, gets the proof only when the "facts:"
+#     line of the option with that label starts with "value: <field> <one line of JSON>", followed by its end or by
+#     ";", and that field and value are the held ones (row_canonical). Else ProofUnbound, never a proof.
 
 direction_context_py() {
   cat <<'PYEOF'
@@ -69,6 +72,12 @@ PROOF_HEADING = re.compile(r"##[ \t]+(\S.*?)[ \t]*")
 PROOF_ARCHIVED = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*-Q[0-9]+) \(archived [0-9]{4}-[0-9]{2}-[0-9]{2}\)")
 PROOF_OPTIONS = re.compile(r"Options:[ \t]*")
 PROOF_LABEL = re.compile(r"- label:(.*)")
+PROOF_FACTS = re.compile(r"[ \t]+facts:(.*)")
+PROOF_VALUE = re.compile(r"value: ([a-z_]+) ")
+
+
+class ProofUnbound(Exception):
+    """A label proof whose chosen option does not state the value that the entry will hold."""
 
 
 def proof_exists(path, what):
@@ -98,8 +107,24 @@ def proof_blocks(lines):
     return blocks
 
 
+def proof_value(text):
+    """(field, value) that the facts text of an option states, else None."""
+    match = PROOF_VALUE.match(text)
+    if not match or (match.group(1) != "layers" and match.group(1) not in PAGE_CENSUS_FIELDS):
+        return None
+    rest = text[match.end():]
+    try:
+        end = json.JSONDecoder().raw_decode(rest)[1]
+    except (ValueError, RecursionError):
+        return None
+    ok, value = page_decode(rest[:end])
+    if rest[end:end + 1] not in ("", ";") or not ok or not page_value_ok(match.group(1), value):
+        return None
+    return match.group(1), value
+
+
 def proof_named(body, point):
-    """Returns (option labels, answer) when the block names the point, else None."""
+    """Returns (option labels, answer, stated value or None per label) when the block names the point, else None."""
     try:
         start = body.index("### Question")
         end = body.index("### Answer", start + 1)
@@ -109,20 +134,27 @@ def proof_named(body, point):
     asked = [line[len("Question:"):].strip() for line in question if line.startswith("Question:")]
     if not asked or not asked[0].startswith(point + ":"):
         return None
-    labels = []
-    options = False
+    labels, stated = [], []
+    options = labelled = False
     for line in question:
         if PROOF_OPTIONS.fullmatch(line):
             options = True
             continue
         match = PROOF_LABEL.fullmatch(line)
-        if options and match and match.group(1).strip():
-            labels.append(match.group(1).strip())
-    return labels, "\n".join(body[end + 1:]).strip()
+        if options and match:
+            labelled = bool(match.group(1).strip())
+            if labelled:
+                labels.append(match.group(1).strip())
+                stated.append(None)
+            continue
+        facts = PROOF_FACTS.fullmatch(line)
+        if labelled and facts:
+            stated[-1] = proof_value(facts.group(1).strip())
+    return labels, "\n".join(body[end + 1:]).strip(), stated
 
 
 def proof_deciding(folder, point):
-    """(question id, labels, answer) of the last block of the directory's archive that names the point, else None."""
+    """(question id, labels, answer, stated values) of the last block of the directory's archive that names the point, else None."""
     path = os.path.join(folder, "inbox", "archive.md")
     if not proof_exists(path, "the inbox archive"):
         return None
@@ -149,7 +181,7 @@ def proof_open(pages_dir, aspect, ident):
     return bool(found) and all(item == ("open", None) for item in found)
 
 
-def answer_proof(task_dir, project_dir, pages_dir, point, claim=""):
+def answer_proof(task_dir, project_dir, pages_dir, point, claim="", held=None):
     ids = point.split("#")
     if len(ids) != 2 or not all(PAGE_ID.fullmatch(part) for part in ids):
         raise PageInputError("the point must be <aspect-id>#<entry-id>")
@@ -167,7 +199,7 @@ def answer_proof(task_dir, project_dir, pages_dir, point, claim=""):
         found = proof_deciding(project_dir, point)
     if found is None:
         return None
-    question_id, labels, answer = found
+    question_id, labels, answer, stated = found
     if from_project and not proof_open(pages_dir, *ids):
         return None
 
@@ -175,6 +207,17 @@ def answer_proof(task_dir, project_dir, pages_dir, point, claim=""):
     rest = answer[len(label):]
     if not label or (rest and rest[0].isalnum()) or (claim and claim != label):
         return None
+    # row_canonical is defined only in the programs that pass held: record and check.
+    if held is not None:
+        chosen = [item for name, item in zip(labels, stated) if name == label]
+        if None in chosen or any(item != chosen[0] for item in chosen):
+            raise ProofUnbound("the chosen option names no value")
+        field, value = chosen[0]
+        if field != held[0] or row_canonical(field, value) != row_canonical(field, held[1]):
+            raise ProofUnbound(
+                "the row states another value than the chosen option" if held[2]
+                else "the page holds another value than the chosen option"
+            )
     return {"question": question_id, "label": label}
 
 

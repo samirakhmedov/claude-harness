@@ -6,13 +6,17 @@
 # executed. Sourcing only defines direction_check. Bash 3.2 compatible, Python 3.11 standard library only.
 #
 # Usage: harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
-#   --pending needs --task-dir. Only with it are the rows of <task dir>/execution/aspect-decisions.md read. A row is
-#   proven when an archived owner answer holds its question and label; it is an agent row when it is not proven and
-#   does not need the owner. A structure, recorded fact, rule tool or import finding is covered, and so pending, when
-#   it is gone with the rows of its aspect applied to the pages in memory as `record` writes them and stays gone with
-#   the rows of every aspect applied. A finding whose level is not decide-and-report, or whose entry is in
-#   ## Direction, is covered by proven rows only; any other also by agent rows. A finding that appears only with every
-#   row applied is added as blocked. Lint, removal, enforcer and document findings are never pending.
+#   --pending needs --task-dir. With --task-dir the rows of <task dir>/execution/aspect-decisions.md and the owner
+#   answers of <task dir>/inbox/archive.md are read. Without --pending only a point whose chosen option does not state
+#   the value of its entry is reported and nothing is applied; all that follows here holds with --pending only.
+#   An answer without a row is applied like a row. Each point follows the verdict of `record`: what it skips is
+#   nothing, what it refuses is a row finding, what it writes is applied. An applied row is proven when an archived
+#   owner answer holds its question and label (without a row: the answer itself), else it is an agent row. A
+#   structure, recorded fact, rule tool or import finding is covered, and so pending, when it is gone with the rows of
+#   its aspect applied to the pages in memory as `record` writes them and stays gone with the rows of every aspect
+#   applied. A finding whose level is not decide-and-report, or whose entry is in ## Direction, is covered by proven
+#   rows only; any other also by agent rows. A finding that appears only with every row applied is added as blocked.
+#   Lint, removal, enforcer and document findings are never pending.
 #
 # Flow:
 #   1. Entry lookups: tree, project, pages directory, and direction_scan_pages for the refusals and the approved list.
@@ -77,9 +81,14 @@
 # run prints only the not scanned and report lines. Errors go to stderr.
 #   blocked <id> aspect=<aspect-id> level=<level>: <detail>
 #   pending <id> aspect=<aspect-id> level=<level>: <detail>          a covered finding, only with --pending
-# An unproven row that needs the owner and whose choice the page does not hold is a finding of its own, after the
-# documentation findings, in point order, with its point as <id> and <detail>
+# A point that `record` refuses, with or without a row, is a finding of its own, after the documentation findings, in
+# point order, with its point as <id> and <detail> one of
 #   execution/aspect-decisions.md: needs an owner answer and has none
+#   execution/aspect-decisions.md: the record of this task was replaced and the row states another value
+#   execution/aspect-decisions.md: needs an owner answer and has none: the chosen option names no value
+#   execution/aspect-decisions.md: needs an owner answer and has none: the row states another value than the chosen option
+#   execution/aspect-decisions.md: needs an owner answer and has none: the page holds another value than the chosen option
+# The last three also appear without --pending.
 # <id> is the lint rule name (page_parse and page_lint), the page stem for a removal, else <aspect-id>#<entry-id>.
 # For a recorded fact, <id> names the fact entry and <detail> is, with <name>=<value> for a pair field,
 #   recorded fact differs: <field> not on the page: <name>           the census holds it, the entry does not
@@ -110,9 +119,10 @@
 # A report line names a live, non-open rules entry of an approved page that parses and whose check value is known. It
 # is no finding and does not change the exit code:
 #   enforced elsewhere: <aspect-id>#<entry-id> (<check value>)       `rubric item` or `existing gate`
-#   unenforced: <aspect-id>#<entry-id>                               `none exists yet` that does not resolve, or
-#                                                                      `import rules` while the aspect has no declared
-#                                                                      layer and no project test
+#   unenforced: <aspect-id>#<entry-id>                               `none exists yet` that does not resolve; or, while
+#                                                                      the aspect has no declared layer and no project
+#                                                                      test, `import rules` or `none exists yet` that
+#                                                                      resolves to `native scan` or a tool enforcer
 #
 # Native scan: readers exist for Python, Java, Kotlin, JavaScript and TypeScript; the case of an extension does not
 # change the language of a file. It does not see: a fully qualified name used without an import, a JVM reference
@@ -452,29 +462,6 @@ def removal_lines(pages, approved_names, base_names, base_page, aspects):
         detail = "approved page removed: %s" % page_shown("%s/%s" % (pages, name))
         lines.append(check_line(masked(stem), stem, level, detail))
     return lines
-
-
-def field_holders(tree, pages, approved_names):
-    """({field: [(stem, page level, entry)]}, [(stem, page level, rules entry)]).
-
-    Both hold the live, non-open entries of the approved pages that parse.
-    """
-    held = {}
-    rules = []
-    for name in sorted(approved_names, key=lambda item: item[:-len(".md")]):
-        data = page_read(os.path.join(tree, pages, name), "the page %s" % page_shown("%s/%s" % (pages, name)))
-        page, entries, problems, _ = page_parse(data)
-        if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems):
-            continue
-        for entry in entries:
-            if entry["superseded"] is not None or entry["state"] == "open":
-                continue
-            holder = (name[:-len(".md")], page["level"], entry)
-            if entry["field"] is not None:
-                held.setdefault(entry["field"], []).append(holder)
-            if entry["section"] == "rules":
-                rules.append(holder)
-    return held, rules
 
 
 def platform_differences(label, items, approved):
@@ -1123,9 +1110,13 @@ def report_lines(aspects, sets, rules, decided):
             continue
         value = resolved_check(aspects, stem, entry)
         ident = rule_place(aspects, rule)[0]
+        # Without a layer and a project test nothing runs the enforcer that `none exists yet` resolved to.
+        idle = value == "import rules" or (entry["check"] == UNCHECKED and (
+            value == NATIVE or any(check.get("enforcer") == value for check in tool_checks(aspects, stem))
+        ))
         if value in ("rubric item", "existing gate"):
             lines.append("enforced elsewhere: %s (%s)" % (ident, value))
-        elif value == UNCHECKED or (value == "import rules" and stem not in layered and stem not in decided):
+        elif value == UNCHECKED or (idle and stem not in layered and stem not in decided):
             lines.append("unenforced: %s" % ident)
     return lines
 
@@ -1651,85 +1642,34 @@ def union(passes, name):
     return list(dict.fromkeys(item for result in passes for item in result[name]))
 
 
-def row_states(aspects, tree, pages, approved_names, task, project):
-    """({aspect: [row to apply]}, [row finding]) of the row file of the task, both in point order."""
+def row_states(aspects, tree, pages, approved_names, task, project, pending):
+    """({aspect: [row to apply]}, [row finding]) of the rows and own answers of the task, both in point order.
+    Without pending only the unbound findings."""
     applied, found = {}, []
     path = os.path.join(task, "execution", "aspect-decisions.md")
-    if not proof_exists(path, "the row file"):
+    rows = {}
+    if proof_exists(path, "the row file"):
+        rows = row_parse(page_read(path, "the row file"), path)
+    owns = row_own_answers(task, project, os.path.join(tree, pages))
+    if not rows and not owns:
         return applied, found
-    rows = row_parse(page_read(path, "the row file"), path)
-    page_dir = os.path.join(tree, pages)
-    # One directory as task and project is a project for the proof rule.
-    same = bool(project) and os.path.isdir(project) and os.path.samefile(project, task)
-    for point in sorted(rows):
-        row = rows[point]
+    verdicts = row_verdicts(aspects, tree, pages, approved_names, rows, owns, task, project, PAGE_PARSE_RULES)
+    for point, verdict in verdicts.items():
         aspect, ident = point.split("#")
-        name = aspect + ".md"
-        page_path = os.path.join(page_dir, name)
-        page, entries, parses = {"approval": None, "level": None}, [], False
-        if proof_exists(page_path, "the page"):
-            what = "the page %s" % page_shown("%s/%s" % (pages, name))
-            parsed = page_parse(page_read(page_path, what))
-            if not any(rule in PAGE_PARSE_RULES for _, rule, _ in parsed[2]):
-                page, entries, parses = parsed[0], parsed[1], True
-        with_id = [entry for entry in entries if entry["id"] == ident]
-        live = next((entry for entry in with_id if entry["superseded"] is None), None)
-        own = answer_proof(task, task if same else "", page_dir, point)
-        question = None
-        if "question" in row:
-            answer = answer_proof(task, project, page_dir, point, row["label"])
-            if answer is not None and answer["question"] == row["question"]:
-                question = row["question"]
-        if question is None:
-            field, value = row.get("field"), row.get("value")
-            claim = {"question": row["question"], "label": row["label"]} if "question" in row else None
-            # The page holds the choice already, or an earlier run of record wrote it.
-            if live and row_holds(live, row.get("rule"), field, value):
-                continue
-            if row_written(live, aspect, claim, field, value) and (own is None or own["question"] == claim["question"]):
-                continue
-            level, needs = row_needs_owner(aspects, aspect, ident, page, live, row, own)
-            if needs:
-                point_id = "%s#%s" % (masked(aspect), masked(ident))
-                detail = "execution/aspect-decisions.md: needs an owner answer and has none"
-                found.append(check_line(point_id, aspect, level, detail))
-                continue
+        if verdict["kind"] == "unbound" or (pending and verdict["kind"] == "refuse"):
+            point_id = "%s#%s" % (masked(aspect), masked(ident))
+            detail = "execution/aspect-decisions.md: " + verdict["message"]
+            found.append(check_line(point_id, aspect, verdict["level"], detail))
         # record refuses a point whose entries are all superseded.
-        if parses and name in approved_names and not (with_id and live is None):
-            item = {"ident": ident, "row": row, "live": live, "level": page["level"], "question": question}
-            applied.setdefault(aspect, []).append(item)
+        elif pending and verdict["kind"] == "apply" and verdict["parses"] and not verdict["superseded"]:
+            if aspect + ".md" in approved_names:
+                proof = verdict["proof"]
+                item = {
+                    "ident": ident, "row": rows.get(point, {}), "live": verdict["live"],
+                    "level": verdict["page"]["level"], "question": proof["question"] if proof else None,
+                }
+                applied.setdefault(aspect, []).append(item)
     return applied, found
-
-
-def overlaid(held, aspect, items):
-    """A copy of held with the rows of one aspect applied as record writes them."""
-    held = {field: list(holders) for field, holders in held.items()}
-    for item in items:
-        row, live = item["row"], item["live"]
-        old = live or {}
-        entry = {
-            "id": item["ident"],
-            "state": "decided" if live is None or live["section"] == "decision-points" or live["state"] else None,
-            "level": old.get("level"),
-            "section": old.get("section", "decision-points"),
-            "field": row.get("field") or old.get("field"),
-            "value": row["value"] if "field" in row else old.get("value"),
-            "superseded": None,
-            "line": old.get("line", 0),
-        }
-        position = None
-        for field, holders in held.items():
-            kept = []
-            for holder in holders:
-                if holder[0] != aspect or holder[2]["id"] != item["ident"]:
-                    kept.append(holder)
-                elif field == entry["field"] and position is None:
-                    position = len(kept)
-            held[field] = kept
-        if entry["field"] is not None:
-            holders = held.setdefault(entry["field"], [])
-            holders.insert(len(holders) if position is None else position, (aspect, item["level"], entry))
-    return held
 
 
 def finding_key(line):
@@ -1848,7 +1788,9 @@ def main(tree, pages, base, approved_text, base_text, task, day, project, pendin
         return passes[-1]
 
     plain = run(held)
-    applied, row_findings = row_states(aspects, tree, pages, approved_names, task, project) if pending else ({}, [])
+    applied, row_findings = {}, []
+    if task:
+        applied, row_findings = row_states(aspects, tree, pages, approved_names, task, project, pending)
     kinds = cover_lines(applied, held, plain, run)
     lines.extend(kinds["structure"])
     lines.extend(kinds["facts"])

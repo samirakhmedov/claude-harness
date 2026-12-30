@@ -322,6 +322,24 @@ edit_page "$(grep '^- value: ' "$base/$page")" "- value: []"
 run_check --tree "$c"
 check_line "no layers declared" 1 "$no_layers"
 
+# ---- A rule without a check that nothing runs is listed
+unenforced="unenforced: architecture-and-stack#android-layer-imports"
+
+tool_case
+edit_page '- check: ArchUnit, else native scan' '- check: none exists yet'
+awk '/^- (field|value): / { hit = 1; next } { print } END { exit !hit }' "$c/$page" >"$w/page"
+cat "$w/page" >"$c/$page"
+git -C "$c" add -- "$page"
+result failed
+run_check --tree "$c"
+check_clean "lost line without value" "$unenforced"
+
+new_case
+edit_page '- check: ArchUnit, else native scan' '- check: none exists yet'
+edit_page "$(grep '^- value: ' "$base/$page")" "- value: []"
+run_check --tree "$c"
+check_clean "lost line empty value" "$unenforced"
+
 # ---- No Gradle, model or network call
 t_assert_eq "" "$(cat "$stubs/calls")" "Gradle was never called"
 t_assert_eq "" "$(cat "$KIT_CALLS")" "KIT_CALLS is empty"
