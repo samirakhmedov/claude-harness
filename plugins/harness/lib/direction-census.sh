@@ -9,26 +9,14 @@
 # Exit codes: 0 clean; 1 a manifest is unreadable (the whole JSON is still printed, one line per manifest on
 #   stderr) or git is absent (a DEFERRED line on stdout); 2 usage or not a git checkout.
 # Contract: the caller provides direction_bad_usage, h_have and HARNESS_DIRECTION_SELF_ROOT.
+#   direction_census_files_py prints the shared definitions; sourcing only defines the two functions.
 
-direction_census() {
-  # An empty DIR is refused here because git -C "" stays in the current directory.
-  if [ $# -ne 3 ] || [ "$2" != "--tree" ] || [ -z "$3" ]; then
-    direction_bad_usage "census: expected --tree DIR"
-  fi
-  if ! h_have git; then
-    printf 'DEFERRED (tool-absent:git): harness-direction'
-    printf ' %q' "$@"
-    printf '\n'
-    return 1
-  fi
-  # shellcheck source=/dev/null
-  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh"
-  local py=""
-  IFS= read -r -d '' py <<'PYEOF' || true
+# Prints the file list, extension map and glob definitions shared with the check module.
+# Place the text after retro_common_py (which retro_py adds) and before the caller's program.
+direction_census_files_py() {
+  cat <<'PYEOF'
 import fnmatch
 import posixpath
-import tomllib
-import xml.etree.ElementTree
 
 GIT_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
 FILE_MODES = ("100644", "100755")
@@ -61,29 +49,7 @@ LANGUAGE_EXT = (
 )
 LANGUAGE_OF = {ext: name for name, exts in LANGUAGE_EXT for ext in exts.split()}
 
-PYTEST_FILES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
-JEST_FILES = tuple("jest.config." + ext for ext in ("js", "ts", "mjs", "mts", "cjs", "cts", "json"))
-JS_EXT = ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts")
-JVM_EXT = ("java", "kt")
-
-CI_FILES = {
-    ".gitlab-ci.yml": "gitlab-ci",
-    "azure-pipelines.yml": "azure-pipelines",
-    ".circleci/config.yml": "circleci",
-    "Jenkinsfile": "jenkins",
-    ".travis.yml": "travis",
-}
-
 MAX_BYTES = 1048576
-TEXT_CAP = 4096
-FIELDS = (
-    ("D", "dependencies"),
-    ("F", "frameworks"),
-    ("M", "modules"),
-    ("B", "build_plugins"),
-    ("S", "build_settings"),
-    ("P", "platform_targets"),
-)
 
 
 def refuse(reason, tree):
@@ -130,6 +96,65 @@ def tracked_paths(tree):
 
 def extension(path):
     return posixpath.splitext(path)[1][1:]
+
+
+def split_dir(directory):
+    return directory.split("/") if directory else []
+
+
+def glob_match(pattern, parts):
+    reach = {0}
+    for segment in pattern:
+        if segment == "**":
+            reach = set(range(min(reach), len(parts) + 1))
+        else:
+            reach = {n + 1 for n in reach if n < len(parts) and fnmatch.fnmatchcase(parts[n], segment)}
+        if not reach:
+            return False
+    return len(parts) in reach
+PYEOF
+}
+
+direction_census() {
+  # An empty DIR is refused here because git -C "" stays in the current directory.
+  if [ $# -ne 3 ] || [ "$2" != "--tree" ] || [ -z "$3" ]; then
+    direction_bad_usage "census: expected --tree DIR"
+  fi
+  if ! h_have git; then
+    printf 'DEFERRED (tool-absent:git): harness-direction'
+    printf ' %q' "$@"
+    printf '\n'
+    return 1
+  fi
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh"
+  local py=""
+  IFS= read -r -d '' py <<'PYEOF' || true
+import tomllib
+import xml.etree.ElementTree
+
+PYTEST_FILES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+JEST_FILES = tuple("jest.config." + ext for ext in ("js", "ts", "mjs", "mts", "cjs", "cts", "json"))
+JS_EXT = ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts")
+JVM_EXT = ("java", "kt")
+
+CI_FILES = {
+    ".gitlab-ci.yml": "gitlab-ci",
+    "azure-pipelines.yml": "azure-pipelines",
+    ".circleci/config.yml": "circleci",
+    "Jenkinsfile": "jenkins",
+    ".travis.yml": "travis",
+}
+
+TEXT_CAP = 4096
+FIELDS = (
+    ("D", "dependencies"),
+    ("F", "frameworks"),
+    ("M", "modules"),
+    ("B", "build_plugins"),
+    ("S", "build_settings"),
+    ("P", "platform_targets"),
+)
 
 
 def test_rule(path):
@@ -294,22 +319,6 @@ def ancestors(directory):
         if directory in ("", "/"):
             return
         directory = posixpath.dirname(directory)
-
-
-def split_dir(directory):
-    return directory.split("/") if directory else []
-
-
-def glob_match(pattern, parts):
-    reach = {0}
-    for segment in pattern:
-        if segment == "**":
-            reach = set(range(min(reach), len(parts) + 1))
-        else:
-            reach = {n + 1 for n in reach if n < len(parts) and fnmatch.fnmatchcase(parts[n], segment)}
-        if not reach:
-            return False
-    return len(parts) in reach
 
 
 def match_dirs(base, patterns, directories):
@@ -2577,5 +2586,5 @@ for path in failed:
     sys.stderr.write("harness-direction: census: unreadable manifest: %s\n" % clean(path))
 sys.exit(1 if failed else 0)
 PYEOF
-  retro_py "$py" "$3"
+  retro_py "$(direction_census_files_py)"$'\n'"$py" "$3"
 }

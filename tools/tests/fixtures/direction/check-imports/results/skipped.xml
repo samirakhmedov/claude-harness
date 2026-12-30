@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="checks.LayersTest" tests="1" failures="0" errors="0" skipped="1">
+  <testcase name="layersAreRespected" classname="checks.LayersTest">
+    <skipped/>
+  </testcase>
+</testsuite>

@@ -1,8 +1,8 @@
 # shellcheck shell=bash
-# Check module of harness-direction: the page lint on every page, the report of removed pages and the structure
-# diff of the census against the approved pages. Writes no file and calls no network or model. Sourced by
-# bin/harness-direction; never executed. Sourcing only defines direction_check. Bash 3.2 compatible, Python 3.11
-# standard library only.
+# Check module of harness-direction: the page lint on every page, the report of removed pages, the structure
+# diff of the census against the approved pages and the native scan of imports against their layers. Writes no
+# file and calls no network or model. Sourced by bin/harness-direction; never executed. Sourcing only defines
+# direction_check. Bash 3.2 compatible, Python 3.11 standard library only.
 #
 # Usage: harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
 #   --pending is not built yet: it exits 2 before anything is read.
@@ -19,19 +19,82 @@
 #   6. Structure diff of dependencies, modules, top_level_dirs, languages, build_plugins and platform_targets against
 #      the live, non-open entries of the approved pages; a page with a PAGE_PARSE_RULES finding approves nothing.
 #      The level comes from effective_level. A compared field with an unreadable census entry is not compared.
+#   7. Enforcers: the check value of every live, non-open rules entry of the approved pages that parse is a finding
+#      when it is not a known enforcer of its aspect. Known are `none exists yet`, `rubric item`, `existing gate`,
+#      `native scan` and the enforcer of each check of the aspect data that holds a usable tool object.
+#   8. Rule tools (below), for a triggered aspect: its approved page has a layers entry, also an empty one, or a
+#      rule that names `native scan` or the enforcer of a check with a tool.
+#   9. Native scan, only when an approved page declares a layer: the layers entries of each aspect are merged by
+#      layer name, and the imports of the files inside a layer are read as text. An import is a finding when some
+#      layer of the importing file is not a layer of the imported file and may import none of its layers. The files
+#      are the tracked ones and the untracked ones that git does not ignore. Nothing of the tree is built or run.
+#      The languages that a rule tool decides for an aspect are left out of its scan.
+#
+# Rule tool: a check of the aspect data can hold a tool object, which needs a non-empty enforcer and all five keys:
+#   files      glob of the files that can be the project test of the tool
+#   pattern    regular expression searched in the text of those files
+#   languages  census language names that the result decides
+#   command    the command that writes the result, one line: it is printed in a finding and never run
+#   result     glob of the JUnit XML result; {name} stands for the stem of a found test file, and then each test
+#              file needs its own result
+# A project test is a listed file that files matches and that holds pattern. Without one the tool decides nothing.
+# With one, the verdict is the first of these that gives a line, else a silent pass:
+#   1. a test file (with {name}) or the tool (without it) has no result file
+#   2. a result file is older than the newest listed file of languages
+#   3. a result is too large, is not UTF-8, holds <!DOCTYPE, is not XML with a testsuites or testsuite root, or has
+#      a failures or errors counter that is not an integer
+#   4. a testcase has a failure or error child; in a file without one, a suite counter is above 0
+#   5. the results of a test file hold no testcase without a skipped child
+# The result files are read from the file system, because git ignores build directories.
 #
 # Output: one stdout line per finding, lint findings first (by page and line), then removals (by name), then
-# structure findings (by field and name). A clean run prints nothing. Errors go to stderr.
+# structure findings (by field and name), then unknown enforcers (by page and line), then rule tool findings (by
+# aspect and data order), then import findings (by path and line), then the not scanned lines (by language). A
+# repeated line is printed once. A clean run prints nothing. Errors go to stderr.
 #   blocked <id> aspect=<aspect-id> level=<level>: <detail>
 # <id> is the lint rule name (page_parse and page_lint), the page stem for a removal, else <aspect-id>#<entry-id>.
+# For an unknown enforcer, <id> names the rules entry and <detail> is
+#   <page>:<line>: unknown enforcer: <value>
+# For an import, <id> names the layers entry and <detail> is
+#   <path>:<line>: layer <s> may not import layer <t>: <specifier>
+# For a rule tool, <id> names the layers entry, else the first rules entry that names an enforcer, and <detail> is
+#   <enforcer>: no result for <test file>; run: <command>
+#   <enforcer>: result <file> is older than <source file>; run: <command>
+#   <enforcer>: failed test in <file>: <classname>.<name>, or for a counter the suite name, else unnamed suite
+#   <enforcer>: unreadable result
+#   <enforcer>: no executed test
+#   <enforcer>: unusable tool data                   tool stands for an enforcer that is not a non-empty string
+# A rule that names `native scan` or a tool enforcer while its aspect has no declared layer and no project test is
+# a finding, with the layers entry as <id>, else the rules entry:
+#   <check value>: no layers declared
+# A language of the census map that has a file inside a layer and no import reader is listed, which is no finding:
+#   not scanned: <Language> (no import reader): <aspect-id>#<layers entry>
 #
-# Exit codes: 0 clean, 1 findings or DEFERRED refusal, 2 usage or missing input (also a field that could not be
-# compared, after the other findings).
+# Native scan: readers exist for Python, Java, Kotlin, JavaScript and TypeScript; the case of an extension does not
+# change the language of a file. It does not see: a fully qualified name used without an import, a JVM reference
+# inside one package, a Java import of the facade class of Kotlin top-level code (ScreenKt for Screen.kt), a
+# tsconfig alias, an import that only a .d.ts file answers, a specifier with a query suffix such as ?raw, a
+# string-named import or export, a computed dynamic import, import() with a backtick specifier, a require or
+# import() inside ${...} of a template string, importlib, and a require or import( written right after a spread. A
+# JavaScript regex literal that holds a comment mark or a backtick can hide what follows, and so can /* in JSX text
+# and a quote nested in a Kotlin string template; a regex literal that holds a quote can hide a require on the rest
+# of its line. Workspace names come from tracked manifests only and pnpm-workspace.yaml is not read, so a bare
+# import between packages that only that file declares is not seen. A tracked file whose name is not UTF-8 is not
+# read.
+#
+# Exit codes: 0 clean, also with not scanned lines; 1 findings or DEFERRED refusal; 2 usage or missing input. After
+# all output, 2 also stands for a part that could not be checked, each with its own stderr line:
+#   unreadable manifest, <field> not compared: <path>                  a structure field
+#   unreadable manifest, workspace imports not resolved: <path>        a package.json, when a script file is scanned
+#   cannot read imports: <path>                                        a source file in a layer that cannot be read,
+#                                                                      is too large or (Python) does not parse, or
+#                                                                      a possible project test that cannot be read
 # Environment, read only: HARNESS_DIRECTION_SELF_ROOT (plugin root, required). HARNESS_DIRECTION_DATA_ROOT is read
 # by the aspects loader, HARNESS_BOARD_DIR by the project lookup and HARNESS_MAIN_BRANCH by the base lookup.
 # Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT, h_have and the lookup
 # functions of bin/harness-direction. Python runs through retro_py and reads base pages with git_run, both from
-# lib/retro-common.sh.
+# lib/retro-common.sh; the file list, the extension map and the glob matcher are the text of
+# direction_census_files_py in lib/direction-census.sh.
 
 # direction_check check <args...>: see the header. A plain call, so errexit is on in this body.
 direction_check() {
@@ -120,14 +183,14 @@ direction_check() {
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
   # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-census.sh" || return 2
+  # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-page.sh" || return 2
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
   aspects="$(direction_aspects_load "$tree")" || return 2
   if [ -n "$approved" ]; then
     h_have git || direction_tool_absent git "${orig[@]}"
-    # shellcheck source=/dev/null
-    . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-census.sh" || return 2
     rc=0
     census="$(direction_census census --tree "$tree")" || rc=$?
     # Status 1 with a document is an unreadable manifest; without one the census failed.
@@ -142,6 +205,13 @@ direction_check() {
   fi
 
   IFS= read -r -d '' py <<'PYEOF' || true
+import ast
+import bisect
+import glob
+import warnings
+import xml.etree.ElementTree
+
+
 # page_lint resolves page_finding by name when it runs, so this definition replaces the line formatter of the shared
 # text and every lint finding arrives here as its parts.
 def page_finding(path, line, rule, message):
@@ -158,6 +228,45 @@ CHECK_FIELDS = (
     ("build_plugins", "build-plugins", "new build plugin"),
     ("platform_targets", "platform-targets", "changed platform target"),
 )
+NATIVE = "native scan"
+# The check values of a rule that are known without any aspect data.
+FIXED_ENFORCERS = ("none exists yet", "rubric item", "existing gate", NATIVE)
+TOOL_KEYS = ("files", "pattern", "languages", "command", "result")
+# The census language names that have an import reader.
+JVM_LANGUAGES = ("Java", "Kotlin")
+SCRIPT_LANGUAGES = ("JavaScript", "TypeScript")
+READER_LANGUAGES = ("Python",) + JVM_LANGUAGES + SCRIPT_LANGUAGES
+JS_SUFFIXES, TS_SUFFIXES = (dict(LANGUAGE_EXT)[name].split() for name in SCRIPT_LANGUAGES)
+
+# A slash or a quote: the only places where a comment or a literal can start.
+MASK_START = re.compile(r"""[/"'`]""")
+BLOCK_MARK = re.compile(r"/\*|\*/")
+BLOCK_QUOTE = re.compile(r'''\\.|"""''', re.S)
+
+JVM_WORD = r"(?:`[^`\r\n]+`|(?:[^\W\d]|\$)[\w$]*)"
+JVM_SEGMENT = r"(?:\*|%s)" % JVM_WORD
+JVM_DOTTED = r"%s(?:\s*\.\s*%s)*" % (JVM_SEGMENT, JVM_SEGMENT)
+JVM_IMPORT = re.compile(r"(?:^|;)[ \t]*import\s+(?:static\s+)?(%s)" % JVM_DOTTED, re.M)
+JVM_PACKAGE = re.compile(r"(?:^|;)[ \t]*package\s+(%s)" % JVM_DOTTED, re.M)
+JVM_TYPE = re.compile(r"(?<![\w$.:])(?:enum\s+class|class|interface|object|enum|record|typealias)\s+(%s)" % JVM_WORD)
+JVM_MEMBER = re.compile(r"(?<![\w$.:])(?:fun|val|var)(?![\w$])")
+JVM_NAME = re.compile(JVM_WORD)
+JVM_SPACE = re.compile(r"\s*")
+JVM_DOT = re.compile(r"\s*\??\s*\.\s*")
+# The arrow of a function type is a token of its own, so that it does not close a type parameter list.
+JVM_BRACKET = re.compile(r"->|[()<>]")
+
+# A statement match ends in front of the quote of its specifier.
+JS_BEFORE = r"(?<![.$\w])"
+JS_STATEMENTS = (
+    re.compile(
+        JS_BEFORE + r"(?:import|export)(?![$\w])"
+        r"""(?:(?!(?<![$\w])(?:import|export)(?![$\w]))[^;'"()=])*?""" + JS_BEFORE + r"""from\s*(?=['"])"""
+    ),
+    re.compile(JS_BEFORE + r"""import\s*(?=['"])"""),
+)
+JS_CALL = re.compile(JS_BEFORE + r"""(?:require|import)\s*\(\s*(?=['"])""")
+JS_CALL_END = re.compile(r"\s*[),]")
 
 
 def masked(text):
@@ -226,17 +335,26 @@ def removal_lines(pages, approved_names, base_names, base_page, aspects):
 
 
 def field_holders(tree, pages, approved_names):
-    """{field: [(stem, page level, entry)]} of the live, non-open entries of the approved pages that parse."""
+    """({field: [(stem, page level, entry)]}, [(stem, page level, rules entry)]).
+
+    Both hold the live, non-open entries of the approved pages that parse.
+    """
     held = {}
+    rules = []
     for name in sorted(approved_names, key=lambda item: item[:-len(".md")]):
         data = page_read(os.path.join(tree, pages, name), "the page %s" % page_shown("%s/%s" % (pages, name)))
         page, entries, problems, _ = page_parse(data)
         if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems):
             continue
         for entry in entries:
-            if entry["field"] is not None and entry["superseded"] is None and entry["state"] != "open":
-                held.setdefault(entry["field"], []).append((name[:-len(".md")], page["level"], entry))
-    return held
+            if entry["superseded"] is not None or entry["state"] == "open":
+                continue
+            holder = (name[:-len(".md")], page["level"], entry)
+            if entry["field"] is not None:
+                held.setdefault(entry["field"], []).append(holder)
+            if entry["section"] == "rules":
+                rules.append(holder)
+    return held, rules
 
 
 def platform_differences(label, items, approved):
@@ -271,6 +389,21 @@ def name_differences(label, items, approved):
     return found
 
 
+def entry_level(aspects, stem, page_stated, entry):
+    """The effective level of a page entry."""
+    return effective_level(
+        aspects.get(stem, {"level": "unknown"}), {},
+        entry["level"] if entry["level"] in PAGE_LEVELS else None,
+        page_stated if page_stated in PAGE_LEVELS else None,
+    )
+
+
+def preferred_holder(holders, preferred_id):
+    """The holder of the entry preferred_id in the preferred aspect, else the first holder."""
+    first = (item for item in holders if item[0] == CHECK_ASPECT and item[2]["id"] == preferred_id)
+    return next(first, holders[0])
+
+
 def structure_lines(census, held, aspects):
     """(finding lines, (field, manifest path) of every field that cannot be compared)."""
     lines = []
@@ -284,18 +417,725 @@ def structure_lines(census, held, aspects):
         if unreadable:
             skipped.extend((field, path) for path in unreadable)
             continue
-        first = (item for item in holders if item[0] == CHECK_ASPECT and item[2]["id"] == preferred)
-        stem, page_stated, entry = next(first, holders[0])
-        level = effective_level(
-            aspects.get(stem, {"level": "unknown"}), {},
-            entry["level"] if entry["level"] in PAGE_LEVELS else None,
-            page_stated if page_stated in PAGE_LEVELS else None,
-        )
+        stem, page_stated, entry = preferred_holder(holders, preferred)
+        level = entry_level(aspects, stem, page_stated, entry)
         ident = "%s#%s" % (masked(stem), masked(entry["id"]))
         approved = [value for _, _, holder in holders for value in holder["value"]]
         differences = platform_differences if field == "platform_targets" else name_differences
         lines.extend(check_line(ident, stem, level, detail) for detail in differences(label, items, approved))
     return lines, skipped
+
+
+def scan_files(tree):
+    """The sorted regular files of the tree: tracked, or untracked and not ignored; secret paths dropped."""
+    paths = set(tracked_paths(tree))
+    shown = census_git(tree, "rev-parse", "--show-prefix")
+    others = census_git(tree, "ls-files", "-z", "--others", "--exclude-standard")
+    if shown.returncode != 0 or others.returncode != 0:
+        raise PageInputError("cannot list files")
+    prefix = shown.stdout.decode("utf-8", errors="replace").removesuffix("\n")
+    for path in others.stdout.decode("utf-8", errors="replace").split("\0"):
+        if path and not secret_path(prefix + path):
+            paths.add(path)
+    root = os.path.realpath(tree)
+    kept = []
+    for path in sorted(paths):
+        full = os.path.join(tree, path)
+        try:
+            mode = os.lstat(full).st_mode
+        except OSError:
+            continue
+        # A link on the way, also a linked directory, would lead the read away from the listed path.
+        if stat.S_ISREG(mode) and os.path.realpath(full) == os.path.join(root, path):
+            kept.append(path)
+    return kept
+
+
+def read_source(tree, path):
+    """The bytes of a source file, or None when it cannot be read or is over the read bound."""
+    try:
+        with open_ro(os.path.join(tree, path)) as handle:
+            data = handle.read(MAX_BYTES + 1)
+    except (OSError, RetroRefused):
+        return None
+    return None if len(data) > MAX_BYTES else data
+
+
+def language_of(path):
+    return LANGUAGE_OF.get(extension(path).lower())
+
+
+def line_end(text, index):
+    end = text.find("\n", index)
+    return len(text) if end < 0 else end
+
+
+def line_numbers(text):
+    """A function that gives the line number of a position of text."""
+    breaks = [mark.start() for mark in re.finditer("\n", text)]
+    return lambda position: bisect.bisect_left(breaks, position) + 1
+
+
+def block_comment_end(text, index, nests):
+    """The index after the mark that closes the block comment opened at index."""
+    if not nests:
+        end = text.find("*/", index + 2)
+        return len(text) if end < 0 else end + 2
+    depth = 0
+    for mark in BLOCK_MARK.finditer(text, index):
+        depth += 1 if mark.group() == "/*" else -1
+        if depth == 0:
+            return mark.end()
+    return len(text)
+
+
+def text_block_end(text, index, raw):
+    """The index after a three-quote block; a raw (Kotlin) block has no escapes and may end in more quotes."""
+    if raw:
+        end = text.find('"""', index + 3)
+        if end < 0:
+            return len(text)
+        end += 3
+        while text.startswith('"', end):
+            end += 1
+        return end
+    for mark in BLOCK_QUOTE.finditer(text, index + 3):
+        if mark.group() == '"""':
+            return mark.end()
+    return len(text)
+
+
+def quote_close(text, index):
+    """(position, closed) for the quote opened at index: its closing quote, else the end of its line."""
+    quote = text[index]
+    size = len(text)
+    index += 1
+    while index < size:
+        char = text[index]
+        if char == "\\":
+            index += 3 if text.startswith("\r\n", index + 1) else 2
+            continue
+        if char == quote or char == "\n":
+            return index, char == quote
+        index += 1
+    return size, False
+
+
+def template_end(text, index):
+    """The index after the backtick that closes the template literal opened at index."""
+    # One entry per open template (None) or substitution (its count of open braces).
+    stack = [None]
+    size = len(text)
+    index += 1
+    while index < size and stack:
+        char = text[index]
+        depth = stack[-1]
+        if depth is None:
+            if char == "\\":
+                index += 1
+            elif char == "`":
+                stack.pop()
+            elif text.startswith("${", index):
+                stack.append(0)
+                index += 1
+        elif char == "`":
+            stack.append(None)
+        elif char in "'\"":
+            close, closed = quote_close(text, index)
+            index = close + 1 if closed else close
+            continue
+        elif text.startswith("//", index):
+            index = line_end(text, index)
+            continue
+        elif text.startswith("/*", index):
+            index = block_comment_end(text, index, False)
+            continue
+        elif char == "{":
+            stack[-1] = depth + 1
+        elif char == "}":
+            if depth:
+                stack[-1] = depth - 1
+            else:
+                stack.pop()
+        index += 1
+    return min(index, size)
+
+
+def blank_literals(text, language):
+    """text with comments and literal contents as spaces: the same length, every line break kept."""
+    script = language in SCRIPT_LANGUAGES
+    kotlin = language == "Kotlin"
+    out = list(text)
+    index = 0
+    while True:
+        found = MASK_START.search(text, index)
+        if found is None:
+            return "".join(out)
+        index = found.start()
+        char = text[index]
+        # start to end is blanked and the scan goes on at after.
+        start, end, after = index, index, index + 1
+        if text.startswith("//", index):
+            end = after = line_end(text, index)
+        elif text.startswith("/*", index):
+            end = after = block_comment_end(text, index, kotlin)
+        elif not script and text.startswith('"""', index):
+            end = after = text_block_end(text, index, kotlin)
+        elif char in "'\"":
+            close, closed = quote_close(text, index)
+            after = close + 1 if closed else close
+            # A script specifier is found again by its quotes, so they stay.
+            start, end = (index + 1, close) if script else (index, after)
+        elif char == "`" and script:
+            end = after = template_end(text, index)
+        elif char == "`" and kotlin:
+            # A backtick name is code, whatever characters it holds.
+            close = text.find("`", index + 1, line_end(text, index))
+            after = index + 1 if close < 0 else close + 1
+        for position in range(start, end):
+            if out[position] not in "\r\n":
+                out[position] = " "
+        index = after
+
+
+def python_imports(data):
+    """(line, level, module, name) of every import, or None when the source does not parse. Runs nothing."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            nodes = list(ast.walk(ast.parse(data)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    found = []
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, 0, alias.name, None) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            found.extend((node.lineno, node.level, node.module or "", alias.name) for alias in node.names)
+    return found
+
+
+def dotted_name(written):
+    """A JVM dotted name without spaces and backticks."""
+    return ".".join(segment.strip("`") for segment in re.findall(JVM_SEGMENT, written))
+
+
+def jvm_imports(code):
+    """(line, name) of every import of a masked Java or Kotlin source."""
+    number = line_numbers(code)
+    return [(number(found.start(1)), dotted_name(found.group(1))) for found in JVM_IMPORT.finditer(code)]
+
+
+def js_imports(code, text):
+    """(line, specifier) of every import of a JavaScript or TypeScript source; code is text masked."""
+    places = {}
+    for pattern in JS_STATEMENTS + (JS_CALL,):
+        for found in pattern.finditer(code):
+            quote = found.end()
+            close = code.find(code[quote], quote + 1, line_end(code, quote))
+            if close < 0 or (pattern is JS_CALL and not JS_CALL_END.match(code, close + 1)):
+                continue
+            places[quote] = (found.start(), close)
+    number = line_numbers(code)
+    return [(number(start), text[quote + 1:close]) for quote, (start, close) in sorted(places.items())]
+
+
+def group_end(code, index):
+    """The index after the group that ( or < opens at index."""
+    opened = code[index]
+    closing = ")" if opened == "(" else ">"
+    depth = 0
+    for mark in JVM_BRACKET.finditer(code, index):
+        if mark.group() == opened:
+            depth += 1
+        elif mark.group() == closing:
+            depth -= 1
+            if depth == 0:
+                return mark.end()
+    return len(code)
+
+
+def member_name(code, index):
+    """The name declared after fun, val or var; a type parameter list and a receiver are not the name."""
+    index = JVM_SPACE.match(code, index).end()
+    if code.startswith("<", index):
+        index = JVM_SPACE.match(code, group_end(code, index)).end()
+    while True:
+        if code.startswith("(", index):
+            name, index = None, group_end(code, index)
+        else:
+            found = JVM_NAME.match(code, index)
+            if found is None:
+                return None
+            name, index = found.group().strip("`"), found.end()
+        if code.startswith("<", index):
+            index = group_end(code, index)
+        dot = JVM_DOT.match(code, index)
+        if dot is None:
+            return name
+        index = dot.end()
+
+
+def declared_names(code):
+    names = {found.group(1).strip("`") for found in JVM_TYPE.finditer(code)}
+    names.update(member_name(code, found.end()) for found in JVM_MEMBER.finditer(code))
+    names.discard(None)
+    return names
+
+
+def jvm_index(tree, files):
+    """{package: [(path, file stem, declared names)]} of the Java and Kotlin files."""
+    packages = {}
+    for path in files:
+        language = language_of(path)
+        if language not in JVM_LANGUAGES:
+            continue
+        data = read_source(tree, path)
+        # An unreadable file inside a layer is reported when it is scanned as an importing file.
+        if data is None:
+            continue
+        code = blank_literals(data.decode("utf-8-sig", errors="replace"), language)
+        found = JVM_PACKAGE.search(code)
+        stem = posixpath.splitext(posixpath.basename(path))[0]
+        package = dotted_name(found.group(1)) if found else ""
+        packages.setdefault(package, []).append((path, stem, declared_names(code)))
+    return packages
+
+
+def resolve_jvm(packages, name):
+    """(specifier, target path) of one Java or Kotlin import."""
+    parts = name.split(".")
+    if parts[-1] == "*":
+        parts.pop()
+        members = packages.get(".".join(parts))
+        if members:
+            return [(name, path) for path, _, _ in members]
+    # Only the longest declared package counts: a generated name must not match a whole package.
+    for size in range(len(parts) - 1, -1, -1):
+        members = packages.get(".".join(parts[:size]))
+        if members is None:
+            continue
+        wanted = parts[size]
+        hits = [path for path, stem, _ in members if stem == wanted]
+        hits = hits or [path for path, _, declared in members if wanted in declared]
+        return [(name, path) for path in hits]
+    return []
+
+
+def python_index(files):
+    """{directory: the Python files directly in it}."""
+    directories = {}
+    for path in files:
+        if language_of(path) == "Python":
+            directories.setdefault(posixpath.dirname(path), []).append(path)
+    return directories
+
+
+def python_bases(listed, path):
+    """The directories an absolute module of this file can start in, nearest first."""
+    bases = []
+    directory = posixpath.dirname(path)
+    while directory:
+        if posixpath.join(directory, "__init__.py") not in listed:
+            bases.append(directory)
+        directory = posixpath.dirname(directory)
+    return bases + ["", "src"]
+
+
+def python_hits(listed, directories, base, parts):
+    """The files that parts name below base; without parts, the package base itself."""
+    stem = "/".join(([base] if base else []) + parts)
+    if parts and stem + ".py" in listed:
+        return [stem + ".py"]
+    package = posixpath.join(stem, "__init__.py")
+    if package in listed:
+        return [package]
+    return directories.get(stem, [])
+
+
+def resolve_python(listed, directories, path, level, module, name):
+    """(specifier, target path) of one imported name of a Python file."""
+    if level:
+        above = split_dir(posixpath.dirname(path))
+        if level - 1 > len(above):
+            return []
+        bases = ["/".join(above[:len(above) - level + 1])]
+    else:
+        bases = python_bases(listed, path)
+    dots = "." * level
+    parts = module.split(".") if module else []
+    wanted = [(parts, dots + module)]
+    if name is not None and name != "*":
+        specifier = "%s%s.%s" % (dots, module, name) if module else dots + name
+        wanted.insert(0, (parts + [name], specifier))
+    for names, specifier in wanted:
+        for base in bases:
+            hits = python_hits(listed, directories, base, names)
+            if hits:
+                return [(specifier, target) for target in hits]
+    return []
+
+
+def js_modules(census):
+    """{workspace module name: its directories} of the modules that a bare specifier can name."""
+    modules = {}
+    for entry in census["modules"]:
+        name, path = entry.get("name"), entry.get("path")
+        if name and path and path != "." and entry.get("state") != "unreadable":
+            modules.setdefault(name, set()).add(path)
+    return modules
+
+
+def js_file(listed, base):
+    """The listed file that a script path without a fixed form names, or None."""
+    candidates = []
+    if base:
+        candidates.append(base)
+        candidates.extend("%s.%s" % (base, suffix) for suffix in JS_SUFFIXES + TS_SUFFIXES)
+        stem, suffix = posixpath.splitext(base)
+        if suffix[1:] in JS_SUFFIXES:
+            candidates.extend("%s.%s" % (stem, other) for other in TS_SUFFIXES)
+    candidates.extend(posixpath.join(base, "index." + suffix) for suffix in JS_SUFFIXES + TS_SUFFIXES)
+    return next((path for path in candidates if path in listed), None)
+
+
+def js_path(listed, directory, relative):
+    """The listed file that relative names from directory; nothing outside the tree."""
+    base = posixpath.normpath(posixpath.join(directory, relative))
+    if base == ".." or base.startswith(("../", "/")):
+        return None
+    return js_file(listed, "" if base == "." else base)
+
+
+def resolve_js(listed, modules, path, specifier):
+    """(specifier, target path) of one JavaScript or TypeScript import."""
+    if specifier in (".", "..") or specifier.startswith(("./", "../")):
+        hits = [js_path(listed, posixpath.dirname(path), specifier)]
+    else:
+        names = [name for name in modules if specifier == name or specifier.startswith(name + "/")]
+        if not names:
+            return []
+        name = max(names, key=len)
+        if specifier == name:
+            below = tuple(directory + "/" for directory in modules[name])
+            hits = sorted(target for target in listed if target.startswith(below))
+        else:
+            rest = specifier[len(name) + 1:]
+            hits = [js_path(listed, directory, rest) for directory in sorted(modules[name])]
+    return [(specifier, target) for target in hits if target is not None]
+
+
+def file_imports(tree, path, language, listed, directories, packages, modules):
+    """(line, specifier, target path) of the resolved imports of one file, or None when it cannot be read."""
+    data = read_source(tree, path)
+    if data is None:
+        return None
+    found = []
+    if language == "Python":
+        imports = python_imports(data)
+        if imports is None:
+            return None
+        for line, level, module, name in imports:
+            pairs = resolve_python(listed, directories, path, level, module, name)
+            found.extend((line, specifier, target) for specifier, target in pairs)
+        return found
+    text = data.decode("utf-8-sig", errors="replace")
+    code = blank_literals(text, language)
+    if language in JVM_LANGUAGES:
+        for line, name in jvm_imports(code):
+            found.extend((line, specifier, target) for specifier, target in resolve_jvm(packages, name))
+        return found
+    for line, written in js_imports(code, text):
+        found.extend((line, specifier, target) for specifier, target in resolve_js(listed, modules, path, written))
+    return found
+
+
+def layer_sets(held, aspects):
+    """Per aspect with a layers entry: (ident, stem, level, {layer name: {"paths": set, "imports": set}})."""
+    by_stem = {}
+    for holder in held.get("layers", []):
+        by_stem.setdefault(holder[0], []).append(holder)
+    sets = []
+    for stem in sorted(by_stem):
+        _, page_stated, entry = preferred_holder(by_stem[stem], "layers")
+        layers = {}
+        for _, _, holder in by_stem[stem]:
+            for item in holder["value"]:
+                layer = layers.setdefault(item["name"], {"paths": set(), "imports": set()})
+                layer["paths"].update(item["paths"])
+                layer["imports"].update(item["imports"])
+        ident = "%s#%s" % (masked(stem), masked(entry["id"]))
+        sets.append((ident, stem, entry_level(aspects, stem, page_stated, entry), layers))
+    return sets
+
+
+def layers_of(layers, path):
+    """The names of the layers that hold path."""
+    parts = split_dir(path)
+    return {
+        name for name, layer in layers.items()
+        if any(glob_match(split_dir(pattern), parts) for pattern in layer["paths"])
+    }
+
+
+def tool_ok(check):
+    """True when the check has an enforcer and a tool object with all five keys in a usable form."""
+    tool = check.get("tool")
+    if not isinstance(tool, dict) or not isinstance(check.get("enforcer"), str) or not check["enforcer"]:
+        return False
+    files, pattern, languages, command, result = (tool.get(key) for key in TOOL_KEYS)
+    if not isinstance(result, str) or not page_glob_ok(result.replace("{name}", "")) or not page_glob_ok(files):
+        return False
+    if not isinstance(pattern, str) or not isinstance(languages, list) or not languages:
+        return False
+    names = dict(LANGUAGE_EXT)
+    if not all(isinstance(language, str) and language in names for language in languages):
+        return False
+    if not isinstance(command, str) or not command or PAGE_CONTROL.search(command) or page_has_secret(command):
+        return False
+    try:
+        re.compile(pattern)
+    except (re.error, ValueError, OverflowError, RecursionError):
+        return False
+    return True
+
+
+def tool_checks(aspects, stem):
+    """The checks of an aspect that have a tool key, in data order."""
+    return [check for check in aspects.get(stem, {}).get("checks", []) if "tool" in check]
+
+
+def enforced_rules(aspects, stem, rules):
+    """The rules of stem that name the native scan or the enforcer of a check with a tool."""
+    names = {NATIVE} | {check["enforcer"] for check in tool_checks(aspects, stem)}
+    return [rule for rule in rules if rule[0] == stem and rule[2]["check"] in names]
+
+
+def triggered_stems(aspects, sets, rules):
+    """The sorted aspects that have a layers entry, also an empty one, or one of the enforced_rules."""
+    stems = {stem for _, stem, _, _ in sets}
+    stems.update(stem for stem, _, _ in rules if enforced_rules(aspects, stem, rules))
+    return sorted(stems)
+
+
+def rule_place(aspects, rule):
+    """(id, level) of a rules entry."""
+    stem, page_stated, entry = rule
+    return "%s#%s" % (masked(stem), masked(entry["id"])), entry_level(aspects, stem, page_stated, entry)
+
+
+def enforcer_lines(pages, aspects, rules):
+    """The finding of every rule whose check names no enforcer that is known for its aspect."""
+    lines = []
+    for rule in sorted(rules, key=lambda item: (item[0], item[2]["line"])):
+        stem, _, entry = rule
+        checks = aspects.get(stem, {}).get("checks", [])
+        if entry["check"] in FIXED_ENFORCERS or any(
+            tool_ok(check) and check["enforcer"] == entry["check"] for check in checks
+        ):
+            continue
+        ident, level = rule_place(aspects, rule)
+        page = page_shown("%s/%s.md" % (pages, stem))
+        detail = "%s:%d: unknown enforcer: %s" % (page, entry["line"], masked(entry["check"]))
+        lines.append(check_line(ident, stem, level, detail))
+    return lines
+
+
+def project_tests(tree, files, tool, unreadable):
+    """The listed files that are project tests of the tool. A possible one that cannot be read goes to unreadable."""
+    places = tool["files"].split("/")
+    found = []
+    for path in files:
+        if not glob_match(places, path.split("/")):
+            continue
+        data = read_source(tree, path)
+        if data is None:
+            unreadable.append(path)
+        elif re.search(tool["pattern"], data.decode("utf-8", errors="replace")):
+            found.append(path)
+    return found
+
+
+def result_files(tree, pattern):
+    """The sorted regular files of the tree that pattern matches; no secret path and nothing outside the tree."""
+    root = os.path.realpath(tree)
+    found = []
+    for path in glob.glob(pattern, root_dir=tree, recursive=True):
+        full = os.path.join(tree, path)
+        try:
+            mode = os.lstat(full).st_mode
+        except OSError:
+            continue
+        real = os.path.realpath(full)
+        if not stat.S_ISREG(mode) or os.path.commonpath([root, real]) != root:
+            continue
+        # A linked directory can give a harmless name to a secret path.
+        if not secret_path(path) and not secret_path(os.path.relpath(real, root)):
+            found.append(path)
+    return sorted(set(found))
+
+
+def read_result(tree, path):
+    """(testcases, suites with a counter above 0) of a JUnit XML result, or None when it cannot be read as one."""
+    data = read_source(tree, path)
+    if data is None:
+        return None
+    try:
+        text = data.decode("utf-8-sig")
+        # A document type can declare entities that expand without bound.
+        if "<!DOCTYPE" in text:
+            return None
+        root = xml.etree.ElementTree.fromstring(text)
+        if root.tag not in ("testsuites", "testsuite"):
+            return None
+        suites = list(root.iter("testsuite"))
+        if root.tag == "testsuites":
+            suites.insert(0, root)
+        # Both counters of every suite are converted, so that a bad one is never skipped.
+        counts = [(suite, int(suite.get("failures", "0")), int(suite.get("errors", "0"))) for suite in suites]
+    except (xml.etree.ElementTree.ParseError, ValueError, RecursionError, LookupError):
+        return None
+    return list(root.iter("testcase")), [suite for suite, failures, errors in counts if failures > 0 or errors > 0]
+
+
+def modified(tree, path):
+    return os.lstat(os.path.join(tree, path)).st_mtime_ns
+
+
+def tool_verdict(tree, files, tool, tests):
+    """The details of the first stage of the verdict that yields any; none when the result passes."""
+    pattern = tool["result"]
+    if "{name}" in pattern:
+        groups = []
+        for test in tests:
+            stem = posixpath.splitext(posixpath.basename(test))[0]
+            groups.append((test, result_files(tree, pattern.replace("{name}", glob.escape(stem)))))
+    else:
+        groups = [(tests[0], result_files(tree, pattern))]
+    run = "; run: %s" % tool["command"]
+    missing = ["no result for %s%s" % (page_shown(test), run) for test, found in groups if not found]
+    if missing:
+        return missing
+
+    results = sorted({path for _, found in groups for path in found})
+    sources = [path for path in files if language_of(path) in tool["languages"]]
+    if sources:
+        newest = max(sources, key=lambda path: modified(tree, path))
+        limit = modified(tree, newest)
+        stale = next((path for path in results if modified(tree, path) < limit), None)
+        if stale is not None:
+            return ["result %s is older than %s%s" % (page_shown(stale), page_shown(newest), run)]
+
+    parsed = {path: read_result(tree, path) for path in results}
+    if None in parsed.values():
+        return ["unreadable result"]
+
+    failed = []
+    for path in results:
+        cases, counted = parsed[path]
+        broken = sorted(
+            (case.get("classname", ""), case.get("name", "")) for case in cases
+            if case.find("failure") is not None or case.find("error") is not None
+        )
+        names = ["%s.%s" % (masked(classname), masked(name)) for classname, name in broken]
+        if not names and counted:
+            names = [masked(counted[0].get("name") or "unnamed suite")]
+        failed.extend("failed test in %s: %s" % (page_shown(path), name) for name in names)
+    if failed:
+        return failed
+
+    for _, found in groups:
+        if all(case.find("skipped") is not None for path in found for case in parsed[path][0]):
+            return ["no executed test"]
+    return []
+
+
+def tool_lines(tree, files, aspects, sets, rules, unreadable):
+    """(finding lines, {aspect stem: language names that the result of a rule tool decides})."""
+    lines = []
+    decided = {}
+    declared = {stem: (ident, level, layers) for ident, stem, level, layers in sets}
+    for stem in triggered_stems(aspects, sets, rules):
+        named = enforced_rules(aspects, stem, rules)
+        if stem in declared:
+            ident, level, layers = declared[stem]
+        else:
+            (ident, level), layers = rule_place(aspects, named[0]), {}
+        known = {NATIVE}
+        tested = False
+        for check in tool_checks(aspects, stem):
+            enforcer = check.get("enforcer")
+            if not tool_ok(check):
+                name = enforcer if isinstance(enforcer, str) and enforcer else "tool"
+                lines.append(check_line(ident, stem, level, "%s: unusable tool data" % masked(name)))
+                continue
+            known.add(enforcer)
+            tool = check["tool"]
+            tests = project_tests(tree, files, tool, unreadable)
+            if not tests:
+                continue
+            tested = True
+            decided.setdefault(stem, set()).update(tool["languages"])
+            for detail in tool_verdict(tree, files, tool, tests):
+                lines.append(check_line(ident, stem, level, "%s: %s" % (masked(enforcer), detail)))
+        if layers or tested:
+            continue
+        for rule in named:
+            value = rule[2]["check"]
+            if value in known:
+                place = (ident, level) if stem in declared else rule_place(aspects, rule)
+                lines.append(check_line(place[0], stem, place[1], "%s: no layers declared" % masked(value)))
+    return lines, decided
+
+
+def import_scan(tree, files, sets, census, decided, unreadable):
+    """(finding lines, not scanned lines, unresolved manifests) of the files inside the layers of sets.
+
+    decided is {aspect stem: language names} to leave out. Sources that cannot be read go to unreadable.
+    """
+    listed = set(files)
+    directories = python_index(files)
+    packages = jvm_index(tree, files)
+    modules = js_modules(census)
+    imported = {}
+    findings = set()
+    unscanned = set()
+    scripts = False
+    for ident, stem, level, layers in sets:
+        member = {path: layers_of(layers, path) for path in files}
+        for path in files:
+            source = member[path]
+            language = language_of(path)
+            if not source or language is None or language in decided.get(stem, ()):
+                continue
+            if language not in READER_LANGUAGES:
+                unscanned.add((language, ident))
+                continue
+            scripts = scripts or language in SCRIPT_LANGUAGES
+            if path not in imported:
+                imported[path] = file_imports(tree, path, language, listed, directories, packages, modules)
+                if imported[path] is None:
+                    unreadable.append(path)
+            for line, specifier, target in imported[path] or ():
+                aimed = member[target]
+                if not aimed:
+                    continue
+                for name in sorted(source - aimed):
+                    if layers[name]["imports"] & aimed:
+                        continue
+                    detail = "%s:%d: layer %s may not import layer %s: %s" % (
+                        page_shown(path), line, masked(name), masked(min(aimed)), masked(specifier),
+                    )
+                    findings.add((path, line, check_line(ident, stem, level, detail)))
+    unresolved = []
+    if scripts:
+        # The census names an unreadable manifest by its file name, and its workspace names are missing.
+        unresolved = sorted({
+            entry["path"] for entry in census["modules"]
+            if entry.get("state") == "unreadable" and entry.get("name") == "package.json"
+        })
+    not_scanned = ["not scanned: %s (no import reader): %s" % pair for pair in sorted(unscanned)]
+    return [text for _, _, text in sorted(findings)], not_scanned, unresolved
 
 
 def main(tree, pages, base, approved_text, base_text):
@@ -317,17 +1157,34 @@ def main(tree, pages, base, approved_text, base_text):
 
     lines = lint_lines(tree, pages, base_names, base_page, aspects)
     lines.extend(removal_lines(pages, approved_names, base_names, base_page, aspects))
-    structure, skipped = structure_lines(census, field_holders(tree, pages, approved_names), aspects)
+    held, rules = field_holders(tree, pages, approved_names)
+    structure, skipped = structure_lines(census, held, aspects)
     lines.extend(structure)
+    lines.extend(enforcer_lines(pages, aspects, rules))
+    not_scanned, unreadable, unresolved = [], [], []
+    sets = layer_sets(held, aspects)
+    if triggered_stems(aspects, sets, rules):
+        files = scan_files(tree)
+        found, decided = tool_lines(tree, files, aspects, sets, rules, unreadable)
+        lines.extend(found)
+        if any(layers for _, _, _, layers in sets):
+            findings, not_scanned, unresolved = import_scan(tree, files, sets, census, decided, unreadable)
+            lines.extend(findings)
 
     for field, path in skipped:
         message = "harness-direction: check: unreadable manifest, %s not compared: %s\n"
         sys.stderr.write(message % (field, page_shown(path)))
+    for path in unresolved:
+        message = "harness-direction: check: unreadable manifest, workspace imports not resolved: %s\n"
+        sys.stderr.write(message % page_shown(path))
+    for path in sorted(set(unreadable)):
+        sys.stderr.write("harness-direction: check: cannot read imports: %s\n" % page_shown(path))
     # One write at the end: a refusal leaves stdout empty. Bytes, because of the C locale.
-    if lines:
-        sys.stdout.buffer.write("".join(line + "\n" for line in lines).encode("utf-8", "surrogateescape"))
+    output = list(dict.fromkeys(lines + not_scanned))
+    if output:
+        sys.stdout.buffer.write("".join(line + "\n" for line in output).encode("utf-8", "surrogateescape"))
         sys.stdout.buffer.flush()
-    if skipped:
+    if skipped or unreadable or unresolved:
         return 2
     return 1 if lines else 0
 
@@ -348,7 +1205,7 @@ except BaseException as exc:
     sys.exit(2)
 PYEOF
   rc=0
-  retro_py "$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_aspects_py)"$'\n'"$py" \
+  retro_py "$(direction_census_files_py)"$'\n'"$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_aspects_py)"$'\n'"$py" \
     "$tree" "$pages" "$base" "$approved" "$base_names" <<<"$aspects" 3<<<"$census" || rc=$?
   case "$rc" in
     0 | 1 | 2) return "$rc" ;;
