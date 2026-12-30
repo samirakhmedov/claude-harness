@@ -17,6 +17,9 @@ set -euo pipefail
 # launch, card-<id>.<NNN>.stdout.jsonl, sealed to card-<id>.<NNN>.stdout.jsonl.zst after the card is processed.
 # Rollback of a whole night: the tag night-start-YYYYMMDD, created in the project repository at the start
 # of a real run (never by a dry run), points at main before the first merge.
+# Direction: before the RUN end line the direction sections of an approved direction are appended to report.md
+# (`harness-direction report`), together with the direction-diffs.diff that a direction review left in the run
+# directory; a failing call adds a `NOTE direction:` line and keeps its stderr in direction.err there.
 #
 # Recovery, before anything else: a card whose state.json says done with a merge (merge.to, merge.main) that the
 # recorded main branch contains and has not reverted is finished from that record, with no preflight and no session.
@@ -1115,6 +1118,72 @@ $(cat "$RUN_DIR/auth.stderr.txt" 2>/dev/null || true)"
   return 0
 }
 
+# cards_direction ARGS...: harness-direction with the board of this run; its stderr is kept in the run directory.
+cards_direction() {
+  if [ -n "$BOARD_ABS" ]; then
+    HARNESS_BOARD_DIR="$BOARD_ABS" "$PBIN/harness-direction" "$@" </dev/null 2>>"$RUN_DIR/direction.err"
+  else
+    "$PBIN/harness-direction" "$@" </dev/null 2>>"$RUN_DIR/direction.err"
+  fi
+}
+
+# cards_direction_report: appends to report.md one direction block per distinct pages directory of the cards taken,
+# in the order of the first card taken (of the project root when no card has a task directory). A failing call
+# becomes one NOTE line. Always returns 0: the report must not change the result of the run or end it early.
+cards_direction_report() {
+  local id kind dir candidates="" pages seen=$'\n' rc had_err=no noted=no appended=no args
+  if [ -e "$RUN_DIR/direction.err" ]; then had_err=yes; fi
+  if [ -s "$RUN_DIR/cards.txt" ]; then
+    while IFS= read -r id; do
+      [[ $id =~ $CARD_ID_RE ]] || continue
+      # a card refused at preflight may have no task directory, and harness-direction refuses a missing one
+      [ -d "$ROOT/.tasks/$id" ] || continue
+      candidates="$candidates--task-dir"$'\t'"$ROOT/.tasks/$id"$'\n'
+    done <"$RUN_DIR/cards.txt"
+  fi
+  if [ -z "$candidates" ]; then candidates="--project-dir"$'\t'"$ROOT"$'\n'; fi
+  while IFS=$'\t' read -r kind dir; do
+    [ -n "$kind" ] || continue
+    # applicable comes first: it needs no python 3.11, so a project without a direction never gets a NOTE for that
+    rc=0
+    pages="$(cards_direction applicable --tree "$ROOT" "$kind" "$dir")" || rc=$?
+    if [ "$rc" = 0 ]; then
+      [ "$pages" = yes ] || continue
+      pages="$(cards_direction applicable --tree "$ROOT" "$kind" "$dir" --pages-dir)" || rc=$?
+    fi
+    if [ "$rc" != 0 ]; then
+      report "NOTE direction: harness-direction applicable exited $rc, see direction.err" || true
+      noted=yes
+      continue
+    fi
+    case "$seen" in *$'\n'"$pages"$'\n'*) continue ;; esac
+    seen="$seen$pages"$'\n'
+    args=(report --tree "$ROOT" "$kind" "$dir")
+    if [ "$appended" = no ] && [ -e "$RUN_DIR/direction-diffs.diff" ]; then
+      args[${#args[@]}]=--diffs
+      args[${#args[@]}]="$RUN_DIR/direction-diffs.diff"
+    fi
+    rc=0
+    cards_direction "${args[@]}" >"$RUN_DIR/direction.out" || rc=$?
+    if [ "$rc" != 0 ]; then
+      report "NOTE direction: harness-direction report exited $rc, see direction.err" || true
+      noted=yes
+      continue
+    fi
+    if [ -s "$RUN_DIR/direction.out" ]; then
+      # not through report(): that would copy the whole block to driver.log
+      cat "$RUN_DIR/direction.out" >>"$REPORT" || rc_log "direction block not appended" || true
+      appended=yes
+    fi
+  done <<EOF
+$candidates
+EOF
+  rm -f "$RUN_DIR/direction.out" || true
+  # not judged by emptiness: a successful git call may write warnings to stderr
+  if [ "$noted" = no ] && [ "$had_err" = no ]; then rm -f "$RUN_DIR/direction.err" || true; fi
+  return 0
+}
+
 cards_main() {
   local i day ymd tag rc worst=0 pids=() lanes_rc=()
   cards_parse "$@"
@@ -1200,6 +1269,7 @@ cards_main() {
   rmdir "$INFLIGHT" 2>/dev/null || true
   rmdir "$CLAIMS" 2>/dev/null || true
   rm -f "$RUN_DIR/STOPPED"
+  cards_direction_report
   report "RUN end $(rc_utc_now): cards taken=$(if [ -s "$RUN_DIR/cards.txt" ]; then wc -l <"$RUN_DIR/cards.txt" | tr -d ' '; else echo 0; fi) done=$(if [ -s "$RUN_DIR/done.txt" ]; then wc -l <"$RUN_DIR/done.txt" | tr -d ' '; else echo 0; fi) spent_usd=$(spent_total) exit=$worst"
   return "$worst"
 }

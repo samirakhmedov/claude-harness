@@ -1,8 +1,9 @@
 # shellcheck shell=bash
-# Page module of harness-direction: the parser of a direction page, the page lint, `page write`, `record` and
-# `merge-page`. It writes direction pages, only through `page write`, `record` and `merge-page`, and decision
-# records, only through `record`; it calls no network or model. Sourced by bin/harness-direction and by other
-# direction modules; never executed. Bash 3.2 compatible, Python 3.11 standard library only.
+# Page module of harness-direction: the parser of a direction page, the page lint, `page write`, `record`,
+# `merge-page` and `report`. It writes direction pages, only through `page write`, `record` and `merge-page`, and
+# decision records, only through `record`; `report` writes nothing. It calls no network or model. Sourced by
+# bin/harness-direction and by other direction modules; never executed. Bash 3.2 compatible, Python 3.11 standard
+# library only.
 # `merge-page` combines two written versions of one page and writes no content of its own.
 #
 # Functions:
@@ -25,11 +26,14 @@
 #   direction_page_lint <tree> <page file> <pages dir> [<previous page file>]
 #       loads the aspect data of <tree> and reports every finding; nothing on stdout. <pages dir> is the
 #       directory that holds decisions/. An empty or absent fourth argument means no previous version.
+#   direction_page_report <original arguments>
+#       serves `report`; prints the direction block on stdout and writes no file. It needs the lookup functions of
+#       the entry (below, and direction_scan_pages); call it plainly, so that errexit stays on.
 #   direction_page <original arguments>
-#       the module entry; serves `page write`, `record` and `merge-page`. Only promote is not built: it returns 1
-#       and writes nothing. `page write` and `record` need the lookup functions of the entry (direction_tree_path,
-#       direction_project_dir, direction_pages_dir, direction_bad_usage, direction_tool_absent); `merge-page` needs
-#       direction_bad_usage only.
+#       the module entry; serves `page write`, `record`, `merge-page` and `report`. Only promote is not built: it
+#       returns 1 and writes nothing. `page write`, `record` and `report` need the lookup functions of the entry
+#       (direction_tree_path, direction_project_dir, direction_pages_dir, direction_bad_usage,
+#       direction_tool_absent); `merge-page` needs direction_bad_usage only.
 #
 # page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
 #   Writes each candidate to <tree>/<pages dir>/<candidate file name>, which ends in .md. The pages dir is the one
@@ -58,6 +62,13 @@
 #   merge driver it is called as `merge-page %O %A %B`; an empty base holds no unit. <main> is replaced only on
 #   exit 0. Exit 0 merged; 1 conflict, a version that does not parse, a repeated id or an invalid result, one
 #   stderr line each; 2 usage, missing, unreadable or over-long input, or a failed write.
+#
+# report --tree DIR [--task-dir DIR | --project-dir DIR] [--diffs FILE]
+#   Prints the direction block of a night report: the agent decisions of the pages, the decision requests that wait
+#   in <root>/.tasks/*/inbox, the rules of approved pages whose check is "none exists yet" and, with --diffs, that
+#   file. Nothing is printed when the tree holds no approved page. A secret or a secret path is withheld, a private
+#   key block of the diffs file as a whole, and control characters are replaced. Exit 0 printed or nothing to print;
+#   1 a DEFERRED line when jq is absent; 2 usage, refused or unreadable input, with nothing on stdout.
 #
 # Exit codes: 0 clean, 1 findings or refusal (direction_page: also a merge conflict or a subcommand that is not
 # built), 2 usage or missing or unreadable input. A finding is one stderr line:
@@ -1732,8 +1743,252 @@ PYEOF
   return 2
 }
 
+# direction_page_report report <args...>: see the header. A plain call, so errexit is on in this body.
+direction_page_report() {
+  local orig
+  local tree="" task="" project_arg="" diffs="" project="" pages="" scan="" root="" dir="" listed="" requests=""
+  local py="" rc=0
+  orig=("$@")
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tree | --task-dir | --project-dir)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          direction_bad_usage "report: $1 needs a directory"
+        fi
+        case "$1" in
+          --tree)
+            [ -z "$tree" ] || direction_bad_usage "report: repeated option: $1"
+            tree="$2"
+            ;;
+          --task-dir)
+            [ -z "$task" ] || direction_bad_usage "report: repeated option: $1"
+            task="$2"
+            ;;
+          --project-dir)
+            [ -z "$project_arg" ] || direction_bad_usage "report: repeated option: $1"
+            project_arg="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      --diffs)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          direction_bad_usage "report: $1 needs a file"
+        fi
+        [ -z "$diffs" ] || direction_bad_usage "report: repeated option: $1"
+        diffs="$2"
+        shift 2
+        ;;
+      -*) direction_bad_usage "report: unknown option: $1" ;;
+      *) direction_bad_usage "report: unexpected operand" ;;
+    esac
+  done
+  [ -n "$tree" ] || direction_bad_usage "report: --tree is required"
+  if [ -n "$task" ] && [ -n "$project_arg" ]; then
+    direction_bad_usage "report: only one of --task-dir and --project-dir"
+  fi
+  if [ -n "$diffs" ] && { [ ! -f "$diffs" ] || [ ! -r "$diffs" ]; }; then
+    echo "harness-direction: report: cannot read the diffs file" >&2
+    return 2
+  fi
+
+  tree="$(direction_tree_path "$tree")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  if [ -n "$task" ]; then
+    project="$(direction_project_dir --task-dir "$task")" || rc=$?
+  elif [ -n "$project_arg" ]; then
+    project="$(direction_project_dir --project-dir "$project_arg")" || rc=$?
+  fi
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  pages="$(direction_pages_dir "$tree" "$project")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  scan="$(direction_scan_pages "$tree" "$pages")" || return 2
+  case $'\n'"$scan" in
+    *$'\napproved '*) ;;
+    *) return 0 ;;
+  esac
+
+  # .tasks/ exists only in the main checkout, so the inboxes are looked up there and not in the tree.
+  root="$("$HARNESS_DIRECTION_SELF_ROOT/bin/harness-root" --cwd "$tree")" || return 2
+  for dir in "$root"/.tasks/*/inbox; do
+    [ -d "$dir" ] || continue
+    if ! listed="$("$HARNESS_DIRECTION_SELF_ROOT/bin/harness-inbox" list --task-dir "${dir%/inbox}")"; then
+      printf 'harness-direction: report: cannot list the inbox %q\n' "$dir" >&2
+      return 2
+    fi
+    requests="$requests$listed"$'\n'
+  done
+
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  IFS= read -r -d '' py <<'PYEOF' || true
+REPORT_WITHHELD = "<withheld: a secret or a secret path>"
+REPORT_DIFF_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+# The markers of a private key block. The lookahead also finds two markers that share their dashes.
+REPORT_KEY_MARKER = re.compile(r"(?=-----(BEGIN|END) ([A-Z ]*PRIVATE KEY)-----)")
+
+
+def report_shown(text, control=PAGE_CONTROL):
+    """The form in which the report prints a text that an agent or a file name supplied."""
+    if page_has_secret(text) or page_names_secret_path(text):
+        return REPORT_WITHHELD
+    return control.sub(" ", text)
+
+
+def report_diff_lines(lines):
+    """The diff lines as printed. A private key block is withheld as a whole, closed or not: the secret pattern
+    matches only its BEGIN line, so the body cannot be filtered line by line."""
+    shown = []
+    open_blocks = set()  # the labels of the key blocks that have no END marker yet
+    for line in lines:
+        held = bool(open_blocks)
+        for edge, label in REPORT_KEY_MARKER.findall(line):
+            if edge == "BEGIN":
+                open_blocks.add(label)
+                held = True
+            else:
+                open_blocks.discard(label)
+        shown.append("    " + (REPORT_WITHHELD if held else report_shown(line, REPORT_DIFF_CONTROL)))
+    return shown
+
+
+def report_pages(tree, pages, scan):
+    """[(aspect, approval, entries)] of every listed page, in aspect order."""
+    page_directory(tree, pages)
+    found = []
+    for line in scan.split("\n"):
+        approval, _, rel = line.partition(" ")
+        if approval not in ("approved", "draft"):
+            raise PageInputError("a page file name holds a line break")
+        path = os.path.join(tree, rel)
+        _, entries, problems, _ = page_parse(page_read(path, "the page %s" % page_shown(path)))
+        if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems):
+            raise PageInputError("the page %s does not parse" % page_shown(path))
+        found.append((os.path.splitext(os.path.basename(rel))[0], approval, entries))
+    return sorted(found, key=lambda item: item[0])
+
+
+def report_decision(records, entry):
+    """The what line of the record of the entry, else its rule."""
+    record = entry["record"]
+    if record and PAGE_STEM.fullmatch(record):
+        path = os.path.join(records, record + ".md")
+        if is_record_file(path):
+            try:
+                lines = page_lines(page_read(path, "a decision record").decode("utf-8"))
+            except UnicodeDecodeError:
+                raise PageInputError("a decision record is not UTF-8")
+            for line in lines:
+                if line.startswith("- what: "):
+                    return line[len("- what: "):]
+    return entry["rule"] or ""
+
+
+def report_requests(listing):
+    """{aspect: [(point, question id, question)]} of the lines of `harness-inbox list` that name a point."""
+    waiting = {}
+    for line in listing.split("\n"):
+        fields = line.split("\t", 3)
+        if len(fields) != 4:
+            continue
+        match = ROW_POINT.match(fields[3])
+        if match is None or not fields[3].startswith(":", match.end()):
+            continue
+        point = match.group(0)
+        item = (point, fields[0], fields[3][match.end() + 1:].strip())
+        waiting.setdefault(point.partition("#")[0], []).append(item)
+    return waiting
+
+
+def report_grouped(title, groups):
+    """A section with one #### heading per aspect."""
+    out = ["", title]
+    for aspect in sorted(groups):
+        out.append("#### " + report_shown(aspect))
+        out.extend(groups[aspect])
+    return out if groups else out + ["none"]
+
+
+def main(tree, pages, scan, diffs):
+    found = report_pages(tree, pages, scan)
+    records = page_directory(tree, os.path.join(pages, "decisions"))
+
+    decisions = {}
+    unenforced = []
+    for aspect, approval, entries in found:
+        for entry in entries:
+            if entry["superseded"] is not None or entry["state"] == "open":
+                continue
+            point = report_shown("%s#%s" % (aspect, entry["id"]))
+            if entry["by"] == "agent":
+                item = "- %s: %s" % (point, report_shown(report_decision(records, entry)))
+                if entry["record"]:
+                    item += " (record %s)" % report_shown(entry["record"])
+                decisions.setdefault(aspect, []).append(item)
+            if approval == "approved" and entry["section"] == "rules" and entry["check"] == "none exists yet":
+                unenforced.append("- unenforced: %s" % point)
+
+    listing = sys.stdin.buffer.read().decode("utf-8", "replace")
+    waiting = {
+        aspect: [
+            "- %s: %s: %s" % (report_shown(point), report_shown(ident), report_shown(question))
+            for point, ident, question in items
+        ]
+        for aspect, items in report_requests(listing).items()
+    }
+
+    applied = []
+    if diffs:
+        lines = page_lines(page_read(diffs, "the diffs file").decode("utf-8", "replace"))
+        applied = report_diff_lines(lines)
+
+    out = ["", "## Direction (%s)" % report_shown(pages)]
+    out += report_grouped("### Agent decisions", decisions)
+    out += report_grouped("### Decision requests waiting", waiting)
+    out += ["", "### Unenforced rules"] + (unenforced or ["none"])
+    if applied:
+        out += ["", "### Applied review diffs"] + applied
+    # One write at the end: a failure above leaves stdout empty.
+    sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8", "replace"))
+    sys.stdout.flush()
+    return 0
+
+
+# Python exits 1 on a traceback, which would read as a DEFERRED line.
+try:
+    sys.exit(main(*sys.argv[1:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: report: %s\n" % exc)
+    sys.exit(2)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: report: cannot read an input or write the result\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: report: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$(direction_page_rows_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$py" \
+    "$tree" "$pages" "$scan" "$diffs" <<<"$requests" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: report: the program failed with status $rc" >&2
+  return 2
+}
+
 direction_page() {
   local what="${1:-}"
+  if [ "$what" = report ]; then
+    direction_page_report "$@"
+    return
+  fi
   if [ "$what" = page ]; then
     # Not tested with `||` or `if`: that would switch errexit off inside the write path.
     direction_page_write "$@"

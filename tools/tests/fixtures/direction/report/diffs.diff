@@ -1,0 +1,7 @@
+--- a/docs/direction/data.md
++++ b/docs/direction/data.md
+@@ -1 +1 @@
+-- rule: Records are kept in memory.
++- rule: Records are kept in one file.
++	indented with a tab
+DONE applied by the review
