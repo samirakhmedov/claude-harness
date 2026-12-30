@@ -7,6 +7,7 @@ set -euo pipefail
 #   harness-direction record --tree DIR --task-dir DIR
 #   harness-direction promote --tree DIR --task-dir DIR
 #   harness-direction merge-page <base> <main> <card>
+#   harness-direction report --tree DIR [--task-dir DIR | --project-dir DIR] [--diffs FILE]
 #   harness-direction context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
 #   harness-direction cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
 #   harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
@@ -91,6 +92,7 @@ usage:
   harness-direction record --tree DIR --task-dir DIR
   harness-direction promote --tree DIR --task-dir DIR
   harness-direction merge-page <base> <main> <card>
+  harness-direction report --tree DIR [--task-dir DIR | --project-dir DIR] [--diffs FILE]
   harness-direction context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
   harness-direction cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
   harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
@@ -716,7 +718,7 @@ case "$1" in
     [ "${2:-}" = write ] || direction_bad_usage "unknown subcommand: $1${2:+ $2}"
     name=page
     ;;
-  record | promote | merge-page) name=page ;;
+  record | promote | merge-page | report) name=page ;;
   context | cite-check) name=context ;;
   check) name=check ;;
   aspects) name=aspects ;;

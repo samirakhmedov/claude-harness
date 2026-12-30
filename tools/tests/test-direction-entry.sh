@@ -97,6 +97,7 @@ map='page write:page
 record:page
 promote:page
 merge-page:page
+report:page
 context:context
 cite-check:context
 check:check
@@ -115,6 +116,7 @@ page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
 record --tree DIR --task-dir DIR
 promote --tree DIR --task-dir DIR
 merge-page <base> <main> <card>
+report --tree DIR [--task-dir DIR | --project-dir DIR] [--diffs FILE]
 context --tree DIR (--task-dir DIR | --project-dir DIR) <path>...
 cite-check --tree DIR (--task-dir DIR | --project-dir DIR) [--open-points] <file>...
 check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
@@ -140,8 +142,8 @@ while IFS= read -r sig; do
 done <<EOF
 $sigs
 EOF
-t_assert_eq 17 "$n" "signatures checked"
-t_assert_eq 17 "$(grep -c 'harness-direction ' "$io/out")" "--help lists no further signature"
+t_assert_eq 18 "$n" "signatures checked"
+t_assert_eq 18 "$(grep -c 'harness-direction ' "$io/out")" "--help lists no further signature"
 help_out="$OUT"
 run_entry "$path311" "$entry" -h
 t_assert_eq 0 "$RC" "-h: exit"
@@ -181,7 +183,7 @@ EOS
 done <<EOF
 $map
 EOF
-t_assert_eq 16 "$n" "module subcommands checked"
+t_assert_eq 17 "$n" "module subcommands checked"
 t_assert_eq "$before" "$(snap)" "a missing module writes nothing"
 
 # ---- Planted modules
@@ -223,7 +225,7 @@ EOS
 done <<EOF
 $map
 EOF
-t_assert_eq 16 "$n" "planted subcommands checked"
+t_assert_eq 17 "$n" "planted subcommands checked"
 
 for code in 0 1 2; do
   export PLANT_RC="$code"
