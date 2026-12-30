@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Check module of harness-direction: the page lint on every page, the report of removed pages, the structure
-# diff of the census against the approved pages and the native scan of imports against their layers. Writes no
+# diff of the census against the approved pages, the comparison of recorded facts with the census, the native scan
+# of imports against their layers and the lint of the documents that the documentation page governs. Writes no
 # file and calls no network or model. Sourced by bin/harness-direction; never executed. Sourcing only defines
 # direction_check. Bash 3.2 compatible, Python 3.11 standard library only.
 #
@@ -19,9 +20,16 @@
 #   6. Structure diff of dependencies, modules, top_level_dirs, languages, build_plugins and platform_targets against
 #      the live, non-open entries of the approved pages; a page with a PAGE_PARSE_RULES finding approves nothing.
 #      The level comes from effective_level. A compared field with an unreadable census entry is not compared.
+#      Recorded facts: every live `state: fact` entry of an approved page that parses is compared with the census
+#      list of its field as a set, of names or, for build_settings and platform_targets, of name and value pairs.
+#      Each member of either difference is a finding, also when the structure diff names it already.
 #   7. Enforcers: the check value of every live, non-open rules entry of the approved pages that parse is a finding
 #      when it is not a known enforcer of its aspect. Known are `none exists yet`, `rubric item`, `existing gate`,
-#      `native scan` and the enforcer of each check of the aspect data that holds a usable tool object.
+#      `native scan`, the enforcer of each check of the aspect data that holds a usable tool object, and
+#      `structure diff`, `import rules` and `document lint` for an aspect whose data has a check that names it.
+#      For the report, `none exists yet` on a rule that this command checks resolves to its enforcer: that of a check
+#      of the aspect data with the same text, when this command runs it, else that of the table of own rules, which
+#      finds a rule by its text or its entry id. No finding comes from a resolved value.
 #   8. Rule tools (below), for a triggered aspect: its approved page has a layers entry, also an empty one, or a
 #      rule that names `native scan` or the enforcer of a check with a tool.
 #   9. Native scan, only when an approved page declares a layer: the layers entries of each aspect are merged by
@@ -29,6 +37,14 @@
 #      layer of the importing file is not a layer of the imported file and may import none of its layers. The files
 #      are the tracked ones and the untracked ones that git does not ignore. Nothing of the tree is built or run.
 #      The languages that a rule tool decides for an aspect are left out of its scan.
+#  10. Documentation lint, only when documentation.md is approved, parses and has a non-empty governs list, with or
+#      without a rules entry. Documents are the listed files outside the pages directory that a governs glob matches,
+#      or a directory above them; .md and .markdown are read as Markdown. Fenced blocks and <!-- --> comments are
+#      skipped. A relative link must name a file or directory of the tree; a link with a scheme or a leading // is
+#      not looked up. A code span that holds / and starts with a directory of the tree is a named path: it must be in
+#      the tree, seen from the root or from the document, unless git ignores it. A code span in call form, with _ or
+#      with a camel-case hump is a named symbol: each part must be a word of a listed file that is no document and no
+#      page, or the stem of a file or the name of a directory of the tree. Nothing is fetched.
 #
 # Rule tool: a check of the aspect data can hold a tool object, which needs a non-empty enforcer and all five keys:
 #   files      glob of the files that can be the project test of the tool
@@ -48,11 +64,21 @@
 # The result files are read from the file system, because git ignores build directories.
 #
 # Output: one stdout line per finding, lint findings first (by page and line), then removals (by name), then
-# structure findings (by field and name), then unknown enforcers (by page and line), then rule tool findings (by
-# aspect and data order), then import findings (by path and line), then the not scanned lines (by language). A
-# repeated line is printed once. A clean run prints nothing. Errors go to stderr.
+# structure findings (by field and name), then recorded fact findings (by aspect, entry line, kind and name), then
+# unknown enforcers (by page and line), then rule tool findings (by aspect and data order), then import findings (by
+# path and line), then documentation findings (by path, line, kind and name), then the not scanned lines (languages,
+# then documents by path), then the report lines (by aspect and page line). A repeated line is printed once. A clean
+# run prints only the not scanned and report lines. Errors go to stderr.
 #   blocked <id> aspect=<aspect-id> level=<level>: <detail>
 # <id> is the lint rule name (page_parse and page_lint), the page stem for a removal, else <aspect-id>#<entry-id>.
+# For a recorded fact, <id> names the fact entry and <detail> is, with <name>=<value> for a pair field,
+#   recorded fact differs: <field> not on the page: <name>           the census holds it, the entry does not
+#   recorded fact differs: <field> not in the tree: <name>           the entry holds it, the census does not
+# For a document, <id> names the first rules entry of the documentation page that the document lint enforces, else
+# it is documentation, and <detail> is
+#   <path>:<line>: link to a missing file: <destination>             the destination as written
+#   <path>:<line>: missing path: <code span>
+#   <path>:<line>: missing symbol: <code span>
 # For an unknown enforcer, <id> names the rules entry and <detail> is
 #   <page>:<line>: unknown enforcer: <value>
 # For an import, <id> names the layers entry and <detail> is
@@ -69,6 +95,14 @@
 #   <check value>: no layers declared
 # A language of the census map that has a file inside a layer and no import reader is listed, which is no finding:
 #   not scanned: <Language> (no import reader): <aspect-id>#<layers entry>
+# A governed .rst or .adoc file is listed in the same way, with the <id> of a document finding:
+#   not scanned: <path> (no document reader): <id>
+# A report line names a live, non-open rules entry of an approved page that parses and whose check value is known. It
+# is no finding and does not change the exit code:
+#   enforced elsewhere: <aspect-id>#<entry-id> (<check value>)       `rubric item` or `existing gate`
+#   unenforced: <aspect-id>#<entry-id>                               `none exists yet` that does not resolve, or
+#                                                                      `import rules` while the aspect has no declared
+#                                                                      layer and no project test
 #
 # Native scan: readers exist for Python, Java, Kotlin, JavaScript and TypeScript; the case of an extension does not
 # change the language of a file. It does not see: a fully qualified name used without an import, a JVM reference
@@ -82,13 +116,22 @@
 # import between packages that only that file declares is not seen. A tracked file whose name is not UTF-8 is not
 # read.
 #
-# Exit codes: 0 clean, also with not scanned lines; 1 findings or DEFERRED refusal; 2 usage or missing input. After
-# all output, 2 also stands for a part that could not be checked, each with its own stderr line:
+# Documentation lint: no CommonMark conformance is claimed. Indented code blocks are read as text. It does not check:
+# a code span or link over several lines, HTML href and src, a bare file name without /, and a named path whose first
+# directory does not exist. A path below a symlink or a submodule is not looked up. An empty governs list checks
+# nothing.
+#
+# Exit codes: 0 clean, also with not scanned and report lines; 1 findings or DEFERRED refusal; 2 usage or missing
+# input. After all output, 2 also stands for a part that could not be checked, each with its own stderr line:
 #   unreadable manifest, <field> not compared: <path>                  a structure field
 #   unreadable manifest, workspace imports not resolved: <path>        a package.json, when a script file is scanned
 #   cannot read imports: <path>                                        a source file in a layer that cannot be read,
 #                                                                      is too large or (Python) does not parse, or
 #                                                                      a possible project test that cannot be read
+#   cannot read document: <path>                                       a governed document that cannot be read or is
+#                                                                      too large
+#   cannot search symbols: <path>                                      a file that cannot be read while a named
+#                                                                      symbol is not found yet
 # Environment, read only: HARNESS_DIRECTION_SELF_ROOT (plugin root, required). HARNESS_DIRECTION_DATA_ROOT is read
 # by the aspects loader, HARNESS_BOARD_DIR by the project lookup and HARNESS_MAIN_BRANCH by the base lookup.
 # Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT, h_have and the lookup
@@ -207,7 +250,9 @@ direction_check() {
   IFS= read -r -d '' py <<'PYEOF' || true
 import ast
 import bisect
+import codecs
 import glob
+import urllib.parse
 import warnings
 import xml.etree.ElementTree
 
@@ -229,8 +274,19 @@ CHECK_FIELDS = (
     ("platform_targets", "platform-targets", "changed platform target"),
 )
 NATIVE = "native scan"
+UNCHECKED = "none exists yet"
 # The check values of a rule that are known without any aspect data.
-FIXED_ENFORCERS = ("none exists yet", "rubric item", "existing gate", NATIVE)
+FIXED_ENFORCERS = (UNCHECKED, "rubric item", "existing gate", NATIVE)
+# The enforcers of this command itself. An aspect knows one only when a check of its data names it.
+OWN_ENFORCERS = ("structure diff", "import rules", "document lint")
+# (aspect, entry id or None, check text, enforcer) of the rules that this command checks, for pages that hold
+# `none exists yet` for them. The entry id also finds a reworded rule; a rule without one is found by its text only.
+OWN_RULES = (
+    (CHECK_ASPECT, "structure-limits", "No direct dependency, module, top-level directory, language, build plugin or platform target changes beyond the decided values", "structure diff"),
+    (CHECK_ASPECT, "layer-imports", "Imports follow the declared layers", "import rules"),
+    ("documentation", "links-and-symbols", "Relative links, named paths and named symbols in the governed documents exist", "document lint"),
+    (CHECK_ASPECT, None, "Android module and package imports follow the declared layers", "import rules"),
+)
 TOOL_KEYS = ("files", "pattern", "languages", "command", "result")
 # The census language names that have an import reader.
 JVM_LANGUAGES = ("Java", "Kotlin")
@@ -267,6 +323,35 @@ JS_STATEMENTS = (
 )
 JS_CALL = re.compile(JS_BEFORE + r"""(?:require|import)\s*\(\s*(?=['"])""")
 JS_CALL_END = re.compile(r"\s*[),]")
+
+DOC_ASPECT = "documentation"
+DOC_PAGE = DOC_ASPECT + ".md"
+MARKDOWN_SUFFIXES = ("md", "markdown")
+UNREAD_DOC_SUFFIXES = ("rst", "adoc")
+DOC_SUFFIXES = MARKDOWN_SUFFIXES + UNREAD_DOC_SUFFIXES
+# The details of a document finding, in the order of the kinds: link, named path, named symbol.
+DOC_DETAILS = ("link to a missing file: %s", "missing path: %s", "missing symbol: %s")
+# The start of a code span or of a comment.
+MD_MARK = re.compile(r"`+|<!--")
+MD_TICKS = re.compile(r"`+")
+MD_INLINE = re.compile(r"\]\([ \t]*")
+# A footnote definition is no reference definition.
+MD_REFERENCE = re.compile(r" {0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*")
+MD_TITLE = r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*"""
+MD_INLINE_END = re.compile(MD_TITLE + r"\)")
+MD_REFERENCE_END = re.compile(MD_TITLE + r"\Z")
+URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+LINE_SUFFIX = re.compile(r":[0-9]+(?:-[0-9]+)?\Z")
+NAMED_PATH = re.compile(r"[A-Za-z0-9._@+~-]+(?:/[A-Za-z0-9._@+~-]+)*/?")
+NAMED_SYMBOL = re.compile(r"[A-Za-z_]\w*(?:(?:\.|::|#)[A-Za-z_]\w*)*(?:\(\))?")
+SYMBOL_MARK = re.compile(r"\(\)\Z|_|[a-z0-9][A-Z]")
+SYMBOL_SPLIT = re.compile(r"\.|::|#")
+# A dotted name that ends in one of these is a file name, not a symbol.
+FILE_SUFFIXES = set(LANGUAGE_OF) | set(
+    "md markdown json jsonl toml yaml yml xml txt ini cfg conf properties gradle lock sql proto csv".split()
+)
+WORD = re.compile(r"\w+")
+CHUNK_BYTES = 65536
 
 
 def masked(text):
@@ -424,6 +509,36 @@ def structure_lines(census, held, aspects):
         differences = platform_differences if field == "platform_targets" else name_differences
         lines.extend(check_line(ident, stem, level, detail) for detail in differences(label, items, approved))
     return lines, skipped
+
+
+def fact_lines(census, held, aspects):
+    """(finding lines, (field, manifest path) of every field that cannot be compared) of the `state: fact` entries."""
+    found = []
+    skipped = []
+    for field in PAGE_CENSUS_FIELDS:
+        holders = [holder for holder in held.get(field, []) if holder[2]["state"] == "fact"]
+        if not holders:
+            continue
+        items = census[field]
+        unreadable = sorted({item["path"] for item in items if item.get("state") == "unreadable"})
+        if unreadable:
+            skipped.extend((field, path) for path in unreadable)
+            continue
+        pairs = field in PAGE_PAIR_FIELDS
+        tree = {(item["name"], item["value"]) if pairs else (item["name"],) for item in items}
+        for stem, page_stated, entry in holders:
+            page = {(item["name"], item["value"]) if pairs else (item,) for item in entry["value"]}
+            level = entry_level(aspects, stem, page_stated, entry)
+            ident = "%s#%s" % (masked(stem), masked(entry["id"]))
+            differences = (
+                (tree - page, "recorded fact differs: %s not on the page: %s"),
+                (page - tree, "recorded fact differs: %s not in the tree: %s"),
+            )
+            for kind, (members, literal) in enumerate(differences):
+                for member in members:
+                    detail = literal % (field, "=".join(masked(part) for part in member))
+                    found.append(((stem, entry["line"], kind, member), check_line(ident, stem, level, detail)))
+    return [text for _, text in sorted(found)], skipped
 
 
 def scan_files(tree):
@@ -924,20 +1039,59 @@ def rule_place(aspects, rule):
     return "%s#%s" % (masked(stem), masked(entry["id"])), entry_level(aspects, stem, page_stated, entry)
 
 
+def known_enforcer(aspects, stem, value):
+    """True when a rule of the aspect stem may name value as its check."""
+    return value in FIXED_ENFORCERS or any(
+        check.get("enforcer") == value and (value in OWN_ENFORCERS or tool_ok(check))
+        for check in aspects.get(stem, {}).get("checks", [])
+    )
+
+
+def resolved_check(aspects, stem, entry):
+    """The check value of a rules entry; `none exists yet` gives way to the enforcer that this command runs for it."""
+    if entry["check"] != UNCHECKED:
+        return entry["check"]
+    for check in aspects.get(stem, {}).get("checks", []):
+        enforcer = check.get("enforcer")
+        if check.get("check") != entry["rule"]:
+            continue
+        if enforcer in OWN_ENFORCERS or enforcer == NATIVE or tool_ok(check):
+            return enforcer
+    for aspect, ident, text, enforcer in OWN_RULES:
+        if aspect == stem and (text == entry["rule"] or ident == entry["id"]):
+            return enforcer
+    return UNCHECKED
+
+
 def enforcer_lines(pages, aspects, rules):
     """The finding of every rule whose check names no enforcer that is known for its aspect."""
     lines = []
     for rule in sorted(rules, key=lambda item: (item[0], item[2]["line"])):
         stem, _, entry = rule
-        checks = aspects.get(stem, {}).get("checks", [])
-        if entry["check"] in FIXED_ENFORCERS or any(
-            tool_ok(check) and check["enforcer"] == entry["check"] for check in checks
-        ):
+        if known_enforcer(aspects, stem, entry["check"]):
             continue
         ident, level = rule_place(aspects, rule)
         page = page_shown("%s/%s.md" % (pages, stem))
         detail = "%s:%d: unknown enforcer: %s" % (page, entry["line"], masked(entry["check"]))
         lines.append(check_line(ident, stem, level, detail))
+    return lines
+
+
+def report_lines(aspects, sets, rules, decided):
+    """The rules that are enforced elsewhere or by nothing, by aspect and page line. None of these is a finding."""
+    layered = {stem for _, stem, _, layers in sets if layers}
+    lines = []
+    for rule in sorted(rules, key=lambda item: (item[0], item[2]["line"])):
+        stem, _, entry = rule
+        # An unknown value is a finding of enforcer_lines already.
+        if not known_enforcer(aspects, stem, entry["check"]):
+            continue
+        value = resolved_check(aspects, stem, entry)
+        ident = rule_place(aspects, rule)[0]
+        if value in ("rubric item", "existing gate"):
+            lines.append("enforced elsewhere: %s (%s)" % (ident, value))
+        elif value == UNCHECKED or (value == "import rules" and stem not in layered and stem not in decided):
+            lines.append("unenforced: %s" % ident)
     return lines
 
 
@@ -1138,6 +1292,305 @@ def import_scan(tree, files, sets, census, decided, unreadable):
     return [text for _, _, text in sorted(findings)], not_scanned, unresolved
 
 
+def documentation_page(tree, pages, approved_names):
+    """(stated page level, governs list) of the approved documentation page that parses and governs a glob, else None."""
+    if DOC_PAGE not in approved_names:
+        return None
+    what = "the page %s" % page_shown("%s/%s" % (pages, DOC_PAGE))
+    page, _, problems, _ = page_parse(page_read(os.path.join(tree, pages, DOC_PAGE), what))
+    if any(rule in PAGE_PARSE_RULES for _, rule, _ in problems) or not page["governs"]:
+        return None
+    return page["level"], page["governs"]
+
+
+def documentation_place(aspects, rules, page_stated):
+    """(id, level) of a document finding: the first rules entry that the document lint enforces, else the page."""
+    for rule in sorted((item for item in rules if item[0] == DOC_ASPECT), key=lambda item: item[2]["line"]):
+        if resolved_check(aspects, DOC_ASPECT, rule[2]) == "document lint":
+            return rule_place(aspects, rule)
+    return DOC_ASPECT, stated_level(aspects, DOC_ASPECT, {"level": page_stated})
+
+
+def governed_documents(files, inside, governs):
+    """(Markdown documents, documents without a reader): the files that a governs glob matches, not below inside."""
+    areas = []
+    for area in governs:
+        while "//" in area:
+            area = area.replace("//", "/")
+        areas.append(split_dir(area.removeprefix("./").rstrip("/")))
+    documents = []
+    unread = []
+    for path in files:
+        suffix = extension(path).lower()
+        if suffix not in DOC_SUFFIXES or path.startswith(inside):
+            continue
+        parts = split_dir(path)
+        # A glob that names a directory governs the files below it.
+        if any(glob_match(area, parts) or glob_match(area + ["**"], parts) for area in areas):
+            (documents if suffix in MARKDOWN_SUFFIXES else unread).append(path)
+    return documents, unread
+
+
+def markdown_inline(line, comment):
+    """(line with comments and code spans as spaces, code span texts, whether a comment stays open)."""
+    out = list(line)
+    spans = []
+    index = 0
+    while index < len(line):
+        if comment:
+            start = index
+            end = line.find("-->", index)
+            comment = end < 0
+            index = len(line) if comment else end + 3
+        else:
+            found = MD_MARK.search(line, index)
+            if found is None:
+                break
+            start, index = found.span()
+            if found.group() == "<!--":
+                comment = True
+                # The closing mark may share the two hyphens of the opening one.
+                index = start + 2
+            else:
+                size = index - start
+                close = next((run for run in MD_TICKS.finditer(line, index) if len(run.group()) == size), None)
+                # A run without a partner is text.
+                if close is None:
+                    continue
+                spans.append(line[index:close.start()])
+                index = close.end()
+        out[start:index] = " " * (index - start)
+    return "".join(out), spans, comment
+
+
+def markdown_lines(text):
+    """(number, blanked line, code span texts) of every line outside a fenced block."""
+    fence = None
+    comment = False
+    for number, line in enumerate(page_lines(text), 1):
+        if fence is not None:
+            closing = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
+                fence = None
+            continue
+        if not comment:
+            opening = PAGE_FENCE.match(line)
+            if opening and not (opening.group(1)[0] == "`" and "`" in line[opening.end():]):
+                fence = opening.group(1)
+                continue
+        blanked, spans, comment = markdown_inline(line, comment)
+        yield number, blanked, spans
+
+
+def link_destination(line, index):
+    """(destination, index after it) of the destination that starts at index, or None."""
+    if line.startswith("<", index):
+        end = line.find(">", index + 1)
+        return None if end < 0 else (line[index + 1:end], end + 1)
+    depth = 0
+    end = index
+    while end < len(line) and line[end] not in " \t":
+        if line[end] == "(":
+            depth += 1
+        elif line[end] == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    return None if depth else (line[index:end], end)
+
+
+def link_destinations(line):
+    """The destinations, as written, of the links, images and reference definition of a blanked line."""
+    starts = [(found.end(), MD_INLINE_END) for found in MD_INLINE.finditer(line)]
+    reference = MD_REFERENCE.match(line)
+    if reference:
+        starts.append((reference.end(), MD_REFERENCE_END))
+    for start, ending in starts:
+        found = link_destination(line, start)
+        if found and ending.match(line, found[1]):
+            yield found[0]
+
+
+def tree_names(tree):
+    """(held names, directories, opaque names) of what git lists in the tree and the file system holds."""
+    staged = census_git(tree, "ls-files", "-z", "-s")
+    others = census_git(tree, "ls-files", "-z", "--others", "--exclude-standard")
+    if staged.returncode != 0 or others.returncode != 0:
+        raise PageInputError("cannot list files")
+    listed = []
+    for entry in staged.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            listed.append((path, meta.split(" ", 1)[0] in ("120000", "160000")))
+    for path in others.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if path:
+            # A name that ends in / is a repository inside this one.
+            name = path.rstrip("/")
+            listed.append((name, name != path or os.path.islink(os.path.join(tree, name))))
+    held = set()
+    directories = set()
+    opaque = set()
+    for name, closed in listed:
+        if not os.path.lexists(os.path.join(tree, name)):
+            continue
+        held.add(name)
+        if closed:
+            opaque.add(name)
+        parts = name.split("/")
+        directories.update("/".join(parts[:size]) for size in range(1, len(parts)))
+    return held | directories, directories, opaque
+
+
+def leaves_tree(path):
+    return path == ".." or path.startswith("../")
+
+
+def below_opaque(opaque, path):
+    parts = path.split("/")
+    return any("/".join(parts[:size]) in opaque for size in range(1, len(parts)))
+
+
+def beyond_link(tree, path):
+    """True when a directory of path is a symlink on disk; with a trailing / the last name is a directory too."""
+    parts = path.split("/")
+    return any(os.path.islink(os.path.join(tree, *parts[:size])) for size in range(1, len(parts)))
+
+
+def git_ignores(tree, path):
+    status = census_git(tree, "check-ignore", "-q", "--", path).returncode
+    if status not in (0, 1):
+        raise PageInputError("cannot tell whether git ignores a named path")
+    return status == 0
+
+
+def link_holds(names, directory, written):
+    """True when a link destination of a document in directory gives no finding."""
+    held, _, opaque = names
+    if not written or written.startswith(("#", "//")) or URI_SCHEME.match(written):
+        return True
+    path = urllib.parse.unquote(re.split(r"[#?]", written, maxsplit=1)[0])
+    if path.startswith("/"):
+        directory, path = "", path.lstrip("/")
+    target = posixpath.normpath(posixpath.join(directory, path))
+    # Nothing outside the tree is looked up.
+    if leaves_tree(target):
+        return False
+    return secret_path(target) or below_opaque(opaque, target) or target == "." or target in held
+
+
+def path_holds(tree, names, directory, span):
+    """True when a code span of a document in directory is no named path or gives no finding."""
+    held, directories, opaque = names
+    name = LINE_SUFFIX.sub("", span)
+    if "/" not in name or name.startswith(("/", "~")) or not NAMED_PATH.fullmatch(name):
+        return True
+    first = name.split("/", 1)[0]
+    if first not in (".", "..") and first not in directories and posixpath.join(directory, first) not in directories:
+        return True
+    candidates = dict.fromkeys(posixpath.normpath(posixpath.join(base, name)) for base in ("", directory))
+    candidates = [path for path in candidates if not leaves_tree(path)]
+    if not candidates or any(path == "." or path in held for path in candidates):
+        return True
+    if any(secret_path(path) or below_opaque(opaque, path) for path in candidates):
+        return True
+    slash = "/" if name.endswith("/") else ""
+    # git check-ignore fails on a path that goes through a symlink.
+    if any(beyond_link(tree, path + slash) for path in candidates):
+        return True
+    return any(git_ignores(tree, path + slash) for path in candidates)
+
+
+def symbol_parts(span):
+    """The names that a named symbol is made of; none when the code span is no named symbol."""
+    if not NAMED_SYMBOL.fullmatch(span) or not SYMBOL_MARK.search(span):
+        return []
+    if span.endswith("()"):
+        return SYMBOL_SPLIT.split(span[:-2])
+    if "." in span and span.rsplit(".", 1)[1].lower() in FILE_SUFFIXES:
+        return []
+    return SYMBOL_SPLIT.split(span)
+
+
+def remove_words(handle, chunk, wanted):
+    """Removes from wanted the words of an open file whose first chunk is read."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    keep = max(len(word) for word in wanted) + 1
+    carry = ""
+    while wanted:
+        text = carry + decoder.decode(chunk, not chunk)
+        words = WORD.findall(text)
+        # A word at the end of a chunk can go on. A cut one stays longer than every wanted word.
+        carry = words.pop()[-keep:] if chunk and words and WORD.match(text[-1]) else ""
+        wanted.difference_update(words)
+        if not chunk:
+            return
+        chunk = handle.read(CHUNK_BYTES)
+
+
+def search_words(tree, files, wanted):
+    """Removes from wanted every word of the text files; returns the files that cannot be read."""
+    unsearched = []
+    for path in files:
+        if not wanted:
+            break
+        try:
+            with open_ro(os.path.join(tree, path)) as handle:
+                chunk = handle.read(CHUNK_BYTES)
+                # A NUL marks a binary file.
+                if b"\0" not in chunk:
+                    remove_words(handle, chunk, wanted)
+        except (OSError, RetroRefused):
+            unsearched.append(path)
+    return unsearched
+
+
+def document_lint(tree, pages, files, aspects, rules, page):
+    """(finding lines, not scanned lines, unread documents, unsearched files) of the governed documents."""
+    page_stated, governs = page
+    ident, level = documentation_place(aspects, rules, page_stated)
+    inside = posixpath.normpath(pages) + "/"
+    documents, unread_formats = governed_documents(files, inside, governs)
+    not_scanned = ["not scanned: %s (no document reader): %s" % (page_shown(path), ident) for path in unread_formats]
+    if not documents:
+        return [], not_scanned, [], []
+    names = tree_names(tree)
+    found = []
+    symbols = []
+    unread = []
+    for document in documents:
+        data = read_source(tree, document)
+        if data is None:
+            unread.append(document)
+            continue
+        directory = posixpath.dirname(document)
+        for number, line, spans in markdown_lines(data.decode("utf-8-sig", errors="replace")):
+            for written in link_destinations(line):
+                if not link_holds(names, directory, written):
+                    found.append((document, number, 0, written))
+            for span in spans:
+                if not path_holds(tree, names, directory, span):
+                    found.append((document, number, 1, span))
+                parts = symbol_parts(span)
+                if parts:
+                    symbols.append((document, number, span, parts))
+
+    held, directories, _ = names
+    wanted = {part for _, _, _, parts in symbols for part in parts}
+    wanted -= {posixpath.splitext(posixpath.basename(path))[0] for path in held - directories}
+    wanted -= {posixpath.basename(path) for path in directories}
+    # A document is no evidence for a symbol.
+    sources = [path for path in files if extension(path).lower() not in DOC_SUFFIXES and not path.startswith(inside)]
+    unsearched = search_words(tree, sources, wanted)
+    found.extend((document, number, 2, span) for document, number, span, parts in symbols if wanted & set(parts))
+
+    lines = []
+    for document, number, kind, name in sorted(found):
+        detail = "%s:%d: %s" % (page_shown(document), number, DOC_DETAILS[kind] % masked(name))
+        lines.append(check_line(ident, DOC_ASPECT, level, detail))
+    return lines, not_scanned, unread, unsearched
+
+
 def main(tree, pages, base, approved_text, base_text):
     document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     aspects = {aspect["id"]: aspect for aspect in document["aspects"]}
@@ -1160,16 +1613,27 @@ def main(tree, pages, base, approved_text, base_text):
     held, rules = field_holders(tree, pages, approved_names)
     structure, skipped = structure_lines(census, held, aspects)
     lines.extend(structure)
+    facts, uncompared = fact_lines(census, held, aspects)
+    lines.extend(facts)
+    skipped = list(dict.fromkeys(skipped + uncompared))
     lines.extend(enforcer_lines(pages, aspects, rules))
     not_scanned, unreadable, unresolved = [], [], []
+    unread, unsearched = [], []
+    decided = {}
     sets = layer_sets(held, aspects)
-    if triggered_stems(aspects, sets, rules):
-        files = scan_files(tree)
+    triggered = triggered_stems(aspects, sets, rules)
+    documentation = documentation_page(tree, pages, approved_names)
+    files = scan_files(tree) if triggered or documentation else []
+    if triggered:
         found, decided = tool_lines(tree, files, aspects, sets, rules, unreadable)
         lines.extend(found)
         if any(layers for _, _, _, layers in sets):
             findings, not_scanned, unresolved = import_scan(tree, files, sets, census, decided, unreadable)
             lines.extend(findings)
+    if documentation:
+        findings, unscanned, unread, unsearched = document_lint(tree, pages, files, aspects, rules, documentation)
+        lines.extend(findings)
+        not_scanned.extend(unscanned)
 
     for field, path in skipped:
         message = "harness-direction: check: unreadable manifest, %s not compared: %s\n"
@@ -1179,12 +1643,16 @@ def main(tree, pages, base, approved_text, base_text):
         sys.stderr.write(message % page_shown(path))
     for path in sorted(set(unreadable)):
         sys.stderr.write("harness-direction: check: cannot read imports: %s\n" % page_shown(path))
+    for path in unread:
+        sys.stderr.write("harness-direction: check: cannot read document: %s\n" % page_shown(path))
+    for path in unsearched:
+        sys.stderr.write("harness-direction: check: cannot search symbols: %s\n" % page_shown(path))
     # One write at the end: a refusal leaves stdout empty. Bytes, because of the C locale.
-    output = list(dict.fromkeys(lines + not_scanned))
+    output = list(dict.fromkeys(lines + not_scanned + report_lines(aspects, sets, rules, decided)))
     if output:
         sys.stdout.buffer.write("".join(line + "\n" for line in output).encode("utf-8", "surrogateescape"))
         sys.stdout.buffer.flush()
-    if skipped or unreadable or unresolved:
+    if skipped or unreadable or unresolved or unread or unsearched:
         return 2
     return 1 if lines else 0
 
