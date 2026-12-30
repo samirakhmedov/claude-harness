@@ -1,15 +1,19 @@
 # shellcheck shell=bash
-# Page module of harness-direction: the parser of a direction page, the page lint and `page write`. It writes
-# direction pages, only through `page write`, and calls no network or model. Sourced by bin/harness-direction and by
-# other direction modules; never executed. Bash 3.2 compatible, Python 3.11 standard library only.
+# Page module of harness-direction: the parser of a direction page, the page lint, `page write` and `record`. It
+# writes direction pages, only through `page write` and `record`, and decision records, only through `record`; it
+# calls no network or model. Sourced by bin/harness-direction and by other direction modules; never executed. Bash
+# 3.2 compatible, Python 3.11 standard library only.
 #
 # Functions:
 #   direction_page_py
 #       prints the shared Python (read, parser, glob check, secret scans, path-like token test) for a module to
 #       put before its own program.
 #   direction_page_lint_py
-#       prints the Python of the lint (aspect size limits, record links, every rule), to put after the shared
-#       Python. It writes nothing.
+#       prints the Python of the lint (aspect size limits, record links, every rule) and the containment check of
+#       a directory below the tree, to put after the shared Python. It writes nothing.
+#   direction_page_rows_py
+#       prints the Python of the row file execution/aspect-decisions.md (parser, value comparison), to put after
+#       the shared Python. It writes nothing.
 #   direction_page_parse <page file>
 #       stdout: {"schema": 1, "page": {the seven frontmatter keys}, "entries": [{id, section, line, end_line,
 #       state, level, source, proposal, rule, by, record, check, superseded, field, value}]}. section is
@@ -20,8 +24,8 @@
 #       loads the aspect data of <tree> and reports every finding; nothing on stdout. <pages dir> is the
 #       directory that holds decisions/. An empty or absent fourth argument means no previous version.
 #   direction_page <original arguments>
-#       the module entry; serves `page write`. record, promote and merge-page are not built: they return 1 and
-#       write nothing. `page write` needs the lookup functions of the entry (direction_tree_path,
+#       the module entry; serves `page write` and `record`. promote and merge-page are not built: they return 1 and
+#       write nothing. Both served commands need the lookup functions of the entry (direction_tree_path,
 #       direction_project_dir, direction_pages_dir, direction_bad_usage, direction_tool_absent).
 #
 # page write --tree DIR [--task-dir DIR | --project-dir DIR] <candidate>...
@@ -31,6 +35,16 @@
 #   leaves every page as it was. Only then are the pages written, one atomic replace per file. Success prints
 #   nothing. Exit 0 written; 1 findings or refusal, or a DEFERRED line when jq is absent; 2 usage, missing or
 #   unreadable input (a page to be replaced that does not parse included), or a failed write.
+#
+# record --tree DIR --task-dir DIR
+#   Writes the choices of a task into the pages of --tree and one decision record each below <pages dir>/decisions/.
+#   Inputs, read only and each optional: <task dir>/execution/aspect-decisions.md (the rows),
+#   <task dir>/inbox/archive.md (the answers of the owner) and the inbox archive of the project of the task, which
+#   proves a row that names its question. An entry that already holds its choice is skipped, so a second run
+#   changes nothing. All or nothing: a refusal for one point leaves every file as it was; the writes themselves are
+#   one atomic replace per file. Success prints nothing. Exit 0 written or nothing to do; 1 refusal (a choice that
+#   needs an owner answer and has none, a secret, a lint finding) or a DEFERRED line when jq is absent; 2 usage,
+#   missing, unreadable or malformed input, or a failed write.
 #
 # Exit codes: 0 clean, 1 findings or refusal (direction_page: also a subcommand that is not built), 2 usage or
 # missing or unreadable input. A finding is one stderr line:
@@ -540,6 +554,112 @@ def page_parse(data):
 PYEOF
 }
 
+direction_page_rows_py() {
+  cat <<'PYEOF'
+# Shared text: every later reader of the row file must parse it and compare values by these same rules.
+ROW_KEYS = ("what", "why", "option", "where", "rule", "field", "value", "question", "label", "owner-only")
+ROW_LINE = re.compile(r"- ([a-z]+(?:-[a-z]+)*):(?:[ \t]+(.*))?")
+ROW_POINT = re.compile(r"[a-z][a-z0-9-]*#[a-z][a-z0-9-]*")
+
+
+class RowRefused(Exception):
+    """A secret or a secret path in the row file: a refusal, not a malformed input."""
+
+
+def row_parse(data, path):
+    """Returns {point: row}; the last block of a point wins. A row maps a key to its text, "option" to a list and
+    "value" to the decoded JSON. No message holds the text of a line."""
+    def bad(number, message):
+        raise PageInputError("%s:%d: %s" % (page_shown(path), number, message))
+
+    try:
+        lines = page_lines(data.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        bad(data.count(b"\n", 0, exc.start) + 1, "the row file is not UTF-8 text")
+    for number, line in enumerate(lines, 1):
+        if page_has_secret(line) or page_names_secret_path(line):
+            raise RowRefused("%s:%d: a secret or a secret path" % (page_shown(path), number))
+
+    blocks = []
+    for number, line in enumerate(lines, 1):
+        if line.startswith("### "):
+            point = line[4:].strip(" \t")
+            if not ROW_POINT.fullmatch(point):
+                bad(number, "a block heading is not ### <aspect-id>#<entry-id>")
+            blocks.append((point, number, {}, {}))
+            continue
+        if not line.strip(" \t"):
+            continue
+        if not blocks:
+            if not line.startswith("# "):
+                bad(number, "only blank lines and titles stand before the first block")
+            continue
+        match = ROW_LINE.fullmatch(line)
+        if match is None:
+            bad(number, "a line of a block is not '- <key>: <text>'")
+        key = match.group(1)
+        text = (match.group(2) or "").strip(" \t")
+        row, at = blocks[-1][2], blocks[-1][3]
+        if key not in ROW_KEYS:
+            bad(number, "unknown key")
+        if key != "option" and key in row:
+            bad(number, "repeated key: %s" % key)
+        if not text:
+            bad(number, "a key has an empty value")
+        if key == "option":
+            row.setdefault(key, []).append(text)
+        else:
+            row[key] = text
+        at[key] = number
+
+    rows = {}
+    for point, head, row, at in blocks:
+        for key in ("what", "why", "where", "option"):
+            if key not in row:
+                bad(head, "a block needs the key %s" % key)
+        for first, second in (("field", "value"), ("question", "label")):
+            if (first in row) != (second in row):
+                bad(at.get(first, at.get(second)), "%s and %s stand only together" % (first, second))
+        if "rule" not in row and "field" not in row:
+            bad(head, "a block needs rule, or field with value")
+        if "field" in row:
+            if row["field"] != "layers" and row["field"] not in PAGE_CENSUS_FIELDS:
+                bad(at["field"], "unknown field")
+            ok, value = page_decode(row["value"])
+            if not ok or not page_value_ok(row["field"], value):
+                bad(at["value"], "value is not JSON of the shape of its field")
+            row["value"] = value
+        if "question" in row and not PAGE_STEM.fullmatch(row["question"]):
+            bad(at["question"], "question is not a question id")
+        if "owner-only" in row and row["owner-only"] != "yes":
+            bad(at["owner-only"], "owner-only must be yes")
+        rows[point] = row
+    return rows
+
+
+def row_canonical(field, value):
+    """The form in which two values of a field are compared: string lists and pair lists have no order."""
+    if not page_value_ok(field, value):
+        return value
+    if field in PAGE_STRING_FIELDS:
+        return sorted(value)
+    if field in PAGE_PAIR_FIELDS:
+        return sorted((item["name"], item["value"]) for item in value)
+    return value
+
+
+def row_holds(entry, rule, field, value):
+    """True when the entry is not open and holds the rule and the field value; None states no demand."""
+    if entry["state"] == "open":
+        return False
+    if rule is not None and rule != entry["rule"]:
+        return False
+    if field is None:
+        return True
+    return entry["field"] == field and row_canonical(field, entry["value"]) == row_canonical(field, value)
+PYEOF
+}
+
 # The lint on top of the shared Python: the lint program and the write program put it after direction_page_py.
 direction_page_lint_py() {
   cat <<'PYEOF'
@@ -583,6 +703,18 @@ def broken_links(pages, aspect):
                 continue
             found.append((path, index + 1))
     return found
+
+
+def page_directory(tree, rel):
+    """The directory rel below the tree, checked so that a write below it stays in the tree."""
+    directory = os.path.join(tree, rel)
+    # A linked pages directory must not lead a write out of the tree, for example into the main checkout.
+    real = os.path.realpath(directory)
+    if os.path.commonpath([tree, real]) != tree or secret_path(os.path.relpath(real, tree)):
+        raise PageInputError("the pages directory is outside the tree or is a secret path")
+    if os.path.lexists(directory) and not os.path.isdir(directory):
+        raise PageInputError("the pages directory is not a directory")
+    return directory
 
 
 def page_limits():
@@ -806,13 +938,7 @@ def main(tree, pages, candidates):
     names = [os.path.basename(candidate) for candidate in candidates]
     if len(set(names)) != len(names):
         raise PageInputError("two candidates have the same file name")
-    directory = os.path.join(tree, pages)
-    # A linked pages directory must not lead a write out of the tree, for example into the main checkout.
-    real = os.path.realpath(directory)
-    if os.path.commonpath([tree, real]) != tree or secret_path(os.path.relpath(real, tree)):
-        raise PageInputError("the pages directory is outside the tree or is a secret path")
-    if os.path.lexists(directory) and not os.path.isdir(directory):
-        raise PageInputError("the pages directory is not a directory")
+    directory = page_directory(tree, pages)
 
     refused = []
     writes = []
@@ -870,11 +996,479 @@ PYEOF
   return 2
 }
 
+# direction_page_record record <args...>: see the header. A plain call, so errexit is on in this body.
+direction_page_record() {
+  local orig
+  local tree="" task="" project="" pages="" aspects="" py="" rc=0
+  orig=("$@")
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tree | --task-dir)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          direction_bad_usage "record: $1 needs a directory"
+        fi
+        case "$1" in
+          --tree)
+            [ -z "$tree" ] || direction_bad_usage "record: repeated option: $1"
+            tree="$2"
+            ;;
+          --task-dir)
+            [ -z "$task" ] || direction_bad_usage "record: repeated option: $1"
+            task="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      -*) direction_bad_usage "record: unknown option: $1" ;;
+      *) direction_bad_usage "record: unexpected operand" ;;
+    esac
+  done
+  [ -n "$tree" ] || direction_bad_usage "record: --tree is required"
+  [ -n "$task" ] || direction_bad_usage "record: --task-dir is required"
+
+  tree="$(direction_tree_path "$tree")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  project="$(direction_project_dir --task-dir "$task")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  pages="$(direction_pages_dir "$tree" "$project")" || rc=$?
+  [ "$rc" -ne 1 ] || direction_tool_absent jq "${orig[@]}"
+  [ "$rc" -eq 0 ] || return "$rc"
+  task="$(direction_tree_path "$task")" || return 2
+
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-context.sh" || return 2
+  aspects="$(direction_aspects_load "$tree")" || return 2
+  IFS= read -r -d '' py <<'PYEOF' || true
+RECORD_EVIDENCE = re.compile(r"[ \t]+(links|facts):(.*)")
+
+
+def record_shown(point):
+    return "<id>" if page_has_secret(point) else short(point)
+
+
+def record_text(path, what):
+    try:
+        return page_read(path, what).decode("utf-8")
+    except UnicodeDecodeError:
+        raise PageInputError("%s is not UTF-8 text" % what)
+
+
+def record_blocks(folder):
+    """The archived blocks of the inbox archive of a directory; none without an archive."""
+    path = os.path.join(folder, "inbox", "archive.md")
+    if not proof_exists(path, "the inbox archive"):
+        return []
+    return proof_blocks(page_lines(record_text(path, "the inbox archive")))
+
+
+def record_question(body):
+    """The question lines of an archive block, else an empty list."""
+    try:
+        start = body.index("### Question")
+        end = body.index("### Answer", start + 1)
+    except ValueError:
+        return []
+    return body[start + 1:end]
+
+
+def record_asked(body):
+    """The point that the question of an archive block names, else None."""
+    for line in record_question(body):
+        if line.startswith("Question:"):
+            text = line[len("Question:"):].strip()
+            match = ROW_POINT.match(text)
+            return match.group(0) if match and text.startswith(":", match.end()) else None
+    return None
+
+
+def record_options(body):
+    """One "label - evidence" text per option of an archive block, the evidence being its facts, else its links."""
+    options = []
+    option = None
+    listed = False
+    for line in record_question(body):
+        if PROOF_OPTIONS.fullmatch(line):
+            listed = True
+            continue
+        if not listed:
+            continue
+        label = PROOF_LABEL.fullmatch(line)
+        if label:
+            option = {"label": label.group(1).strip()}
+            if option["label"]:
+                options.append(option)
+            continue
+        evidence = RECORD_EVIDENCE.fullmatch(line)
+        if evidence and option is not None:
+            option[evidence.group(1)] = evidence.group(2).strip()
+    return "; ".join(
+        "%s - %s" % (item["label"], item.get("facts") or item.get("links") or "unverified") for item in options
+    )
+
+
+def record_answer(folders, question_id, point):
+    """(body, answer) of the block that proves the point: of the first folder whose archive has one."""
+    for folder in folders:
+        if not folder:
+            continue
+        for ident, body in reversed(record_blocks(folder)):
+            named = proof_named(body, point)
+            if ident == question_id and named is not None:
+                return body, named[1]
+    raise PageInputError("the block of an answer is gone from the inbox archive")
+
+
+def record_page(page_dir, aspect, point):
+    """The page of an aspect: its path, its bytes on disk and the text to edit."""
+    path = os.path.join(page_dir, aspect + ".md")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        raise PageInputError("%s: no page for the aspect" % record_shown(point))
+    data = page_read(path, "the page %s" % page_shown(path))
+    if any(rule == "page-format" for _, rule, _ in page_parse(data)[2]):
+        raise PageInputError("the page does not parse")
+    return {"path": path, "data": data, "text": data.decode("utf-8")}
+
+
+def record_bare(line):
+    return line[:-1] if line.endswith("\r") else line
+
+
+def record_field_block(lines, entry):
+    """(start, end) of the field lines of an entry; empty and right after the heading without any."""
+    last = entry["end_line"]
+    start = entry["line"]
+    while start < last and not record_bare(lines[start]).strip(" \t"):
+        start += 1
+    end = start
+    while end < last and PAGE_FIELD_LINE.fullmatch(record_bare(lines[end])):
+        end += 1
+    if end == start:
+        return entry["line"], entry["line"]
+    return start, end
+
+
+def record_headings(lines):
+    """[(index, section)] of the ## headings of the body; a heading inside a code fence is not one."""
+    found = []
+    fence = None
+    bare = [record_bare(line) for line in lines]
+    for index in range(page_head_end(bare) + 1, len(bare)):
+        line = bare[index]
+        if fence is not None:
+            match = PAGE_FENCE.fullmatch(line.rstrip(" \t"))
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
+                fence = None
+        elif line.startswith("## "):
+            found.append((index, PAGE_SECTIONS.get(line.rstrip(" \t"))))
+        else:
+            opening = PAGE_FENCE.match(line)
+            if opening:
+                fence = opening.group(1)
+    return found
+
+
+def record_insert(lines, block, eol):
+    """Appends the block to ## Decision points, which is created before ## Rules, else at the end, when missing.
+    Returns True when the block went to the end of the file."""
+    headings = record_headings(lines)
+    own = [index for index, section in headings if section == "decision-points"]
+    if own:
+        at = next((index for index, _ in headings if index > own[0]), len(lines))
+    else:
+        at = next((index for index, section in headings if section == "rules"), len(lines))
+        block = ["## Decision points", ""] + block
+    if at and record_bare(lines[at - 1]).strip(" \t"):
+        block = [""] + block
+    last = at == len(lines)
+    if not last:
+        block = block + [""]
+    lines[at:at] = [line + eol for line in block]
+    return last
+
+
+def record_head(text):
+    """The frontmatter block of a record text with its newline, else an empty string."""
+    lines = page_lines(text)
+    if not lines or lines[0].strip(" \t") != "---":
+        return ""
+    end = page_head_end(lines)
+    return "" if end is None else "\n".join(text.split("\n")[:end + 1]) + "\n"
+
+
+def record_replaced(path):
+    """True when the record file exists and carries the mark of a later record."""
+    return is_record_file(path) and any(
+        line.startswith("- superseded by:") for line in page_lines(record_text(path, "a decision record"))
+    )
+
+
+def record_mark(path, stem, records, marks):
+    """Adds the superseded by line to a record, once; two marks on one file accumulate."""
+    pending = records if path in records else marks
+    text = pending.get(path)
+    if text is None:
+        text = record_text(path, "a decision record")
+    mark = "- superseded by: %s" % stem
+    if mark in page_lines(text):
+        return
+    # Without its own line the mark would not be found by a later run.
+    if text and not text.endswith("\n"):
+        text += "\n"
+    pending[path] = text + mark + "\n"
+
+
+def record_differs(path, data):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return page_read(path, "an output file") != data
+
+
+def main(tree, pages, task, project):
+    document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    aspects = {aspect["id"]: aspect for aspect in document["aspects"]}
+    limits = {ident: aspects[ident]["page_size_limit"] for ident in aspects}
+    page_dir = page_directory(tree, pages)
+    record_dir = page_directory(tree, os.path.join(pages, "decisions"))
+    task_id = os.path.basename(task)
+
+    row_path = os.path.join(task, "execution", "aspect-decisions.md")
+    rows = {}
+    if proof_exists(row_path, "the row file"):
+        rows = row_parse(page_read(row_path, "the row file"), row_path)
+    # One directory as task and project is a project for the proof rule.
+    same = bool(project) and os.path.isdir(project) and os.path.samefile(project, task)
+    owns = {}
+    for point in sorted({record_asked(body) for _, body in record_blocks(task)} - {None}):
+        found = answer_proof(task, task if same else "", page_dir, point)
+        if found is not None:
+            owns[point] = found
+    if not rows and not owns:
+        return 0
+
+    books = {}
+    records = {}
+    marks = {}
+    refused = []
+    for point in sorted(set(rows) | set(owns)):
+        aspect, ident = point.split("#")
+        shown = record_shown(point)
+        book = books.get(aspect)
+        if book is None:
+            book = books[aspect] = record_page(page_dir, aspect, point)
+        page, entries = page_parse(book["text"].encode("utf-8"))[:2]
+        with_id = [entry for entry in entries if entry["id"] == ident]
+        live = next((entry for entry in with_id if entry["superseded"] is None), None)
+        if with_id and live is None:
+            refused.append("%s: every entry with this id is superseded" % shown)
+            continue
+
+        row = rows.get(point, {})
+        own = owns.get(point)
+        # A row that names no question claims nothing and never takes the id of the own answer.
+        claim = None if row else own
+        proof = None if row else own
+        if "question" in row:
+            claim = {"question": row["question"], "label": row["label"]}
+            found = answer_proof(task, project, page_dir, point, row["label"])
+            if found is not None and found["question"] == row["question"]:
+                proof = found
+        field = row.get("field")
+        value = row.get("value")
+        if proof:
+            taker, key, rule = "owner", proof["question"], proof["label"]
+        else:
+            taker, key, rule = "agent", "%s-%s" % (task_id, ident), row.get("rule")
+        stem = "%s-%s" % (aspect, key)
+        target = os.path.join(record_dir, stem + ".md")
+
+        # Written by an earlier run. A project answer proves nothing once the point is no longer open.
+        if (
+            claim and live and live["state"] != "open"
+            and live["record"] == "%s-%s" % (aspect, claim["question"]) and live["rule"] == claim["label"]
+            and (field is None or row_holds(live, None, field, value))
+            and (own is None or own["question"] == claim["question"])
+        ):
+            continue
+        # The entry holds the choice already; a proved answer still replaces the mark of an agent.
+        if live and row_holds(live, rule, field, value) and (live["by"] != "agent" if proof else own is None):
+            continue
+        # The answer was recorded and has been replaced since.
+        if proof and record_replaced(target):
+            continue
+        if not proof:
+            # A later run must not bring back what a newer record replaced: the item only repeats an older copy.
+            repeated = False
+            if claim and record_replaced(os.path.join(record_dir, "%s-%s.md" % (aspect, claim["question"]))):
+                written = "%s-%s" % (aspect, claim["question"])
+                repeated = (own is None or own["question"] == claim["question"]) and any(
+                    copy["superseded"] == ident and copy["record"] == written and copy["rule"] == claim["label"]
+                    and (field is None or row_holds(copy, None, field, value)) for copy in entries
+                )
+            # The row of a claim that proved nothing was written under the record of this task.
+            if not repeated and own is None and record_replaced(target):
+                repeated = any(
+                    copy["superseded"] == ident and copy["record"] == stem and row_holds(copy, rule, field, value)
+                    for copy in entries
+                )
+            if repeated:
+                continue
+            # A changed row of a replaced record is neither dropped silently nor written over that record.
+            if own is None and record_replaced(target):
+                refused.append("%s: the record of this task was replaced and the row states another value" % shown)
+                continue
+
+            shipped = aspects.get(aspect, {"level": "ask"})
+            data_point = next((item for item in shipped.get("decision_points", []) if item["id"] == ident), {})
+            level = effective_level(
+                shipped, data_point, live["level"] if live else "",
+                page["level"] if page["approval"] == "approved" else "",
+            )
+            decided = (
+                live is not None and live["by"] != "agent" and live["state"] != "open"
+                and (live["state"] == "decided" or live["by"] == "owner")
+            )
+            if (
+                level != "decide-and-report" or (live and live["section"] == "direction")
+                or "owner-only" in row or decided or own
+            ):
+                refused.append("%s: needs an owner answer and has none" % shown)
+                continue
+
+        old = live or {}
+        fields = {
+            "state": "decided" if live is None or live["section"] == "decision-points" or live["state"] else None,
+            "level": old.get("level"),
+            "rule": rule or old.get("rule"),
+            "by": taker,
+            "record": stem,
+            "check": old.get("check"),
+            "source": stem if old.get("section") == "direction" else old.get("source"),
+            "field": field or old.get("field"),
+        }
+        if field:
+            fields["value"] = json.dumps(value, ensure_ascii=False)
+        elif old.get("field"):
+            fields["value"] = json.dumps(old["value"], ensure_ascii=False)
+        new = ["- %s: %s" % (name, content) for name, content in fields.items() if content]
+
+        # Lines keep their "\r", so that an untouched line keeps its bytes.
+        lines = book["text"].split("\n")
+        newline = lines[-1] == ""
+        if newline:
+            lines.pop()
+        eol = "\r" if lines[0].endswith("\r") else ""
+        if live is None:
+            if record_insert(lines, ["### " + ident] + new, eol):
+                newline = True
+        else:
+            start, end = record_field_block(lines, live)
+            block = [line + eol for line in new]
+            if live["state"] == "open" or live["record"] == stem:
+                lines[start:end] = block
+            else:
+                # The id comes from the key, not from a counter: two branches never give one id to two texts.
+                copy = "%s-before-%s" % (ident, re.sub(r"[^a-z0-9-]", "-", key.lower()))
+                if any(entry["id"] == copy for entry in entries):
+                    refused.append("%s: the superseded copy id is already used" % shown)
+                    continue
+                head = live["line"]
+                lines[head:end] = (
+                    block + [eol, "### " + copy + eol] + lines[head:end] + ["- superseded: " + ident + eol]
+                )
+        book["text"] = "\n".join(lines) + ("\n" if newline else "")
+
+        # The record of an answer holds nothing of the task or the tree: two branches write the same bytes.
+        if proof:
+            body, answer = record_answer((task, project), key, point)
+            parts = (rule, "%s: %s" % (key, " ".join(answer.split())), record_options(body), taker, key)
+        else:
+            parts = (row["what"], row["why"], "; ".join(row["option"]), taker, row["where"])
+        text = "# %s\n\n- what: %s\n- why: %s\n- options: %s\n- taken by: %s\n- where: %s\n" % ((point,) + parts)
+        if any(page_has_secret(line) or page_names_secret_path(line) for line in page_lines(text)):
+            refused.append("%s: the record text holds a secret or a secret path" % shown)
+            continue
+        previous = live["record"] if live else None
+        if previous and previous != stem and PAGE_STEM.fullmatch(previous):
+            older = os.path.join(record_dir, previous + ".md")
+            if is_record_file(older):
+                text = "---\nsupersedes: %s\n---\n%s" % (previous, text)
+                record_mark(older, stem, records, marks)
+        elif previous == stem and is_record_file(target):
+            text = record_head(record_text(target, "a decision record")) + text
+        records[target] = text
+
+    if refused:
+        for message in refused:
+            sys.stderr.write("harness-direction: record: %s\n" % message)
+        return 1
+    outputs = [(path, text.encode("utf-8")) for path, text in list(records.items()) + list(marks.items())]
+    findings = []
+    for book in books.values():
+        data = book["text"].encode("utf-8")
+        if data == book["data"]:
+            continue
+        findings.extend(page_lint(book["path"], data, page_dir, book["data"], limits)[0])
+        outputs.append((book["path"], data))
+    if findings:
+        sys.stderr.write("".join(findings))
+        return 1
+    # Every output is read before the first write, so that an unreadable one stops the run with nothing written.
+    # The order, new records, marks, pages, lets a run after a crash finish the work.
+    outputs = [(path, data) for path, data in outputs if record_differs(path, data)]
+    if any(path in records for path, _ in outputs):
+        os.makedirs(record_dir, exist_ok=True)
+    for path, data in outputs:
+        write_text(path, data.decode("utf-8"))
+    return 0
+
+
+# Python exits 1 on a traceback, which would read as findings.
+try:
+    sys.exit(main(*sys.argv[1:]))
+except SystemExit:
+    raise
+except PageInputError as exc:
+    sys.stderr.write("harness-direction: record: %s\n" % exc)
+    sys.exit(2)
+except RowRefused as exc:
+    sys.stderr.write("harness-direction: record: %s\n" % exc)
+    sys.exit(1)
+except (OSError, RetroRefused):
+    sys.stderr.write("harness-direction: record: cannot read an input or write a page\n")
+    sys.exit(2)
+except BaseException as exc:
+    sys.stderr.write("harness-direction: record: unexpected %s\n" % type(exc).__name__)
+    sys.exit(2)
+PYEOF
+  retro_py "$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_context_py)"$'\n'"$(direction_aspects_py)"$'\n'"$(direction_page_rows_py)"$'\n'"$py" \
+    "$tree" "$pages" "$task" "$project" <<<"$aspects" || rc=$?
+  case "$rc" in
+    0 | 1 | 2) return "$rc" ;;
+  esac
+  echo "harness-direction: record: the program failed with status $rc" >&2
+  return 2
+}
+
 direction_page() {
   local what="${1:-}"
   if [ "$what" = page ]; then
     # Not tested with `||` or `if`: that would switch errexit off inside the write path.
     direction_page_write "$@"
+    return
+  fi
+  if [ "$what" = record ]; then
+    direction_page_record "$@"
     return
   fi
   printf 'harness-direction: page: %s is not built yet\n' "$what" >&2

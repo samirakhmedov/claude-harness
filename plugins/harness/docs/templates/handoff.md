@@ -26,6 +26,24 @@ Rule: restate facts; never refer back to the conversation. Every decision, path,
 
 - <decision>: <reason>
 
+## Aspect decisions
+
+Restate the last block of each id of `execution/aspect-decisions.md` (conventions section 16), one row per id in this form; write `none` when there is no row.
+
+```text
+### <aspect-id>#<entry-id>
+- what: <the choice>
+- why: <reason>
+- option: <label> - <source>
+- where: <files>
+- rule: <rule text>
+- field: <census field>
+- value: <one line of JSON>
+- question: <question id>
+- label: <option label>
+- owner-only: yes
+```
+
 ## Artefacts (paths relative to the task dir)
 
 - `<path>`: <what it contains and why the next stage reads it>
