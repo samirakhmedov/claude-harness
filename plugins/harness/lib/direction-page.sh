@@ -13,8 +13,9 @@
 #       prints the Python of the lint (aspect size limits, record links, every rule) and the containment check of
 #       a directory below the tree, to put after the shared Python. It writes nothing.
 #   direction_page_rows_py
-#       prints the Python of the row file execution/aspect-decisions.md (parser, value comparison), to put after
-#       the shared Python. It writes nothing.
+#       prints the Python of the row file execution/aspect-decisions.md (parser, value comparison, the
+#       written-by-an-earlier-run rule and the needs-owner rule of a row), to put after the shared Python. It writes
+#       nothing.
 #   direction_page_parse <page file>
 #       stdout: {"schema": 1, "page": {the seven frontmatter keys}, "entries": [{id, section, line, end_line,
 #       state, level, source, proposal, rule, by, record, check, superseded, field, value}]}. section is
@@ -697,6 +698,35 @@ def row_holds(entry, rule, field, value):
     if field is None:
         return True
     return entry["field"] == field and row_canonical(field, entry["value"]) == row_canonical(field, value)
+
+
+def row_written(live, aspect, claim, field, value):
+    """True when the entry holds what an earlier run wrote for the claimed answer {"question", "label"}."""
+    return bool(
+        claim and live and live["state"] != "open"
+        and live["record"] == "%s-%s" % (aspect, claim["question"]) and live["rule"] == claim["label"]
+        and (field is None or row_holds(live, None, field, value))
+    )
+
+
+def row_needs_owner(aspects, aspect, ident, page, live, row, own):
+    """Returns (level, needs): the effective level of the point, and whether only the owner may take its choice."""
+    # The caller puts the text of direction_aspects_py, which holds the level rule, into the same program.
+    shipped = aspects.get(aspect, {"level": "ask"})
+    data_point = next((item for item in shipped.get("decision_points", []) if item["id"] == ident), {})
+    level = effective_level(
+        shipped, data_point, live["level"] if live else "",
+        page["level"] if page["approval"] == "approved" else "",
+    )
+    decided = (
+        live is not None and live["by"] != "agent" and live["state"] != "open"
+        and (live["state"] == "decided" or live["by"] == "owner")
+    )
+    needs = bool(
+        level != "decide-and-report" or (live and live["section"] == "direction")
+        or "owner-only" in row or decided or own
+    )
+    return level, needs
 PYEOF
 }
 
@@ -1305,12 +1335,7 @@ def main(tree, pages, task, project):
         target = os.path.join(record_dir, stem + ".md")
 
         # Written by an earlier run. A project answer proves nothing once the point is no longer open.
-        if (
-            claim and live and live["state"] != "open"
-            and live["record"] == "%s-%s" % (aspect, claim["question"]) and live["rule"] == claim["label"]
-            and (field is None or row_holds(live, None, field, value))
-            and (own is None or own["question"] == claim["question"])
-        ):
+        if row_written(live, aspect, claim, field, value) and (own is None or own["question"] == claim["question"]):
             continue
         # The entry holds the choice already; a proved answer still replaces the mark of an agent.
         if live and row_holds(live, rule, field, value) and (live["by"] != "agent" if proof else own is None):
@@ -1340,20 +1365,8 @@ def main(tree, pages, task, project):
                 refused.append("%s: the record of this task was replaced and the row states another value" % shown)
                 continue
 
-            shipped = aspects.get(aspect, {"level": "ask"})
-            data_point = next((item for item in shipped.get("decision_points", []) if item["id"] == ident), {})
-            level = effective_level(
-                shipped, data_point, live["level"] if live else "",
-                page["level"] if page["approval"] == "approved" else "",
-            )
-            decided = (
-                live is not None and live["by"] != "agent" and live["state"] != "open"
-                and (live["state"] == "decided" or live["by"] == "owner")
-            )
-            if (
-                level != "decide-and-report" or (live and live["section"] == "direction")
-                or "owner-only" in row or decided or own
-            ):
+            needs = row_needs_owner(aspects, aspect, ident, page, live, row, own)[1]
+            if needs:
                 refused.append("%s: needs an owner answer and has none" % shown)
                 continue
 

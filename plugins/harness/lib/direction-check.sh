@@ -1,12 +1,18 @@
 # shellcheck shell=bash
 # Check module of harness-direction: the page lint on every page, the report of removed pages, the structure
 # diff of the census against the approved pages, the comparison of recorded facts with the census, the native scan
-# of imports against their layers and the lint of the documents that the documentation page governs. Writes no
-# file and calls no network or model. Sourced by bin/harness-direction; never executed. Sourcing only defines
-# direction_check. Bash 3.2 compatible, Python 3.11 standard library only.
+# of imports against their layers and the lint of the documents that the documentation page governs. The only file
+# it writes is the findings record, and it calls no network or model. Sourced by bin/harness-direction; never
+# executed. Sourcing only defines direction_check. Bash 3.2 compatible, Python 3.11 standard library only.
 #
 # Usage: harness-direction check --tree DIR [--task-dir DIR [--pending] | --project-dir DIR]
-#   --pending is not built yet: it exits 2 before anything is read.
+#   --pending needs --task-dir. Only with it are the rows of <task dir>/execution/aspect-decisions.md read. A row is
+#   proven when an archived owner answer holds its question and label; it is an agent row when it is not proven and
+#   does not need the owner. A structure, recorded fact, rule tool or import finding is covered, and so pending, when
+#   it is gone with the rows of its aspect applied to the pages in memory as `record` writes them and stays gone with
+#   the rows of every aspect applied. A finding whose level is not decide-and-report, or whose entry is in
+#   ## Direction, is covered by proven rows only; any other also by agent rows. A finding that appears only with every
+#   row applied is added as blocked. Lint, removal, enforcer and document findings are never pending.
 #
 # Flow:
 #   1. Entry lookups: tree, project, pages directory, and direction_scan_pages for the refusals and the approved list.
@@ -70,6 +76,10 @@
 # then documents by path), then the report lines (by aspect and page line). A repeated line is printed once. A clean
 # run prints only the not scanned and report lines. Errors go to stderr.
 #   blocked <id> aspect=<aspect-id> level=<level>: <detail>
+#   pending <id> aspect=<aspect-id> level=<level>: <detail>          a covered finding, only with --pending
+# An unproven row that needs the owner and whose choice the page does not hold is a finding of its own, after the
+# documentation findings, in point order, with its point as <id> and <detail>
+#   execution/aspect-decisions.md: needs an owner answer and has none
 # <id> is the lint rule name (page_parse and page_lint), the page stem for a removal, else <aspect-id>#<entry-id>.
 # For a recorded fact, <id> names the fact entry and <detail> is, with <name>=<value> for a pair field,
 #   recorded fact differs: <field> not on the page: <name>           the census holds it, the entry does not
@@ -121,8 +131,16 @@
 # directory does not exist. A path below a symlink or a submodule is not looked up. An empty governs list checks
 # nothing.
 #
-# Exit codes: 0 clean, also with not scanned and report lines; 1 findings or DEFERRED refusal; 2 usage or missing
-# input. After all output, 2 also stands for a part that could not be checked, each with its own stderr line:
+# Findings record: with --task-dir, one JSON line per printed finding line, in the same order, is appended to
+# <task dir>/execution/direction-findings.jsonl. The keys, in this order: date (UTC, YYYY-MM-DD), task (the base
+# name of the task directory), id (the <id> of the line), result (the first word of the line) and, only for a
+# finding that rests on an owner answer, question. Without --task-dir or without a finding the file is not opened
+# or created. It is only appended to.
+#
+# Exit codes: 0 no blocked finding, also with pending, not scanned and report lines; 1 blocked findings, DEFERRED
+# refusal, or a secret or secret path in the row file (nothing printed or appended); 2 usage or missing input, also a
+# malformed row file (nothing printed or appended). After all output, 2 also stands for a failed append to the findings record (stderr: cannot append to the
+# findings record) and for a part that could not be checked, each with its own stderr line:
 #   unreadable manifest, <field> not compared: <path>                  a structure field
 #   unreadable manifest, workspace imports not resolved: <path>        a package.json, when a script file is scanned
 #   cannot read imports: <path>                                        a source file in a layer that cannot be read,
@@ -134,15 +152,18 @@
 #                                                                      symbol is not found yet
 # Environment, read only: HARNESS_DIRECTION_SELF_ROOT (plugin root, required). HARNESS_DIRECTION_DATA_ROOT is read
 # by the aspects loader, HARNESS_BOARD_DIR by the project lookup and HARNESS_MAIN_BRANCH by the base lookup.
+# HARNESS_FAKE_NOW is read by h_epoch_now and fixes the date of the findings record.
 # Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT, h_have and the lookup
 # functions of bin/harness-direction. Python runs through retro_py and reads base pages with git_run, both from
 # lib/retro-common.sh; the file list, the extension map and the glob matcher are the text of
-# direction_census_files_py in lib/direction-census.sh.
+# direction_census_files_py in lib/direction-census.sh. The row file is parsed and judged by direction_page_rows_py
+# of lib/direction-page.sh and an owner answer is proved by direction_context_py of lib/direction-context.sh.
 
 # direction_check check <args...>: see the header. A plain call, so errexit is on in this body.
 direction_check() {
   local orig tree="" task="" project_arg="" pending="" project="" pages="" scan="" rest="" line="" approved=""
   local repo="" base="" base_names="" aspects="" census="" py="" rc=0
+  local task_path="" now="" stamp="" day=""
   orig=("$@")
   shift
   while [ $# -gt 0 ]; do
@@ -179,9 +200,8 @@ direction_check() {
   if [ -n "$task" ] && [ -n "$project_arg" ]; then
     direction_bad_usage "check: only one of --task-dir and --project-dir"
   fi
-  if [ -n "$pending" ]; then
-    echo "harness-direction: check: --pending is not built yet" >&2
-    return 2
+  if [ -n "$pending" ] && [ -z "$task" ]; then
+    direction_bad_usage "check: --pending needs --task-dir"
   fi
 
   tree="$(direction_tree_path "$tree")" || rc=$?
@@ -231,6 +251,8 @@ direction_check() {
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-page.sh" || return 2
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-aspects.sh" || return 2
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIRECTION_SELF_ROOT/lib/direction-context.sh" || return 2
   aspects="$(direction_aspects_load "$tree")" || return 2
   if [ -n "$approved" ]; then
     h_have git || direction_tool_absent git "${orig[@]}"
@@ -245,6 +267,12 @@ direction_check() {
       echo "harness-direction: check: the census failed" >&2
       return 2
     fi
+  fi
+  if [ -n "$task" ]; then
+    task_path="$(direction_tree_path "$task")" || return 2
+    now="$(h_epoch_now)" || return 2
+    stamp="$(h_iso_from_epoch "$now")" || return 2
+    day="${stamp:0:10}"
   fi
 
   IFS= read -r -d '' py <<'PYEOF' || true
@@ -358,8 +386,15 @@ def masked(text):
     return "<masked>" if page_has_secret(text) else short(text)
 
 
-def check_line(ident, stem, level, detail):
-    return "blocked %s aspect=%s level=%s: %s" % (ident, masked(stem), level, detail)
+class Finding(str):
+    """A finding line of the output, with its parts as attributes."""
+
+
+def check_line(ident, stem, level, detail, result="blocked", question=None):
+    line = Finding("%s %s aspect=%s level=%s: %s" % (result, ident, masked(stem), level, detail))
+    line.ident, line.aspect, line.level, line.detail = ident, stem, level, detail
+    line.result, line.question = result, question
+    return line
 
 
 def stated_level(aspects, stem, page):
@@ -1591,7 +1626,196 @@ def document_lint(tree, pages, files, aspects, rules, page):
     return lines, not_scanned, unread, unsearched
 
 
-def main(tree, pages, base, approved_text, base_text):
+COMPARED = ("structure", "facts", "tool", "imports")
+
+
+def compare(tree, census, held, rules, aspects, files):
+    """The comparisons that a row can change, on held; files() gives the listed files of the tree."""
+    structure, skipped = structure_lines(census, held, aspects)
+    facts, uncompared = fact_lines(census, held, aspects)
+    sets = layer_sets(held, aspects)
+    tool, imports, not_scanned, unreadable, unresolved, decided = [], [], [], [], [], {}
+    if triggered_stems(aspects, sets, rules):
+        tool, decided = tool_lines(tree, files(), aspects, sets, rules, unreadable)
+        if any(layers for _, _, _, layers in sets):
+            imports, not_scanned, unresolved = import_scan(tree, files(), sets, census, decided, unreadable)
+    return {
+        "structure": structure, "facts": facts, "tool": tool, "imports": imports,
+        "skipped": skipped + uncompared, "unreadable": unreadable, "unresolved": unresolved,
+        "not_scanned": not_scanned, "decided": decided, "sets": sets,
+    }
+
+
+def union(passes, name):
+    """The items of every compare result, so that an overlay cannot hide a part that could not be checked."""
+    return list(dict.fromkeys(item for result in passes for item in result[name]))
+
+
+def row_states(aspects, tree, pages, approved_names, task, project):
+    """({aspect: [row to apply]}, [row finding]) of the row file of the task, both in point order."""
+    applied, found = {}, []
+    path = os.path.join(task, "execution", "aspect-decisions.md")
+    if not proof_exists(path, "the row file"):
+        return applied, found
+    rows = row_parse(page_read(path, "the row file"), path)
+    page_dir = os.path.join(tree, pages)
+    # One directory as task and project is a project for the proof rule.
+    same = bool(project) and os.path.isdir(project) and os.path.samefile(project, task)
+    for point in sorted(rows):
+        row = rows[point]
+        aspect, ident = point.split("#")
+        name = aspect + ".md"
+        page_path = os.path.join(page_dir, name)
+        page, entries, parses = {"approval": None, "level": None}, [], False
+        if proof_exists(page_path, "the page"):
+            what = "the page %s" % page_shown("%s/%s" % (pages, name))
+            parsed = page_parse(page_read(page_path, what))
+            if not any(rule in PAGE_PARSE_RULES for _, rule, _ in parsed[2]):
+                page, entries, parses = parsed[0], parsed[1], True
+        with_id = [entry for entry in entries if entry["id"] == ident]
+        live = next((entry for entry in with_id if entry["superseded"] is None), None)
+        own = answer_proof(task, task if same else "", page_dir, point)
+        question = None
+        if "question" in row:
+            answer = answer_proof(task, project, page_dir, point, row["label"])
+            if answer is not None and answer["question"] == row["question"]:
+                question = row["question"]
+        if question is None:
+            field, value = row.get("field"), row.get("value")
+            claim = {"question": row["question"], "label": row["label"]} if "question" in row else None
+            # The page holds the choice already, or an earlier run of record wrote it.
+            if live and row_holds(live, row.get("rule"), field, value):
+                continue
+            if row_written(live, aspect, claim, field, value) and (own is None or own["question"] == claim["question"]):
+                continue
+            level, needs = row_needs_owner(aspects, aspect, ident, page, live, row, own)
+            if needs:
+                point_id = "%s#%s" % (masked(aspect), masked(ident))
+                detail = "execution/aspect-decisions.md: needs an owner answer and has none"
+                found.append(check_line(point_id, aspect, level, detail))
+                continue
+        # record refuses a point whose entries are all superseded.
+        if parses and name in approved_names and not (with_id and live is None):
+            item = {"ident": ident, "row": row, "live": live, "level": page["level"], "question": question}
+            applied.setdefault(aspect, []).append(item)
+    return applied, found
+
+
+def overlaid(held, aspect, items):
+    """A copy of held with the rows of one aspect applied as record writes them."""
+    held = {field: list(holders) for field, holders in held.items()}
+    for item in items:
+        row, live = item["row"], item["live"]
+        old = live or {}
+        entry = {
+            "id": item["ident"],
+            "state": "decided" if live is None or live["section"] == "decision-points" or live["state"] else None,
+            "level": old.get("level"),
+            "section": old.get("section", "decision-points"),
+            "field": row.get("field") or old.get("field"),
+            "value": row["value"] if "field" in row else old.get("value"),
+            "superseded": None,
+            "line": old.get("line", 0),
+        }
+        position = None
+        for field, holders in held.items():
+            kept = []
+            for holder in holders:
+                if holder[0] != aspect or holder[2]["id"] != item["ident"]:
+                    kept.append(holder)
+                elif field == entry["field"] and position is None:
+                    position = len(kept)
+            held[field] = kept
+        if entry["field"] is not None:
+            holders = held.setdefault(entry["field"], [])
+            holders.insert(len(holders) if position is None else position, (aspect, item["level"], entry))
+    return held
+
+
+def finding_key(line):
+    """What makes two comparison findings the same one. Not the id of a structure finding: a row that adds an entry
+    can change the preferred holder."""
+    return (line.ident if line.detail.startswith("recorded fact differs: ") else line.aspect, line.detail)
+
+
+def finding_keys(result):
+    return {finding_key(line) for kind in COMPARED for line in result[kind]}
+
+
+def cover_lines(applied, held, plain, run):
+    """The lines of each compared kind: those of plain, as pending when the rows cover them, then as blocked what
+    only the applied rows break. run(held) compares changed entries."""
+    if not applied:
+        return {kind: plain[kind] for kind in COMPARED}
+    proven, with_proof, with_all, singles = {}, {}, {}, {}
+    everything = held
+    for aspect, items in applied.items():
+        proven[aspect] = [item for item in items if item["question"]]
+        if proven[aspect]:
+            with_proof[aspect] = finding_keys(run(overlaid(held, aspect, proven[aspect])))
+        with_all[aspect] = finding_keys(run(overlaid(held, aspect, items)))
+        everything = overlaid(everything, aspect, items)
+    # The closing check after record sees every applied row.
+    full = run(everything)
+    before, after = finding_keys(plain), finding_keys(full)
+
+    def single(aspect, index):
+        if (aspect, index) not in singles:
+            singles[aspect, index] = finding_keys(run(overlaid(held, aspect, [proven[aspect][index]])))
+        return singles[aspect, index]
+
+    direction = {
+        "%s#%s" % (masked(stem), masked(entry["id"]))
+        for holders in held.values() for stem, _, entry in holders if entry["section"] == "direction"
+    }
+    kinds = {}
+    for kind in COMPARED:
+        lines = []
+        for line in plain[kind]:
+            key, aspect = finding_key(line), line.aspect
+            question = None
+            if key not in after and aspect in with_proof and key not in with_proof[aspect]:
+                items = proven[aspect]
+                removing = (item for index, item in enumerate(items) if key not in single(aspect, index))
+                question = next(removing, items[0])["question"]
+            elif (
+                key in after or aspect not in with_all or key in with_all[aspect]
+                or line.level != "decide-and-report" or line.ident in direction
+            ):
+                lines.append(line)
+                continue
+            lines.append(check_line(line.ident, aspect, line.level, line.detail, "pending", question))
+        kinds[kind] = lines + [line for line in full[kind] if finding_key(line) not in before]
+    return kinds
+
+
+def append_record(task, day, findings):
+    """Appends one JSON line per finding to the findings record of the task; False when that fails."""
+    records = []
+    for line in findings:
+        obj = {"date": day, "task": os.path.basename(task), "id": line.ident, "result": line.result}
+        if line.question:
+            obj["question"] = line.question
+        records.append(json.dumps(obj) + "\n")
+    data = "".join(records).encode("utf-8")
+    try:
+        os.makedirs(os.path.join(task, "execution"), exist_ok=True)
+        path = os.path.join(task, "execution", "direction-findings.jsonl")
+        # O_NONBLOCK: a FIFO at the path must not make the open wait for a reader.
+        handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+        try:
+            if not stat.S_ISREG(os.fstat(handle).st_mode):
+                return False
+            while data:
+                data = data[os.write(handle, data):]
+        finally:
+            os.close(handle)
+    except OSError:
+        return False
+    return True
+
+
+def main(tree, pages, base, approved_text, base_text, task, day, project, pending):
     document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     aspects = {aspect["id"]: aspect for aspect in document["aspects"]}
     census = read_census()
@@ -1611,29 +1835,34 @@ def main(tree, pages, base, approved_text, base_text):
     lines = lint_lines(tree, pages, base_names, base_page, aspects)
     lines.extend(removal_lines(pages, approved_names, base_names, base_page, aspects))
     held, rules = field_holders(tree, pages, approved_names)
-    structure, skipped = structure_lines(census, held, aspects)
-    lines.extend(structure)
-    facts, uncompared = fact_lines(census, held, aspects)
-    lines.extend(facts)
-    skipped = list(dict.fromkeys(skipped + uncompared))
+    scanned, passes = [], []
+
+    def files():
+        # One scan, and only when a comparison or the document lint reads files.
+        if not scanned:
+            scanned.append(scan_files(tree))
+        return scanned[0]
+
+    def run(entries):
+        passes.append(compare(tree, census, entries, rules, aspects, files))
+        return passes[-1]
+
+    plain = run(held)
+    applied, row_findings = row_states(aspects, tree, pages, approved_names, task, project) if pending else ({}, [])
+    kinds = cover_lines(applied, held, plain, run)
+    lines.extend(kinds["structure"])
+    lines.extend(kinds["facts"])
     lines.extend(enforcer_lines(pages, aspects, rules))
-    not_scanned, unreadable, unresolved = [], [], []
-    unread, unsearched = [], []
-    decided = {}
-    sets = layer_sets(held, aspects)
-    triggered = triggered_stems(aspects, sets, rules)
+    lines.extend(kinds["tool"])
+    lines.extend(kinds["imports"])
+    unscanned, unread, unsearched = [], [], []
     documentation = documentation_page(tree, pages, approved_names)
-    files = scan_files(tree) if triggered or documentation else []
-    if triggered:
-        found, decided = tool_lines(tree, files, aspects, sets, rules, unreadable)
-        lines.extend(found)
-        if any(layers for _, _, _, layers in sets):
-            findings, not_scanned, unresolved = import_scan(tree, files, sets, census, decided, unreadable)
-            lines.extend(findings)
     if documentation:
-        findings, unscanned, unread, unsearched = document_lint(tree, pages, files, aspects, rules, documentation)
+        findings, unscanned, unread, unsearched = document_lint(tree, pages, files(), aspects, rules, documentation)
         lines.extend(findings)
-        not_scanned.extend(unscanned)
+    lines.extend(row_findings)
+    skipped, unreadable = union(passes, "skipped"), union(passes, "unreadable")
+    unresolved, not_scanned = union(passes, "unresolved"), union(passes, "not_scanned") + unscanned
 
     for field, path in skipped:
         message = "harness-direction: check: unreadable manifest, %s not compared: %s\n"
@@ -1648,13 +1877,17 @@ def main(tree, pages, base, approved_text, base_text):
     for path in unsearched:
         sys.stderr.write("harness-direction: check: cannot search symbols: %s\n" % page_shown(path))
     # One write at the end: a refusal leaves stdout empty. Bytes, because of the C locale.
-    output = list(dict.fromkeys(lines + not_scanned + report_lines(aspects, sets, rules, decided)))
+    output = list(dict.fromkeys(lines + not_scanned + report_lines(aspects, plain["sets"], rules, plain["decided"])))
     if output:
         sys.stdout.buffer.write("".join(line + "\n" for line in output).encode("utf-8", "surrogateescape"))
         sys.stdout.buffer.flush()
-    if skipped or unreadable or unresolved or unread or unsearched:
+    findings = [line for line in output if isinstance(line, Finding)]
+    recorded = not (task and findings) or append_record(task, day, findings)
+    if not recorded:
+        sys.stderr.write("harness-direction: check: cannot append to the findings record\n")
+    if skipped or unreadable or unresolved or unread or unsearched or not recorded:
         return 2
-    return 1 if lines else 0
+    return 1 if any(line.result == "blocked" for line in findings) else 0
 
 
 # Python exits 1 on a traceback, which would read as findings.
@@ -1665,6 +1898,9 @@ except SystemExit:
 except PageInputError as exc:
     sys.stderr.write("harness-direction: check: %s\n" % exc)
     sys.exit(2)
+except RowRefused as exc:
+    sys.stderr.write("harness-direction: check: %s\n" % exc)
+    sys.exit(1)
 except (OSError, RetroRefused):
     sys.stderr.write("harness-direction: check: cannot read an input or write the result\n")
     sys.exit(2)
@@ -1673,8 +1909,9 @@ except BaseException as exc:
     sys.exit(2)
 PYEOF
   rc=0
-  retro_py "$(direction_census_files_py)"$'\n'"$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_aspects_py)"$'\n'"$py" \
-    "$tree" "$pages" "$base" "$approved" "$base_names" <<<"$aspects" 3<<<"$census" || rc=$?
+  retro_py "$(direction_census_files_py)"$'\n'"$(direction_page_py)"$'\n'"$(direction_page_lint_py)"$'\n'"$(direction_context_py)"$'\n'"$(direction_aspects_py)"$'\n'"$(direction_page_rows_py)"$'\n'"$py" \
+    "$tree" "$pages" "$base" "$approved" "$base_names" "$task_path" "$day" "$project" "$pending" \
+    <<<"$aspects" 3<<<"$census" || rc=$?
   case "$rc" in
     0 | 1 | 2) return "$rc" ;;
   esac

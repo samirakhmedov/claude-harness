@@ -1,0 +1,20 @@
+{
+  "level": "ask",
+  "specialist": "none",
+  "governs": ["packages/**"],
+  "drafted_by": "fl-topic",
+  "source": "brief.md:1",
+  "statement": "Fixture statement.",
+  "state": "inferred",
+  "rule": "Fixture rule.",
+  "languages": ["JavaScript"],
+  "dependencies": ["left-pad"],
+  "modules": ["web"],
+  "top_level_dirs": ["docs", "packages"],
+  "build_plugins": [],
+  "platform_targets": [{"name": "node", "value": ">=20"}],
+  "layers": [
+    {"name": "web", "paths": ["packages/web/**"], "imports": []},
+    {"name": "util", "paths": ["packages/util/**"], "imports": []}
+  ]
+}
