@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "additions": [
+    {
+      "aspect": "architecture-and-stack",
+      "checks": [
+        {
+          "check": "Fixture imports follow the declared layers",
+          "enforcer": "fixture layers test",
+          "tool": {
+            "files": "**/*Test.java",
+            "pattern": "fixture\\.arch\\.Layers",
+            "languages": ["Java", "Kotlin"],
+            "command": "fixture-layers test --all",
+            "result": "build/results/TEST-{name}.xml"
+          }
+        }
+      ]
+    }
+  ]
+}
