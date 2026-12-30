@@ -267,9 +267,11 @@ check_line "configured directory missing" 2 ""
 t_assert_contains "$ERR" "pages directory not found in the tree: docs/nothing" "configured directory missing: stderr"
 
 mkdir -p "$c/$task"
+run_check --tree "$c" --pending
+check_line "--pending without --task-dir" 2 ""
+t_assert_contains "$ERR" "--pending needs --task-dir" "--pending without --task-dir: stderr"
 run_check --tree "$c" --task-dir "$c/$task" --pending
-check_line "--pending" 2 ""
-t_assert_contains "$ERR" "--pending is not built yet" "--pending: stderr"
+check_line "--pending on the unchanged tree" 0 "$report"
 
 run_check
 check_line "no --tree" 2 ""
