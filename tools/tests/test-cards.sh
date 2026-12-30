@@ -29,6 +29,8 @@ unset HARNESS_MAX_USD_PER_RUN HARNESS_PROJECT_ROOT HARNESS_RUN_CLOCK_FILE HARNES
 unset HARNESS_CARDS_LANE HARNESS_NIGHT_PID NIGHT_RUN HARNESS_MERGE_INNER HARNESS_PRE_VERIFY_CMD HARNESS_MAIN_BRANCH HARNESS_BOARD_DIR || true
 unset HARNESS_CARDS_RUN_DIR HARNESS_CARDS_CLAIMS HARNESS_CARDS_UNTIL_EPOCH || true
 unset HARNESS_RUN_PERMISSION_MODE CLAUDE_CODE_SUBPROCESS_ENV_SCRUB STUB_VERSION HARNESS_RUN_RESUME_MAX || true
+# a card session inherits the merge wait that the loop computed, and the wait cases would read it as an owner value
+unset HARNESS_MERGE_LOCK_TIMEOUT HARNESS_SMOKE_TIMEOUT_S || true
 export HOME="$work/home"
 export HARNESS_HOME="$work/hh"
 mkdir -p "$HOME" "$HARNESS_HOME"
@@ -649,6 +651,62 @@ loop --max-usd 10 --lanes 2
 t_assert_eq 1 "$(launches)" "only the failing card ran"
 t_assert_contains "$(report)" "WAIT lane"
 t_assert_eq 2 "$(report | grep -c "^STOP lane [0-9]*: no ready cards")" "both lanes stop after the failed card left flight"
+
+# a card that finishes after the pick of an idle lane and before its stop decision: the lane looks again. Lane 2 runs
+# alone; lane 1 is the claim and the in-flight marker it left, plus its two finishing calls, in its order, made by a
+# hook after the first pick of lane 2.
+cat >"$work/race-lane.sh" <<'DRIVER'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$RACE_RUNCARDS"
+eval "$(declare -f pick_card | sed '1s/^pick_card/real_pick_card/')"
+pick_card() {
+  local rc=0
+  real_pick_card || rc=$?
+  if [ ! -e "$RACE_FLAG" ]; then
+    : >"$RACE_FLAG"
+    board_finish "$RACE_CARD" >/dev/null # stdout of pick_card is the card id
+    inflight_clear "$RACE_CARD"
+  fi
+  return "$rc"
+}
+# the same ending as the shipped file: the "||" keeps errexit off inside the loop
+rcx=0
+run_cards "$@" || rcx=$?
+exit "$rcx"
+DRIVER
+newproj race1
+addcard "$C1"
+HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" add shell "$C2" "Card $C2" --deps "$C1" >/dev/null
+mkdir -p "$P/.night/race/claims/$C1" "$P/.night/race/claims/.inflight"
+: >"$P/.night/race/claims/.inflight/$C1"
+XENV=(HARNESS_CARDS_LANE=2 "HARNESS_CARDS_RUN_DIR=$P/.night/race" "HARNESS_CARDS_CLAIMS=$P/.night/race/claims"
+  "RACE_RUNCARDS=$RUNCARDS" "RACE_FLAG=$P/race.flag" "RACE_CARD=$C1")
+RUNCARDS_REAL="$RUNCARDS"
+RUNCARDS="$work/race-lane.sh"
+loop --max-usd 5
+RUNCARDS="$RUNCARDS_REAL"
+XENV=()
+t_assert_eq 0 "$RC" "race: the lane exit: $OUT"
+t_assert_eq yes "$(isfile "$P/race.flag")" "race: the hook ran"
+t_assert_eq yes "$(launched "$C2")" "race: the second lane took the card that became ready"
+t_assert_eq no "$(launched "$C1")" "race: the finished card was not launched"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(cstatus "$C2")" "race: the second card is done"
+t_assert_eq 1 "$(report | grep -c "^WAIT lane 2:")" "race: the second lane waited once"
+t_assert_eq 1 "$(report | grep -c "^STOP lane 2: no ready cards")" "race: one stop line for the second lane"
+done_line="$(report | grep -n "^DONE $C2:" | head -n 1 | cut -d: -f1 || true)"
+stop_line="$(report | grep -n "^STOP lane 2: no ready cards" | head -n 1 | cut -d: -f1 || true)"
+t_assert_eq yes "$([ -n "$done_line" ] && [ -n "$stop_line" ] && [ "$done_line" -lt "$stop_line" ] && echo yes || echo no)" "race: the stop comes after the second card is done"
+
+# with nothing ready and nothing in flight every lane still stops at once
+newproj stop2
+loop --max-usd 5 --lanes 2
+t_assert_eq 0 "$RC" "stop: an empty board exit: $OUT"
+t_assert_eq 2 "$(report | grep -c "^STOP lane [0-9]*: no ready cards")" "stop: both lanes stop on an empty board"
+t_assert_eq 0 "$(report | grep -c "^WAIT lane")" "stop: no lane waits on an empty board"
+t_assert_eq 0 "$(launches)" "stop: an empty board launches nothing"
+# ---------------------------------------------------------------- after the lane race
 
 # an empty HARNESS_RUN_PERMISSION_MODE gives dontAsk, never a missing mode
 newproj l9p
@@ -2310,6 +2368,57 @@ XENV=()
 loop --max-usd 5
 t_assert_eq 1 "$(launches)" "ending4: a reverted card is launched"
 t_assert_not_contains "$(report)" "already merged" "ending4: a reverted card is not finished from the record"
+XENV=()
+
+# ---------------------------------------------------------------- the merge lock wait of a card
+
+# The merge of a card runs in the git helper that the loop starts, so a post-merge hook of the scratch project sees
+# the wait that this merge used.
+recwait() {
+  cat >"$P/.git/hooks/post-merge" <<'HOOK'
+#!/bin/sh
+printf '%s\n' "${HARNESS_MERGE_LOCK_TIMEOUT-unset}" >>merge-wait
+HOOK
+  chmod +x "$P/.git/hooks/post-merge"
+}
+seen_wait() { cat "$P/merge-wait" 2>/dev/null || true; }
+# above_lanes VALUE: yes for a whole number above two smoke runs of 7200 s, the hold of the two other lanes of three
+above_lanes() {
+  case "$1" in '' | *[!0-9]*) echo no; return 0 ;; esac
+  if [ "$1" -gt 14400 ]; then echo yes; else echo no; fi
+}
+
+newproj mw1
+addcard "$C1"
+recwait
+XENV=(HARNESS_SMOKE_CMD=true HARNESS_SMOKE_TIMEOUT_S=7200)
+loop --max-usd 5 --lanes 3
+t_assert_eq 0 "$RC" "wait: the run with a smoke command exit: $OUT"
+t_assert_eq yes "$(above_lanes "$(seen_wait)")" "wait: the merge of a card waits longer than the smoke runs of the other lanes"
+
+newproj mw2
+addcard "$C1"
+recwait
+XENV=(HARNESS_SMOKE_CMD=true HARNESS_SMOKE_TIMEOUT_S=7200 HARNESS_MERGE_LOCK_TIMEOUT=77)
+loop --max-usd 5 --lanes 3
+t_assert_eq 0 "$RC" "wait: the run with an owner value exit: $OUT"
+t_assert_eq 77 "$(seen_wait)" "wait: the merge wait of the owner is kept"
+
+newproj mw3
+addcard "$C1"
+recwait
+XENV=()
+loop --max-usd 5 --lanes 3
+t_assert_eq 0 "$RC" "wait: the run without a smoke command exit: $OUT"
+t_assert_eq unset "$(seen_wait)" "wait: without a smoke command the loop sets no merge wait"
+
+# a recovery waits for the lock in the lane itself; the smoke command shows the value of that environment
+e4_card mw4
+# shellcheck disable=SC2016 # the smoke shell expands the variable, not this one
+XENV=('HARNESS_SMOKE_CMD=printf %s "${HARNESS_MERGE_LOCK_TIMEOUT-unset}" >recovery-wait' HARNESS_SMOKE_TIMEOUT_S=7200)
+loop --max-usd 5 --lanes 3
+t_assert_eq 0 "$RC" "wait: the recovery run exit: $OUT"
+t_assert_eq yes "$(above_lanes "$(cat "$P/recovery-wait" 2>/dev/null || true)")" "wait: recovery waits longer than the smoke runs of the other lanes"
 XENV=()
 
 # ---------------------------------------------------------------- the command file and the sources
