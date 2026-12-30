@@ -243,7 +243,11 @@ for name in "rubric item" "existing gate" "none exists yet" "native scan"; do
   clean_case
   rule "$name"
   run_check --tree "$c"
-  check_clean "enforcer $name" ""
+  want=""
+  case "$name" in
+    "rubric item" | "existing gate") want="enforced elsewhere: architecture-and-stack#layer-imports ($name)" ;;
+  esac
+  check_clean "enforcer $name" "$want"
 done
 
 tool_rule_line="$R $page:21: unknown enforcer: fixture layers test"
@@ -264,7 +268,7 @@ check_clean "control: tool enforcer with its tool data" ""
 clean_case
 edit_page "$value_line" "- value: []"
 run_check --tree "$c"
-check_clean "no layers, no enforcer named" ""
+check_clean "no layers, no enforcer named" "unenforced: architecture-and-stack#layer-imports"
 
 clean_case
 edit_page "$value_line" "- value: []"

@@ -157,7 +157,8 @@ done
 # ---- Case 7: every check names an enforcer of the known set, or null
 t_assert_eq 12 "$(jq '[.aspects[] | select((.checks | length) > 0)] | length' "$core")" "aspects with a check"
 t_assert_eq '[]' "$(jq -c '[.aspects[].checks[] | select((has("enforcer")
-  and (.enforcer == null or .enforcer == "rubric item" or .enforcer == "existing gate")) | not)]' "$core")" \
+  and (.enforcer == null or .enforcer == "rubric item" or .enforcer == "existing gate"
+    or .enforcer == "structure diff" or .enforcer == "import rules" or .enforcer == "document lint")) | not)]' "$core")" \
   "checks with a missing or unknown enforcer"
 
 # ---- Cases 8 and 9: a page filled from each template passes the lint, and the parser returns its entries

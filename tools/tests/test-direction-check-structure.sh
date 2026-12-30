@@ -101,63 +101,65 @@ A="aspect=$P level=ask:"
 removed="blocked $P $A approved page removed: $page"
 right_pad="blocked $P#dependencies $A new direct dependency: right-pad (packages/web/package.json)"
 python_line="blocked $P#language $A new language: Python"
+# The report that ends every run on the approved page, whose layers list is empty.
+report="unenforced: architecture-and-stack#layer-imports"$'\n'"enforced elsewhere: architecture-and-stack#stack-decisions (rubric item)"
 
 # ---- Unchanged tree
 new_case
 run_check --tree "$c"
-check_line "unchanged tree" 0 ""
+check_line "unchanged tree" 0 "$report"
 t_assert_eq "" "$ERR" "unchanged tree: stderr"
 
 # ---- Planted differences
 new_case
 plant_right_pad
 run_check --tree "$c"
-check_line "new dependency" 1 "$right_pad"
+check_line "new dependency" 1 "$right_pad"$'\n'"$report"
 
 new_case
 put packages/api/package.json '{"name":"api"}'
 run_check --tree "$c"
-check_line "new module" 1 "blocked $P#modules $A new module: api (packages/api)"
+check_line "new module" 1 "blocked $P#modules $A new module: api (packages/api)"$'\n'"$report"
 
 new_case
 put scripts/notes.txt 'Notes.'
 run_check --tree "$c"
-check_line "new top-level directory" 1 "blocked $P#top-level-directories $A new top-level directory: scripts"
+check_line "new top-level directory" 1 "blocked $P#top-level-directories $A new top-level directory: scripts"$'\n'"$report"
 
 new_case
 put packages/web/tool.py 'VALUE = 1'
 run_check --tree "$c"
-check_line "second language" 1 "$python_line"
+check_line "second language" 1 "$python_line"$'\n'"$report"
 
 new_case
 put packages/web/pyproject.toml $'[build-system]\nrequires = ["hatchling"]'
 run_check --tree "$c"
 check_line "new build plugin" 1 \
-  "blocked $P#build-plugins $A new build plugin: hatchling (packages/web/pyproject.toml)"
+  "blocked $P#build-plugins $A new build plugin: hatchling (packages/web/pyproject.toml)"$'\n'"$report"
 
 new_case
 put package.json '{"private": true, "workspaces": ["packages/*"], "engines": {"node": ">=22"}}'
 run_check --tree "$c"
 check_line "platform target changed" 1 \
-  "blocked $P#platform-targets $A changed platform target: node=>=22 (package.json)"
+  "blocked $P#platform-targets $A changed platform target: node=>=22 (package.json)"$'\n'"$report"
 
 new_case
 put package.json '{"private": true, "workspaces": ["packages/*"]}'
 run_check --tree "$c"
-check_line "platform target removed" 1 "blocked $P#platform-targets $A platform target no longer declared: node"
+check_line "platform target removed" 1 "blocked $P#platform-targets $A platform target no longer declared: node"$'\n'"$report"
 
 new_case
 put packages/web/util.js 'module.exports = 2;'
 web_deps '"left-pad": "1.3.1"'
 run_check --tree "$c"
-check_line "allowed change" 0 ""
+check_line "allowed change" 0 "$report"
 t_assert_eq "" "$ERR" "allowed change: stderr"
 
 new_case
 web_deps '"leftpad-ng": "1.3.0"'
 run_check --tree "$c"
 check_line "library swap" 1 \
-  "blocked $P#dependencies $A new direct dependency: leftpad-ng (packages/web/package.json)"
+  "blocked $P#dependencies $A new direct dependency: leftpad-ng (packages/web/package.json)"$'\n'"$report"
 
 # ---- Which entries approve a name, which id and which level a finding carries
 old_entry=$'### old-dependencies\n- state: decided\n- superseded: dependencies\n'
@@ -168,23 +170,23 @@ new_case
 edit_page before "## Rules" "$old_entry"$'\n'"$open_entry"
 plant_right_pad
 run_check --tree "$c"
-check_line "superseded and open entries" 1 "$right_pad"
+check_line "superseded and open entries" 1 "$right_pad"$'\n'"$report"
 
 new_case
 edit_page after "### data-store" $'- field: dependencies\n- value: ["left-pad"]'
 plant_right_pad
 run_check --tree "$c"
-check_line "canonical id preferred" 1 "$right_pad"
+check_line "canonical id preferred" 1 "$right_pad"$'\n'"$report"
 
 new_case
 edit_page replace "level: ask" "level: decide-and-report"
 plant_right_pad
 run_check --tree "$c"
 check_line "level of the page" 1 \
-  "blocked $P#dependencies aspect=$P level=decide-and-report: new direct dependency: right-pad (packages/web/package.json)"
+  "blocked $P#dependencies aspect=$P level=decide-and-report: new direct dependency: right-pad (packages/web/package.json)"$'\n'"$report"
 edit_page after "### dependencies" "- level: ask"
 run_check --tree "$c"
-check_line "level of the entry" 1 "$right_pad"
+check_line "level of the entry" 1 "$right_pad"$'\n'"$report"
 
 new_case
 edit_page replace "approval: approved" "approval: draft"
@@ -214,7 +216,7 @@ awk 'BEGIN { for (i = 0; i < 500; i++) print "Filler." }' >>"$c/$page"
 git -C "$c" add -- "$page"
 run_check --tree "$c"
 check_line "page over its limit" 1 \
-  "blocked page-size $A $page:501: more lines than the page_size_limit of the aspect"
+  "blocked page-size $A $page:501: more lines than the page_size_limit of the aspect"$'\n'"$report"
 
 new_case
 side_branch
@@ -227,14 +229,14 @@ new_case
 edit_page before "## Rules" "$old_entry"
 commit_case
 run_check --tree "$c"
-check_line "superseded entry present" 0 ""
+check_line "superseded entry present" 0 "$report"
 side_branch
 cp "$base/$page" "$c/$page"
 git -C "$c" add -- "$page"
 commit_case
 run_check --tree "$c"
 check_line "superseded entry deleted" 1 \
-  "blocked page-superseded-deleted $A $page:1: a superseded entry of the previous page is missing or no longer marked"
+  "blocked page-superseded-deleted $A $page:1: a superseded entry of the previous page is missing or no longer marked"$'\n'"$report"
 
 # ---- A task in place: the base is HEAD
 task=.tasks/ab-001-in-place
@@ -286,7 +288,7 @@ new_case
 put packages/web/package.json '{'
 put packages/web/tool.py 'VALUE = 1'
 run_check --tree "$c"
-check_line "unreadable manifest" 2 "$python_line"
+check_line "unreadable manifest" 2 "$python_line"$'\n'"$report"
 t_assert_contains "$ERR" "unreadable manifest, dependencies not compared: packages/web/package.json" \
   "unreadable manifest: stderr"
 
@@ -303,7 +305,7 @@ new_case
 web_deps "\"left-pad\": \"1.3.0\", \"$secret\": \"1.0.0\""
 run_check --tree "$c"
 check_line "secret-shaped name" 1 \
-  "blocked $P#dependencies $A new direct dependency: <masked> (packages/web/package.json)"
+  "blocked $P#dependencies $A new direct dependency: <masked> (packages/web/package.json)"$'\n'"$report"
 t_assert_not_contains "$OUT" "$secret" "secret-shaped name: stdout"
 t_assert_not_contains "$ERR" "$secret" "secret-shaped name: stderr"
 
@@ -316,7 +318,7 @@ new_case
 plant_right_pad
 before="$(snapshot)"
 run_check --tree "$c"
-check_line "nothing written: the run has findings" 1 "$right_pad"
+check_line "nothing written: the run has findings" 1 "$right_pad"$'\n'"$report"
 t_assert_eq "$before" "$(snapshot)" "nothing written"
 
 # ---- No model and no network call
