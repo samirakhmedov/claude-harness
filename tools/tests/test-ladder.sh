@@ -360,6 +360,18 @@ mv "$pt/state.new" "$pt/state.json"
 run bash "$L" audit --task-dir "$pt" --stage decompose --profile project --plugin-root "$P"
 t_assert_eq 0 "$RC" "project audit passes on a complete ledger"
 
+# ---- the direction check: directly before the final verifier in both build profiles, never skipped
+for prof in light full; do
+  run bash "$L" steps --stage build --profile "$prof" --plugin-root "$P"
+  t_assert_eq 0 "$RC" "$prof build steps exit"
+  t_assert_contains "$OUT" "build.direction-check
+build.final-verifier" "$prof build: direction check directly before the final verifier"
+done
+run bash "$L" skip-check build.direction-check --plugin-root "$P"
+t_assert_eq 4 "$RC" "skip of build.direction-check refused"
+t_assert_contains "$OUT" "REFUSED build.direction-check: never-skip step" "refusal of build.direction-check names the reason"
+t_assert_eq no "$(jq -r '.steps[] | select(.id == "build.direction-check") | .skippable' "$P/ladder/ladder.json")" "build.direction-check is not skippable"
+
 # ---- readme: idempotent, no legacy-retirement words
 rd="$work/rd"
 mkdir -p "$rd/ladder"

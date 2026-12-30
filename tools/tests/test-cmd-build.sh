@@ -79,6 +79,42 @@ if grep -qE 'general-purpose' "$F"; then t_assert_eq 0 1 "inline generic-agent f
 # ---- the stage never writes the final state: it names phases.execution.status done and the release hand-off
 t_assert_contains "$body" 'phases.execution.status=done' "execution phase done record"
 
+# ---- the direction check: the exact call, the record on exit 0 and the place in the ladder
+# The single-quoted text is literal text of the command file.
+# shellcheck disable=SC2016
+for k in '## Direction check' 'B/harness-direction check --tree "<tree>" --task-dir "$TASK_DIR" --pending' \
+  'B/harness-state step "$TASK_DIR" build.direction-check done' 'Exit 0 at the close' \
+  'it is recorded only from a check that exited 0' 'Never treat it as clean' \
+  'first follow "Direction check" below' 'Follow "Direction check" once more for the final tree'; do # amended D-2
+  t_assert_contains "$body" "$k" "direction check: $k"
+done
+for prof in light full; do
+  list="$("$BASH_BIN" "$P/bin/harness-ladder" steps --stage build --profile "$prof" --plugin-root "$P")"
+  t_assert_contains "$list" $'build.direction-check\nbuild.final-verifier' "$prof: direction check directly before the final verifier"
+done
+
+# ---- Step 5 starts again after a fix pass at the close: its state writes, replayed on a scratch task
+sec="$(awk '/^## /{on = ($0 == "## Direction check")} on' "$F")"
+t_assert_contains "$sec" 'execution/unattended/PARKED.md' "direction check: the unattended cap is parked"
+d="$(t_tmpdir)"
+export HOME="$d" HARNESS_HOME="$d/state"
+S="$P/bin/harness-state"
+n=0
+# Each row is the verdict of the first verifier run, then the verdict of the run after the restart.
+for row in 'pass fail' 'pass_with_deferred pass'; do
+  n=$((n + 1))
+  t="$d/.tasks/ABC-00$n-restart"
+  mkdir -p "$t"
+  t_assert_exit 0 "$BASH_BIN" "$S" init "$t" --task-id "ABC-00$n-restart" --isolation in-place
+  t_assert_exit 0 "$BASH_BIN" "$S" set "$t" phases.execution.status=in_progress --stage build
+  for v in in_progress "${row% *}" in_progress "${row#* }"; do
+    t_assert_exit 0 "$BASH_BIN" "$S" set "$t" "phases.verification.status=$v" --stage build
+  done
+done
+# The second task ends at pass, and the table still refuses a move from pass straight to fail.
+t_assert_exit 4 "$BASH_BIN" "$S" set "$t" phases.verification.status=fail --stage build
+t_assert_eq pass "$("$BASH_BIN" "$S" get "$t" phases.verification.status)" "a refused write changes nothing"
+
 # ---- no absolute home path and no task-id marker in the command or this test
 if grep -nE '/U[s]ers/|/h[o]me/[a-z]|PE[R]S-[0-9]{3}' "$F" "$here/test-cmd-build.sh" >/dev/null; then
   t_assert_eq 0 1 "absolute path or task-id marker"

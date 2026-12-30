@@ -76,6 +76,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 | `build.pre-verify` | script | haiku | yes | keep | light+full |  |
 | `build.owner-checks` | script | haiku | no | keep | light+full |  |
 | `build.device-test` | agent | haiku | conditional | keep | light+full | applies when {"driver_usable": true} |
+| `build.direction-check` | script | haiku | no | keep | light+full | applies when {"direction": true} |
 | `build.final-verifier` | agent | sonnet | no | keep | light+full |  |
 | `build.critic` | agent | opus | yes | skip | full |  |
 
@@ -148,6 +149,7 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 - `spec.architecture`
 - `plan.planner`
 - `plan.critique`
+- `build.direction-check`
 - `build.final-verifier`
 - `build.snapshots`
 - `build.executors`

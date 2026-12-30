@@ -15,6 +15,9 @@ set -euo pipefail
 # Exit status: 0 ok, 1 check or audit failed, 2 usage or data error, 4 refused skip.
 # Precedence: flag > $TASK_DIR/flow-config.json > ladder defaults (the profile also falls back to
 # the task state.json before the ladder default).
+# A step with applies_when "direction" asks harness-direction applicable about the worktree of state.json,
+# else the project root. Only exit 0 with `no` means there is no direction; any other outcome keeps the step.
+# The program is not run for a step without that key.
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
@@ -34,7 +37,7 @@ ARGS = sys.argv[2:]
 
 LEGACY_ROWS = 32
 PREFLIGHT_MODES = ("inject+hook", "hook+driver", "driver-only")
-COND_KEYS = ("isolation", "driver_usable")
+COND_KEYS = ("isolation", "driver_usable", "direction")
 STAGE_WORDS = ("prepare", "research", "spec", "decompose", "sweep", "launch", "plan", "build", "release")
 TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_/.-])(" + "|".join(STAGE_WORDS) + r")\.([a-z][a-z0-9.-]*)"
@@ -400,6 +403,45 @@ class Caps(object):
         return usable
 
 
+class Direction(object):
+    """Lazy answer of `harness-direction applicable` for the tree of a task: True, False or None (unknown)."""
+
+    def __init__(self, task_dir, state):
+        self.task_dir = task_dir
+        self.state = state
+        self.asked = False
+        self.value = None
+
+    def has_direction(self):
+        if not self.asked:
+            self.asked = True
+            self.value = self.ask()
+        return self.value
+
+    def ask(self):
+        root = os.path.dirname(os.path.dirname(os.path.realpath(self.task_dir)))
+        tree = self.state.get("worktree")
+        if tree is None:
+            tree = root
+        elif isinstance(tree, str) and tree:
+            # a relative recorded worktree is relative to the project root; an absolute one stays
+            tree = os.path.join(root, tree)
+        else:
+            return None
+        # the sibling script of this program, not of --plugin-root: a fixture plugin root holds only ladder/
+        script = os.path.join(DEFAULT_ROOT, "bin", "harness-direction")
+        try:
+            proc = subprocess.run(
+                [script, "applicable", "--tree", tree, "--task-dir", self.task_dir],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=120,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        return {"yes": True, "no": False}.get(proc.stdout.strip())
+
+
 def read_state(task_dir):
     sp = os.path.join(task_dir, "state.json")
     if not os.path.isfile(sp):
@@ -410,7 +452,7 @@ def read_state(task_dir):
     return st
 
 
-def applicable(step, state, caps):
+def applicable(step, state, caps, direction):
     aw = step.get("applies_when")
     if aw is None:
         return True
@@ -429,6 +471,11 @@ def applicable(step, state, caps):
             ok = False
     if "driver_usable" in aw:
         if caps.driver_usable() != bool(aw["driver_usable"]):
+            ok = False
+    if "direction" in aw:
+        answer = direction.has_direction()
+        # an unknown answer keeps the step applicable (fail closed)
+        if answer is not None and answer != bool(aw["direction"]):
             ok = False
     return ok
 
@@ -465,10 +512,11 @@ def cmd_steps(opts, pos):
     if task_dir:
         state = read_state(task_dir)
         caps = Caps(opts.get("capabilities"), L.root)
+        direction = Direction(task_dir, state)
         keep = []
         try:
             for s in lst:
-                if applicable(s, state, caps):
+                if applicable(s, state, caps, direction):
                     keep.append(s)
         except BadCondition as exc:
             sys.stderr.write("AUDIT-BAD-CONDITION " + exc.step_id + "\n")
@@ -554,13 +602,14 @@ def cmd_audit(opts, pos):
         stages = [x for x in profile_stages if L.stage_order.get(x, 0) <= limit]
         stages.sort(key=lambda x: L.stage_order.get(x, 0))
     caps = Caps(opts.get("capabilities"), L.root)
+    direction = Direction(task_dir, state)
     findings = []
     notes = []
     try:
         for st in stages:
             for s in stage_steps(L, st, cfg["profile"], skip):
                 sid = s["id"]
-                if not applicable(s, state, caps):
+                if not applicable(s, state, caps, direction):
                     notes.append("AUDIT-NOT-APPLICABLE " + sid)
                     continue
                 rec = records.get(sid)
