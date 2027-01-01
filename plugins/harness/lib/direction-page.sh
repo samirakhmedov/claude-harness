@@ -62,12 +62,14 @@
 # merge-page <base> <main> <card>
 #   A three-way merge of one page by unit: each frontmatter key, the title, each section heading with the text
 #   before its first entry, and each entry by its id. A unit changed on one side is taken. A unit changed on both
-#   sides is taken when both texts are equal or, for an entry, when both have the same rule and are equal in
-#   section, state, field, value and superseded mark (the text of main stays); else it is a conflict. Entries added
-#   under different ids are all kept, those of the card after those of main at the end of their section. As a git
-#   merge driver it is called as `merge-page %O %A %B`; an empty base holds no unit. <main> is replaced only on
-#   exit 0. Exit 0 merged; 1 conflict, a version that does not parse, a repeated id or an invalid result, one
-#   stderr line each; 2 usage, missing, unreadable or over-long input, or a failed write.
+#   sides is taken when both texts are equal or, for an entry, when both have the same rule, are equal in section,
+#   state, field, value and superseded mark, and each field and the prose of the card equals that of the base or of
+#   main, except the record link of the card and, in ## Direction, a source equal to it (the text of main stays);
+#   else it is a conflict. Entries added under different ids are all kept, those of the card after those of main at
+#   the end of their section. As a git merge driver it is called as `merge-page %O %A %B`; an empty base holds no
+#   unit. <main> is replaced only on exit 0. Exit 0 merged; 1 conflict, a version that does not parse, a repeated
+#   id or an invalid result, one stderr line each; 2 usage, missing, unreadable or over-long input, or a failed
+#   write.
 #
 # report --tree DIR [--task-dir DIR | --project-dir DIR] [--diffs FILE]
 #   Prints the direction block of a night report: the agent decisions of the pages, the decision requests that wait
@@ -589,6 +591,20 @@ def record_shown(point):
 
 def record_bare(line):
     return line[:-1] if line.endswith("\r") else line
+
+
+def record_field_block(lines, entry):
+    """(start, end) of the field lines of an entry; empty and right after the heading without any."""
+    last = entry["end_line"]
+    start = entry["line"]
+    while start < last and not record_bare(lines[start]).strip(" \t"):
+        start += 1
+    end = start
+    while end < last and PAGE_FIELD_LINE.fullmatch(record_bare(lines[end])):
+        end += 1
+    if end == start:
+        return entry["line"], entry["line"]
+    return start, end
 
 
 def record_headings(lines):
@@ -1493,20 +1509,6 @@ def record_page(page_dir, aspect, point):
     return {"path": path, "data": data, "text": data.decode("utf-8")}
 
 
-def record_field_block(lines, entry):
-    """(start, end) of the field lines of an entry; empty and right after the heading without any."""
-    last = entry["end_line"]
-    start = entry["line"]
-    while start < last and not record_bare(lines[start]).strip(" \t"):
-        start += 1
-    end = start
-    while end < last and PAGE_FIELD_LINE.fullmatch(record_bare(lines[end])):
-        end += 1
-    if end == start:
-        return entry["line"], entry["line"]
-    return start, end
-
-
 def record_insert(lines, block, eol):
     """Appends the block to ## Decision points, which is created before ## Rules, else at the end, when missing.
     Returns True when the block went to the end of the file."""
@@ -1812,6 +1814,39 @@ def merge_same_choice(main, card):
     return row_canonical(main["field"], main["value"]) == row_canonical(card["field"], card["value"])
 
 
+def merge_prose(version, ident):
+    """The lines of an entry besides its heading and field block, without blank edges; none for an absent entry."""
+    entry = version["entries"].get(ident)
+    if entry is None:
+        return []
+    start, end = record_field_block(version["lines"], entry)
+    lines = version["lines"][entry["line"]:start] + version["lines"][end:entry["end_line"]]
+    text = [record_bare(line) for line in merge_trimmed(lines)[0]]
+    while text and not text[0].strip(" \t"):
+        del text[0]
+    return text
+
+
+def merge_card_held(base, main, card, ident):
+    """True when the whole change that the card made to an entry is in main, apart from its link to its record."""
+    b, m, c = (version["entries"].get(ident) for version in (base, main, card))
+
+    def held(entry, key):
+        if entry is None:
+            return None
+        return row_canonical(entry["field"], entry["value"]) if key == "value" else entry[key]
+
+    for key in PAGE_FIELD_KEYS:
+        if held(c, key) == held(b, key) or held(c, key) == held(m, key):
+            continue
+        if key == "record" and c["record"]:
+            continue
+        if key == "source" and c["section"] == "direction" and c["source"] and c["source"] == c["record"]:
+            continue
+        return False
+    return merge_prose(card, ident) in (merge_prose(base, ident), merge_prose(main, ident))
+
+
 def merge_units(base, main, card):
     """Returns ({unit of the result: side it is taken from}, conflict messages)."""
     sides = {"main": main, "card": card}
@@ -1825,7 +1860,10 @@ def merge_units(base, main, card):
     for unit in units:
         side = merge_pick(*(merge_value(version, unit) for version in (base, main, card)))
         if side is None and unit[0] == "entry":
-            if merge_same_choice(main["entries"].get(unit[1]), card["entries"].get(unit[1])):
+            # record names the task only through record and, in ## Direction, source; every other change that only
+            # the card made would be lost without a conflict.
+            same = merge_same_choice(main["entries"].get(unit[1]), card["entries"].get(unit[1]))
+            if same and merge_card_held(base, main, card, unit[1]):
                 side = "main"
         if side is None:
             conflicted.add(unit)

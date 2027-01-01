@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # harness-merge: merges a finished task branch into the main branch of the project, under the repository
-# merge lock. Steps: rebase the task branch on main, run the pre-verify command, check that main did not
-# move, merge with a merge commit (so exactly that merge can be reverted later), record merge.from and
-# merge.to in state.json. Nothing is pushed unless --push is given (or --push-only is used by the card
-# loop after a green smoke run). History is never rewritten on main and nothing is pushed forcibly.
+# merge lock. Steps: refuse uncommitted or untracked page files in the worktree (ignored ones too, except an
+# ignored .DS_Store), rebase the task branch on main, run the pre-verify command, run the direction check, check
+# that main did not move, merge with a merge commit (so exactly that merge can be reverted later), record
+# merge.from and merge.to in state.json. Nothing is pushed unless --push is given (or --push-only is used by the
+# card loop after a green smoke run). History is never rewritten on main and nothing is pushed forcibly.
+# Direction pages (bin/harness-direction): the pages directory is the one `applicable --pages-dir` prints for the
+# worktree. With an approved page in the worktree the rebase merges pages by entry: the attributes line is written
+# to <task_dir>/execution/merge-attributes and the driver is passed to the rebase with `-c`; nothing is written to
+# the repository or to the git configuration. After the rebase `harness-direction check` is a fixed step that
+# --pre-verify does not replace; without an approved page `direction-check: not applicable (no approved page)` is
+# printed instead.
 #
 # Usage:
 #   harness-merge <task_dir> [--main BRANCH] [--pre-verify CMD] [--lock-timeout S] [--push] [--remote NAME]
@@ -26,10 +33,11 @@ set -euo pipefail
 # HARNESS_CARD_GIT set `harness-merge <task_dir>` hands the merge to the loop (bin/harness-card-git) and prints its
 # answer; no other option is accepted then. The loop runs this script in strict mode (lib/card-git.sh), which also
 # refuses a branch that changes files later sessions load outside the sandbox (exit 2).
-# Exit codes: 0 merged, 1 gates red after the rebase (pre-verify failed), 2 usage or a precondition, 3 rebase
-# conflict (the rebase is aborted and the task branch is left as it was), 4 main moved, the main checkout is
-# not on main or is dirty, the merge was refused, or the push was rejected, 5 the card loop did not answer, 11 lock
-# timeout.
+# Exit codes: 0 merged, 1 gates red after the rebase (pre-verify or the direction check failed), 2 usage or a
+# precondition (also an uncommitted or untracked page file, a refused or missing pages directory and a direction
+# check that could not run), 3 rebase conflict (the rebase is aborted and the task branch is left as it was), 4 main
+# moved, the main checkout is not on main or is dirty, the merge was refused, or the push was rejected, 5 the card
+# loop did not answer, 11 lock timeout.
 
 here="${BASH_SOURCE[0]%/*}"
 [ "$here" != "${BASH_SOURCE[0]}" ] || here=.
@@ -171,9 +179,49 @@ wt_git() {
   fi
 }
 
+# direction_ask SUB [ARGS...]: harness-direction on the worktree with its status; in strict mode its git is pinned too,
+# because a card-edited <worktree>/.git could answer that no page is there.
+direction_ask() {
+  local sub="$1" pin=()
+  shift
+  if [ -n "${CG_GITDIR:-}" ]; then pin=(GIT_DIR="$CG_GITDIR" GIT_WORK_TREE="$WT"); fi
+  env HARNESS_MAIN_BRANCH="$MAIN" ${pin[@]+"${pin[@]}"} "$here/harness-direction" "$sub" --tree "$WT" \
+    --task-dir "$TASK_DIR" "$@" </dev/null
+}
+
+MERGE_OPTS=()
+# merge_driver_prepare PAGES: writes the attributes file and sets MERGE_OPTS for the rebase; returns 2 on a refusal.
+# <task dir>/execution is card-writable, so nothing is written through an existing name.
+merge_driver_prepare() {
+  local pages="$1" dir="$TASK_DIR/execution" file="$TASK_DIR/execution/merge-attributes" why=""
+  # git runs the driver through a shell and expands % in it
+  case "$here" in
+    *"'"* | *%*) why="the plugin path holds a quote or a percent sign" ;;
+  esac
+  if [ -n "$why" ]; then
+    :
+  elif [ -L "$dir" ]; then
+    why="$dir is a symbolic link"
+  elif ! mkdir -p "$dir"; then
+    why="cannot create $dir"
+  elif [ -d "$file" ] && [ ! -L "$file" ]; then
+    why="$file is a directory"
+  elif ! rm -f "$file"; then
+    why="cannot remove $file"
+  elif ! (set -C; printf '%s\n' "$pages/*.md merge=harness-page" >"$file"); then
+    why="cannot write $file"
+  fi
+  if [ -n "$why" ]; then
+    echo "harness-merge: cannot prepare the page merge driver: $why; nothing was merged" >&2
+    return 2
+  fi
+  MERGE_OPTS=(-c "core.attributesFile=$file" -c "merge.harness-page.driver='$here/harness-direction' merge-page %O %A %B")
+}
+
 # merge_body: runs under the lock; returns the exit code of the table above.
 merge_body() {
   local cur base tip pv_rc=0 to out cmd dirty=(status --porcelain --untracked-files=no)
+  local pages st ans arc crc others f nl=$'\n'
   # git status runs git inside every submodule, with the configuration found there
   if cg_strict; then dirty[${#dirty[@]}]=--ignore-submodules=all; fi
   resolve_main
@@ -192,6 +240,36 @@ merge_body() {
     echo "harness-merge: the worktree is on '${cur:-a detached head}', not on $BRANCH" >&2
     return 2
   fi
+  if ! pages="$(direction_ask applicable --pages-dir)"; then
+    if [ -n "$pages" ]; then printf '%s\n' "$pages" >&2; fi
+    echo "harness-merge: cannot read the pages directory of the worktree; nothing was merged" >&2
+    return 2
+  fi
+  # before the dirty test, so that a changed page is named as one; `all` overrides a setting that hides new files
+  st=(status --porcelain --untracked-files=all)
+  if cg_strict; then st[${#st[@]}]=--ignore-submodules=all; fi
+  if ! out="$(wt_git "${st[@]}" -- ":(literal)$pages")"; then
+    echo "harness-merge: git status failed in the worktree; nothing was merged" >&2
+    return 2
+  fi
+  # status hides what git ignores, and the direction check reads those files too: no exclude option here
+  if ! others="$(wt_git ls-files --others -- ":(literal)$pages")"; then
+    echo "harness-merge: git ls-files failed in the worktree; nothing was merged" >&2
+    return 2
+  fi
+  while IFS= read -r f; do
+    case "$f" in '' | */.DS_Store) continue ;; esac
+    # skip what status already names; unlike ls-files it also quotes a name with a space
+    case "$nl$out$nl" in
+      *"$nl"??" $f$nl"* | *"$nl"??" \"$f\"$nl"*) ;;
+      *) out="$out${out:+$nl}!! $f" ;;
+    esac
+  done <<<"$others" || { echo "harness-merge: cannot read the page file list; nothing was merged" >&2; return 2; }
+  if [ -n "$out" ]; then
+    echo "harness-merge: the worktree has uncommitted or untracked page files under $pages; commit them first; nothing was merged" >&2
+    printf '%s\n' "$out" >&2
+    return 2
+  fi
   if [ -n "$(wt_git "${dirty[@]}" 2>/dev/null)" ]; then
     echo "harness-merge: the worktree has uncommitted changes; commit them first" >&2
     return 2
@@ -203,9 +281,24 @@ merge_body() {
   fi
   base="$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")"
 
-  if ! out="$(wt_git rebase "$MAIN" 2>&1)"; then
+  MERGE_OPTS=()
+  arc=0
+  ans="$(direction_ask applicable)" || arc=$?
+  case "$arc:$ans" in
+    0:yes) merge_driver_prepare "$pages" || return 2 ;;
+    0:no) ;;
+    *)
+      if [ -n "$ans" ]; then printf '%s\n' "$ans" >&2; fi
+      echo "harness-merge: cannot tell whether the direction gate applies; nothing was merged" >&2
+      return 2
+      ;;
+  esac
+
+  if ! out="$(wt_git ${MERGE_OPTS[@]+"${MERGE_OPTS[@]}"} rebase "$MAIN" 2>&1)"; then
     wt_git rebase --abort >/dev/null 2>&1 || true
     echo "harness-merge: rebase conflict, the rebase was aborted: $(cg_error_line "$out")" >&2
+    # the entries the page driver refused, or why it did not run
+    printf '%s\n' "$out" | tr '\r' '\n' | grep '^harness-direction: ' >&2 || true
     return 3
   fi
   # exactly this commit is checked and merged, wherever the branch points later
@@ -227,6 +320,34 @@ merge_body() {
     echo "harness-merge: the pre-verify command failed (exit $pv_rc) after the rebase; nothing was merged" >&2
     return 1
   fi
+
+  # the direction gate, a fixed step that no pre-verify command replaces; asked again for the rebased tree
+  arc=0
+  ans="$(direction_ask applicable)" || arc=$?
+  case "$arc:$ans" in
+    0:no) echo "direction-check: not applicable (no approved page)" ;;
+    0:yes)
+      # check appends its findings file below this directory
+      if [ -L "$TASK_DIR/execution" ]; then
+        echo "harness-merge: $TASK_DIR/execution is a symbolic link; nothing was merged" >&2
+        return 2
+      fi
+      crc=0
+      direction_ask check >&2 || crc=$?
+      if [ "$crc" = 1 ]; then
+        echo "harness-merge: the direction check failed (exit 1) after the rebase; nothing was merged" >&2
+        return 1
+      elif [ "$crc" != 0 ]; then
+        echo "harness-merge: the direction check could not run (exit $crc) after the rebase; nothing was merged" >&2
+        return 2
+      fi
+      ;;
+    *)
+      if [ -n "$ans" ]; then printf '%s\n' "$ans" >&2; fi
+      echo "harness-merge: cannot tell whether the direction gate applies; nothing was merged" >&2
+      return 2
+      ;;
+  esac
 
   if [ "$(git -C "$ROOT" rev-parse "refs/heads/$MAIN")" != "$base" ]; then
     echo "harness-merge: $MAIN moved while the task was being verified; nothing was merged, run the merge again" >&2

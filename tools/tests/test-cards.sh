@@ -105,6 +105,7 @@ before="$(head_of main)"
 remote_before="$(git -C "$work/m1-remote.git" rev-parse main)"
 domerge "$C1"
 t_assert_eq 0 "$MRC" "merge exit: $MOUT"
+t_assert_contains "$MOUT" "direction-check: not applicable (no approved page)" "no direction prints the not-applicable line"
 after="$(head_of main)"
 t_assert_eq "$before" "$(sget "$C1" merge.from)" "merge.from is the old main"
 t_assert_eq "$after" "$(sget "$C1" merge.to)" "merge.to is the new main"
@@ -1509,6 +1510,19 @@ XENV=("HARNESS_BOARD_DIR=$P/board")
 loop --max-usd 5
 t_assert_eq 0 "$RC" "run with the variable set by the test: $OUT"
 t_assert_eq "HARNESS_BOARD_DIR=$P/board" "$(sed -n 2p "$P/stub.log")" "the stub sees the variable the test set"
+
+# a project card of a --board-dir run: its merge finds the card file on that board
+newproj bp1
+mkdir -p "$P/altboard" "$P/.tasks/ABC-000-proj" "$P/.tasks/$C1"
+(cd "$P" && "$PBIN/harness-board" --board-dir altboard init >/dev/null)
+(cd "$P" && "$PBIN/harness-board" --board-dir altboard add shell "$C1" "Card $C1" >/dev/null)
+awk '{ print } NR == 1 { print "project: ABC-000-proj" }' "$P/altboard/cards/$C1.md" >"$work/card.tmp"
+cp "$work/card.tmp" "$P/altboard/cards/$C1.md"
+printf '## Project context\nThis card is part of a project.\n' >"$P/.tasks/$C1/task.md"
+loop --max-usd 5 --board-dir altboard
+t_assert_eq 0 "$RC" "board project card: exit: $OUT"
+t_assert_contains "$(helperlog "$C1")" "merge exit=0" "board project card: the loop made the merge"
+t_assert_contains "$(report)" "DONE $C1: merged" "board project card: reported done"
 
 # a decision card is never launched or moved: the next path (real board), then forced paths through a board stub
 DEC=ABC-000-decide

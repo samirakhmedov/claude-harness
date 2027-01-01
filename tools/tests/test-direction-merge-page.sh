@@ -181,11 +181,11 @@ refused "3: two rules" "$page_id#build-tool"
 t_assert_not_contains "$ERR" Buck "3: main's rule is not printed"
 t_assert_not_contains "$ERR" Bazel "3: the card's rule is not printed"
 
-# 4: equal choice, the other fields differ
+# 4: equal choice, but the card removes by, which main does not
 replace_line "$base" "$v/4-main.md" "- by: owner" "- by: agent"
 drop_line "$base" "$v/4-card.md" "- by: owner"
 merge "$base" "$v/4-main.md" "$v/4-card.md"
-merged "4: main's text stays" "$v/4-main.md"
+refused "4: the card removes by" "$page_id#build-tool"
 
 # 5: the same list in another order
 replace_line "$base" "$v/5-main.md" "$value" '- value: ["Kotlin", "Java"]'
@@ -414,6 +414,83 @@ merged "39: section text and a rule" "$v/39-expected.md"
 insert_after "$base" "$v/40-main.md" "## Rules" "Main states this about the rules."
 merge "$base" "$v/40-main.md" "$v/39-card.md"
 refused "40: two section texts" "$page_id: section rules"
+
+# 41 to 47 and 53: state, rule and value are equal, main changes the entry too, and the card holds a change that
+# main lacks.
+by='- by: owner'
+level='- level: decide-and-report'
+main_record='- record: main-record'
+card_record='- record: card-record'
+question='Which tool builds the project?'
+insert_after "$base" "$v/record-main.md" "$by" "$main_record"
+
+insert_after "$base" "$v/41-card.md" "$by" "$level"
+merge "$base" "$v/record-main.md" "$v/41-card.md"
+refused "41: the card adds level" "$page_id#build-tool"
+
+insert_after "$base" "$v/42-card.md" "$by" "- check: a-check"
+merge "$base" "$v/record-main.md" "$v/42-card.md"
+refused "42: the card adds check" "$page_id#build-tool"
+
+replace_line "$base" "$v/43-card.md" "$by" "- by: agent"
+merge "$base" "$v/record-main.md" "$v/43-card.md"
+refused "43: the card changes by" "$page_id#build-tool"
+
+insert_after "$base" "$v/44-card.md" "$value" "The card adds this sentence."
+merge "$base" "$v/record-main.md" "$v/44-card.md"
+refused "44: the card adds prose" "$page_id#build-tool"
+
+insert_after "$base" "$v/question.md" "$value" "$question"
+insert_after "$v/question.md" "$v/45-main.md" "$by" "$main_record"
+replace_line "$v/question.md" "$v/45-card.md" "$question" "Which tool builds and tests the project?"
+merge "$v/question.md" "$v/45-main.md" "$v/45-card.md"
+refused "45: the card changes a question line" "$page_id#build-tool"
+
+replace_line "$v/question.md" "$v/46-main.md" "$by" "- by: agent"
+drop_line "$v/question.md" "$v/46-cut.md" "$question"
+insert_after "$v/46-cut.md" "$v/46-card.md" "## Rules" "$question"
+merge "$v/question.md" "$v/46-main.md" "$v/46-card.md"
+refused "46: the card moves a paragraph out of the entry" "$page_id#build-tool"
+
+new_point=("- state: decided" "- rule: A new rule." "$by")
+append_entry "$base" "$v/47-main.md" new-point "${new_point[@]}" "$check"
+append_lines "$v/47-main.md" "$v/47-card.md" "A sentence of the card."
+merge "$v/empty.md" "$v/47-main.md" "$v/47-card.md"
+refused "47: add/add with prose main lacks" "$page_id#new-point"
+
+# 48 to 52: main holds the whole change of the card, apart from the link to its record.
+insert_after "$base" "$v/48-card.md" "$by" "$card_record"
+merge "$base" "$v/4-main.md" "$v/48-card.md"
+merged "48: the card's record link" "$v/4-main.md"
+
+merge "$base" "$v/record-main.md" "$v/48-card.md"
+merged "49: two record stems" "$v/record-main.md"
+
+source_line='- source: brief.md:4'
+insert_after "$base" "$v/direction.md" "$source_line" "- rule: The application stays one process."
+for side in main card; do
+  replace_line "$v/direction.md" "$v/50-$side-source.md" "$source_line" "- source: $side-stem"
+  insert_after "$v/50-$side-source.md" "$v/50-$side.md" "- source: $side-stem" "- record: $side-stem"
+done
+merge "$v/direction.md" "$v/50-main.md" "$v/50-card.md"
+merged "50: a direction record and source" "$v/50-main.md"
+
+insert_after "$base" "$v/51-main.md" "$by" "$level" "$main_record"
+merge "$base" "$v/51-main.md" "$v/41-card.md"
+merged "51: a change main also holds" "$v/51-main.md"
+replace_line "$v/45-card.md" "$v/51-question-main.md" "$by" "- by: agent"
+merge "$v/question.md" "$v/51-question-main.md" "$v/45-card.md"
+merged "51: a change main also holds" "$v/51-question-main.md"
+
+append_entry "$base" "$v/52-main.md" new-point "${new_point[@]}" "$main_record" "$check"
+append_entry "$base" "$v/52-card.md" new-point "${new_point[@]}" "$card_record" "$check"
+merge "$v/empty.md" "$v/52-main.md" "$v/52-card.md"
+merged "52: add/add with two records" "$v/52-main.md"
+
+insert_after "$v/direction.md" "$v/53-main.md" "$source_line" "$main_record"
+replace_line "$v/direction.md" "$v/53-card.md" "$source_line" "- source: brief.md:5"
+merge "$v/direction.md" "$v/53-main.md" "$v/53-card.md"
+refused "53: a card source that is not its record link" "$page_id#one-process"
 
 # Rebase cases. The attributes file is outside the repository and both settings live only on the command line.
 page="docs/direction/$page_id.md"
