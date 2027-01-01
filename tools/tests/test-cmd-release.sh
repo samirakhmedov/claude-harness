@@ -48,10 +48,10 @@ printf '%s\n' 'harness-ladder audit --task-dir D --stage release && harness-stat
 printf '%s\n' 'release.close: harness-ladder audit --task-dir D --stage release; harness-state set D status=done --stage release' >"$work/mut2.txt"
 if grep -qE "$ORDER_RE" "$work/mut1.txt"; then t_assert_eq 0 1 "audit-first mutant matched"; else t_assert_eq 0 0 "audit-first mutant rejected"; fi
 if grep -qE "$ORDER_RE" "$work/mut2.txt"; then t_assert_eq 0 1 "label mutant matched"; else t_assert_eq 0 0 "label mutant rejected"; fi
-for k in "a task without those files passes" "owner-checks" "budget" "BUD-MISSING" "harness-state step" "harness-ladder audit" "release.close" "status=done" "ablation" "at most 5" "--uat" "--unattended" "deferred" "accept everything"; do
+for k in "a task without those files passes" "owner-checks" "budget" "BUD-MISSING" "harness-state step" "harness-ladder audit" "release.close" "status=done" "ablation" "at most 5" "--uat" "--unattended" "deferred" "accept everything" "release.direction-promote" "harness-direction record" "harness-direction check"; do
   t_assert_contains "$body" "$k" "command names $k"
 done
-lower="$(printf '%s' "$body" | tr 'A-Z' 'a-z')"
+lower="$(printf '%s' "$body" | tr '[:upper:]' '[:lower:]')"
 t_assert_contains "$lower" "light profile lists only" "light profile sentence"
 t_assert_contains "$lower" "ablation review" "ablation review sentence"
 
@@ -60,7 +60,7 @@ if grep -niE '(^|[^A-Za-z0-9_])[s]bx([^A-Za-z0-9_]|$)|python3|[.]agents/|[f]low-
 
 # ---- behaviour: the five-step close on a light task that has neither optional file
 mk_task() { # name live_attempts: prints the task dir
-  local d="$work/$1"
+  local d="$work/$1/.tasks/ABC-001-fixture-task"
   mkdir -p "$d/execution"
   jq -n --argjson n "$2" '{task_id: "ABC-001-fixture-task", status: "executing", profile: "light", isolation: "worktree",
     counters: {live_attempts: $n}, phases: {execution: {status: "done"}}, steps: {}}' >"$d/state.json"
@@ -76,10 +76,16 @@ run() {
 status_of() { jq -r '.status' "$1/state.json"; }
 
 run bash "$BIN/harness-ladder" steps --stage release --profile light --plugin-root "$P"
-t_assert_eq "release.close" "$OUT" "light profile lists only release.close"
+t_assert_eq $'release.direction-promote\nrelease.close' "$OUT" "light profile lists the steps of the close"
 
 D="$(mk_task light 0)"
-test ! -e "$D/execution/owner-checks.md" && test ! -e "$D/execution/live-budget.json" && t_assert_eq 0 0 "fixture has neither optional file" || t_assert_eq 0 1 "fixture has an optional file"
+run bash "$BIN/harness-ladder" steps --stage release --profile light --task-dir "$D" --plugin-root "$P"
+t_assert_eq "release.close" "$OUT" "a tree with no direction lists only release.close"
+if [ ! -e "$D/execution/owner-checks.md" ] && [ ! -e "$D/execution/live-budget.json" ]; then
+  t_assert_eq 0 0 "fixture has neither optional file"
+else
+  t_assert_eq 0 1 "fixture has an optional file"
+fi
 run bash "$BIN/harness-verify" owner-checks "$D"
 t_assert_eq 0 "$RC" "(1) owner-checks exits 0"
 t_assert_contains "$OUT" "none recorded" "(1) none recorded"
@@ -91,7 +97,7 @@ t_assert_eq 1 "$RC" "audit before the record exits 1"
 t_assert_contains "$OUT" "AUDIT-MISSING release.close" "audit names release.close"
 run bash "$BIN/harness-state" set "$D" phases.flow_release.status=in_progress --stage release --plugin-root "$P"
 t_assert_eq 0 "$RC" "phase marked in_progress"
-run bash "$BIN/harness-state" step "$D" release.close done --reason close --stage release --plugin-root "$P"
+run bash "$BIN/harness-state" step "$D" release.close "done" --reason close --stage release --plugin-root "$P"
 t_assert_eq 0 "$RC" "(3) release.close recorded"
 run bash "$BIN/harness-ladder" audit --task-dir "$D" --stage release --plugin-root "$P"
 t_assert_eq 0 "$RC" "(4) audit exits 0 after the record"
@@ -100,8 +106,8 @@ t_assert_eq 4 "$RC" "(5) status=done from the build stage is refused"
 t_assert_eq executing "$(status_of "$D")" "status still executing after the refusal"
 run bash "$BIN/harness-state" set "$D" status=done phases.flow_release.status=done --stage release --plugin-root "$P"
 t_assert_eq 0 "$RC" "(5) status=done from the release stage"
-t_assert_eq done "$(status_of "$D")" "light task ends in done"
-t_assert_eq done "$(jq -r '.phases.flow_release.status' "$D/state.json")" "release phase done"
+t_assert_eq "done" "$(status_of "$D")" "light task ends in done"
+t_assert_eq "done" "$(jq -r '.phases.flow_release.status' "$D/state.json")" "release phase done"
 
 # ---- the same task with two live attempts and no budget file stops at step (2)
 D2="$(mk_task livecalls 2)"
@@ -118,7 +124,7 @@ D3="$(mk_task chain 2)"
 RC=0
 (
   PATH="$BIN:$PATH"
-  harness-verify owner-checks "$D3" && harness-verify budget "$D3" && harness-state step "$D3" release.close done --reason close --stage release && harness-ladder audit --task-dir "$D3" --stage release && harness-state set "$D3" status=done phases.flow_release.status=done --stage release
+  harness-verify owner-checks "$D3" && harness-verify budget "$D3" && harness-state step "$D3" release.close "done" --reason close --stage release && harness-ladder audit --task-dir "$D3" --stage release && harness-state set "$D3" status=done phases.flow_release.status=done --stage release
 ) >/dev/null 2>&1 || RC=$?
 t_assert_eq 1 "$RC" "chained sequence stops with exit 1"
 t_assert_eq executing "$(status_of "$D3")" "chained sequence leaves executing"

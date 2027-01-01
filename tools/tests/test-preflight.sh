@@ -214,6 +214,48 @@ t_assert_contains "$OUT" "AUDIT-MISSING build.snapshots" "in-place finding names
 run --stage release --task ABC-008-release-inplace --plugin-root "$PR" --cwd "$PROJ"
 t_assert_eq 0 "$RC" "release passes once the snapshots record exists"
 
+# ---- release: the verification verdict the real ladder requires
+# The fixture ladder carries no such requirement, so a copy of it takes the release `requires` of the real one.
+GR="$work/gate-root"
+cp -R "$PR" "$GR"
+requires="$(jq -c '.stages[] | select(.id=="release") | .requires' "$root/plugins/harness/ladder/ladder.json")"
+jq --argjson r "$requires" '(.stages[] | select(.id=="release") | .requires) = $r' "$GR/ladder/ladder.json" >"$GR/ladder/ladder.json.new"
+mv "$GR/ladder/ladder.json.new" "$GR/ladder/ladder.json"
+
+derive ABC-006-release-ready ABC-014-verify-fail '.phases.verification = {"status": "fail"}'
+mkwt ABC-014-verify-fail
+run --stage release --task ABC-014-verify-fail --plugin-root "$GR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "release with a failed verification exits 12"
+t_assert_contains "$OUT" "phase verification is 'fail'" "exit 12 names the failed verdict"
+
+derive ABC-006-release-ready ABC-015-verify-running '.phases.verification = {"status": "in_progress"}'
+mkwt ABC-015-verify-running
+run --stage release --task ABC-015-verify-running --plugin-root "$GR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "release with a running verification exits 12"
+t_assert_contains "$OUT" "phase verification is 'in_progress'" "exit 12 names the running verification"
+
+derive ABC-006-release-ready ABC-016-verify-none 'del(.phases.verification)'
+mkwt ABC-016-verify-none
+run --stage release --task ABC-016-verify-none --plugin-root "$GR" --cwd "$PROJ"
+t_assert_eq 12 "$RC" "release without a verification status exits 12"
+t_assert_contains "$OUT" "phase verification is None" "exit 12 names the missing verdict"
+
+derive ABC-006-release-ready ABC-017-verify-pass '.phases.verification = {"status": "pass"}'
+mkwt ABC-017-verify-pass
+run --stage release --task ABC-017-verify-pass --plugin-root "$GR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "release with verification pass exits 0"
+
+derive ABC-006-release-ready ABC-018-verify-deferred '.phases.verification = {"status": "pass_with_deferred"}'
+mkwt ABC-018-verify-deferred
+run --stage release --task ABC-018-verify-deferred --plugin-root "$GR" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "release with verification pass_with_deferred exits 0"
+
+# Without the requirement in the data the failed task passes, so the refusal comes from the data.
+cp -R "$GR" "$work/old-root"
+jq 'del((.stages[] | select(.id=="release")).requires.state.phases.verification)' "$GR/ladder/ladder.json" >"$work/old-root/ladder/ladder.json"
+run --stage release --task ABC-014-verify-fail --plugin-root "$work/old-root" --cwd "$PROJ"
+t_assert_eq 0 "$RC" "the old ladder data lets a failed verification through"
+
 # ---- isolation: missing worktree, drift
 derive ABC-001-fixture-task ABC-009-no-worktree '.worktree = ".worktrees/ABC-009-no-worktree"'
 run --stage build --task ABC-009-no-worktree --plugin-root "$PR" --cwd "$PROJ"

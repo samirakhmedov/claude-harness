@@ -388,6 +388,8 @@ chk_light_closes() {
   fx px harness-state set "$d" status=executing --stage build
   fx px harness-state set "$d" phases.execution.status=in_progress --stage build
   fx px harness-state set "$d" phases.execution.status=done --stage build
+  fx px harness-state set "$d" phases.verification.status=in_progress --stage build
+  fx px harness-state set "$d" phases.verification.status=pass --stage build
   mkdir -p "$d/execution" "$d/verification"
   printf 'Verdict: PASS\n' >"$d/execution/verification.md"
   printf 'Verdict: PASS\n' >"$d/verification/verification.md"
