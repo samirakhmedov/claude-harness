@@ -454,7 +454,10 @@ card_git_start() {
   GIT_PID="" GIT_CHAN=""
   git_repo || return 0
   GIT_CHAN="${CARD_OUT%.stdout.jsonl}.git"
-  "$PBIN/harness-card-git" serve --root "$ROOT" --task "$1" --channel "$GIT_CHAN" --night-pid "$$" --grace "$KILL_GRACE" \
+  # the merge of a project card finds its card file only with the board of this run
+  local benv=()
+  if [ -n "$BOARD_ABS" ]; then benv=(HARNESS_BOARD_DIR="$BOARD_ABS"); fi
+  env ${benv[@]+"${benv[@]}"} "$PBIN/harness-card-git" serve --root "$ROOT" --task "$1" --channel "$GIT_CHAN" --night-pid "$$" --grace "$KILL_GRACE" \
     >"$GIT_CHAN.log" 2>&1 </dev/null &
   GIT_PID=$!
   while [ ! -e "$GIT_CHAN/alive" ]; do

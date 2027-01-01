@@ -58,7 +58,11 @@ def refuse(reason, tree):
 
 
 def census_git(tree, *args):
-    env = {key: value for key, value in os.environ.items() if key not in GIT_DROP}
+    drop = GIT_DROP
+    # In card mode harness-merge pins the git directory and work tree, because the card writes <tree>/.git.
+    if os.environ.get("HARNESS_CARD_ID"):
+        drop = tuple(name for name in drop if name not in ("GIT_DIR", "GIT_WORK_TREE"))
+    env = {key: value for key, value in os.environ.items() if key not in drop}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"

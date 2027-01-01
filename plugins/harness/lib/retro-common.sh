@@ -232,8 +232,10 @@ def git_run(repo, verb, *args):
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
-    env.pop("GIT_DIR", None)
-    env.pop("GIT_WORK_TREE", None)
+    # In card mode harness-merge pins the git directory and work tree, because the card writes <tree>/.git.
+    if not os.environ.get("HARNESS_CARD_ID"):
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
     cmd = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-C", repo, verb] + sargs
     try:
         res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
