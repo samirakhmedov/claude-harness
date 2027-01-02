@@ -10,6 +10,18 @@ This file is generated from `ladder.json` by `harness-ladder readme`; do not edi
 - `light`: prepare, research, plan, build, release
 - `project`: prepare, research, spec, decompose, sweep, launch
 
+## Task classes
+
+A task class names the research topics with their depth and the spec blocks written; every class runs every stage of its profile.
+
+| Class | Research topics (depth) | Spec blocks | Dropped |
+|---|---|---|---|
+| `fix` | `research.topic.specialists` (light), `research.topic.stack` (light), `research.topic.testing` (standard) | `spec.requirements`, `spec.testing`, `spec.architecture` | `research.topic.sources`, `research.topic.resources`, `research.topic.planning-approach`, `spec.code-style`, `spec.maintenance`, `spec.design`, `spec.lint-rules` |
+| `change` | `research.topic.sources` (light), `research.topic.resources` (light), `research.topic.planning-approach` (standard), `research.topic.specialists` (standard), `research.topic.stack` (standard), `research.topic.testing` (standard) | `spec.requirements`, `spec.testing`, `spec.architecture`, `spec.code-style`, `spec.maintenance`, `spec.design`, `spec.lint-rules` | none |
+| `feature` | `research.topic.sources` (standard), `research.topic.resources` (standard), `research.topic.planning-approach` (standard), `research.topic.specialists` (standard), `research.topic.stack` (standard), `research.topic.testing` (standard) | `spec.requirements`, `spec.testing`, `spec.architecture`, `spec.code-style`, `spec.maintenance`, `spec.design`, `spec.lint-rules` | none |
+
+Every class keeps the critic gates (`research.critic`, `research.direction.critic`, `spec.critic`, `plan.critique`, `build.critic`, `release.critic`, `decompose.critic`), verification (`build.verify-each-wave`, `build.final-verifier`) and the aspect checks (`build.direction-check`, `release.direction-promote`).
+
 ## Stages and steps
 
 ### init

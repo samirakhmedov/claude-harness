@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for plugins/harness/bin/harness-ladder. Uses only fixtures and temporary copies: precedence,
-# skip refusal, drift check, step ledger audit and the generated README. Never reads a task directory.
+# skip refusal, drift check, step ledger audit, task classes and the generated README. Never reads a task directory.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -391,5 +391,121 @@ if printf '%s\n' "$first" | grep -qE "$v13"; then
 else
   t__pass
 fi
+
+# ---- task classes
+cls="$work/classes"
+mkdir -p "$cls/ladder"
+cp "$P/ladder/legacy-step-table.tsv" "$P/ladder/ladder.json" "$cls/ladder/"
+never="$(jq -c '.never_skip.steps' "$P/ladder/ladder.json")"
+
+holds() { # holds <jq filter> [jq options...]: the result of the filter on the class profile
+  local filter="$1"
+  shift
+  printf '%s' "$profile" | jq -r "$@" "$filter"
+}
+
+# shellcheck disable=SC2016 # $id, $d and $never in the filters are jq variables
+for name in fix change feature; do
+  run bash "$L" class "$name" --plugin-root "$P"
+  t_assert_eq 0 "$RC" "class $name exit"
+  profile="$OUT"
+  t_assert_eq "$name" "$(holds '.class')" "class $name names itself"
+  for sid in research.topic.stack research.topic.testing; do
+    t_assert_eq true "$(holds '.research | has($id)' --arg id "$sid")" "class $name researches $sid"
+  done
+  for sid in spec.requirements spec.testing spec.architecture; do
+    t_assert_eq true "$(holds '.spec | index($id) != null' --arg id "$sid")" "class $name writes $sid"
+  done
+  t_assert_eq true "$(holds '.research | length > 0 and all(.[]; . == "light" or . == "standard" or . == "deep")')" \
+    "class $name depth words"
+  for sid in research.critic spec.critic plan.critique build.critic release.critic; do
+    t_assert_eq true "$(holds '.critic_gates | index($id) != null' --arg id "$sid")" "class $name keeps the gate $sid"
+  done
+  for sid in build.final-verifier build.verify-each-wave; do
+    t_assert_eq true "$(holds '.verification | index($id) != null' --arg id "$sid")" "class $name keeps $sid"
+  done
+  for sid in build.direction-check release.direction-promote; do
+    t_assert_eq true "$(holds '.aspect_checks | index($id) != null' --arg id "$sid")" "class $name keeps $sid"
+  done
+  t_assert_eq 0 "$(holds '[.drop[] | select(. as $d | $never | index($d))] | length' --argjson never "$never")" \
+    "class $name drops no never-skip step"
+  t_assert_eq true "$(holds '.spec | (index("spec.lint-rules") == null) or (index("spec.code-style") != null)')" \
+    "class $name writes the code style with the lint rules"
+  for sid in $(holds '.drop[]'); do
+    run bash "$L" skip-check "$sid" --plugin-root "$P"
+    t_assert_eq 0 "$RC" "class $name: skip-check accepts the dropped $sid"
+  done
+done
+
+run bash "$L" class bogus --plugin-root "$P"
+t_assert_eq 2 "$RC" "unknown class exit"
+t_assert_contains "$OUT" "unknown class bogus" "unknown class named"
+run bash "$L" class --plugin-root "$P"
+t_assert_eq 2 "$RC" "class without a name exit"
+t_assert_contains "$OUT" "usage: class <name>" "class without a name usage"
+
+plant() { # plant [jq options...] <jq filter>: writes the scratch ladder anew from the real one
+  jq "$@" "$P/ladder/ladder.json" >"$cls/ladder/ladder.json"
+}
+
+class_refused() { # class_refused <finding line>: check and class both refuse the scratch ladder
+  run bash "$L" check --files "$FX/good-command.md" --plugin-root "$cls"
+  t_assert_eq 1 "$RC" "$1: check exit"
+  t_assert_contains "$OUT" "$1" "$1: check line"
+  run bash "$L" class fix --plugin-root "$cls"
+  t_assert_eq 2 "$RC" "$1: class exit"
+  t_assert_contains "$OUT" "$1" "$1: class line"
+}
+
+run bash "$L" check --files "$FX/good-command.md" --plugin-root "$cls"
+t_assert_eq 0 "$RC" "unplanted class data passes the check"
+
+plant '.classes.fix.drop += ["spec.testing"]'
+class_refused "DRIFT-CLASS fix spec.testing: never-skip step"
+run bash "$L" class fix --plugin-root "$cls"
+t_assert_contains "$OUT" "DRIFT-CLASS fix spec.testing: both run and dropped" "a run and dropped never-skip block"
+
+# one dropped id per protected kind, then an id that is no step and a retired one: <id>|<reason>
+# shellcheck disable=SC2016 # $id in the filter is a jq variable
+while IFS='|' read -r sid reason; do
+  plant --arg id "$sid" '.classes.fix.drop += [$id]'
+  class_refused "DRIFT-CLASS fix $sid: $reason"
+done <<'KINDS'
+research.critic|critic gate
+build.verify-each-wave|verification
+release.direction-promote|aspect check
+research.researcher|never-skip step
+build.pre-verify|not a research topic or spec block
+not.a.step|unknown step
+init.harness|retired step
+KINDS
+
+plant 'del(.classes.fix.research["research.topic.stack"])'
+class_refused "DRIFT-CLASS fix research.topic.stack: never-skip step"
+plant '.classes.fix.drop -= ["research.topic.sources"]'
+class_refused "DRIFT-CLASS fix research.topic.sources: neither run nor dropped"
+plant '.classes.fix.research["research.topic.stack"] = "max"'
+class_refused "DRIFT-CLASS fix research.topic.stack: depth must be one of light, standard, deep"
+plant '.classes.fix.research["build.pre-verify"] = "light"'
+class_refused "DRIFT-CLASS fix build.pre-verify: not a research topic step"
+plant '.classes.fix.spec += ["spec.agile"]'
+class_refused "DRIFT-CLASS fix spec.agile: not a spec block step"
+plant '.classes.fix.spec += ["spec.design"]'
+class_refused "DRIFT-CLASS fix spec.design: both run and dropped"
+plant 'del(.classes.fix.drop)'
+class_refused "DRIFT-CLASS fix: keys must be research (object), spec (list) and drop (list)"
+plant 'del(.classes)'
+class_refused "DRIFT-CLASS classes: missing or not an object"
+plant 'del(.classes.change)'
+class_refused "DRIFT-CLASS change: missing class"
+plant '.classes.bugfix = .classes.fix'
+class_refused "DRIFT-CLASS bugfix: unknown class"
+
+t_assert_contains "$first" "## Task classes" "readme has the task class section"
+for name in fix change feature; do
+  # shellcheck disable=SC2016 # literal Markdown
+  printf -v row '| `%s` |' "$name"
+  t_assert_contains "$first" "$row" "readme row of class $name"
+done
 
 t_summary

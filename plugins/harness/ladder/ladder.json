@@ -71,6 +71,49 @@
       ]
     }
   },
+  "classes": {
+    "fix": {
+      "research": {
+        "research.topic.specialists": "light",
+        "research.topic.stack": "light",
+        "research.topic.testing": "standard"
+      },
+      "spec": ["spec.requirements", "spec.testing", "spec.architecture"],
+      "drop": [
+        "research.topic.sources",
+        "research.topic.resources",
+        "research.topic.planning-approach",
+        "spec.code-style",
+        "spec.maintenance",
+        "spec.design",
+        "spec.lint-rules"
+      ]
+    },
+    "change": {
+      "research": {
+        "research.topic.sources": "light",
+        "research.topic.resources": "light",
+        "research.topic.planning-approach": "standard",
+        "research.topic.specialists": "standard",
+        "research.topic.stack": "standard",
+        "research.topic.testing": "standard"
+      },
+      "spec": ["spec.requirements", "spec.testing", "spec.architecture", "spec.code-style", "spec.maintenance", "spec.design", "spec.lint-rules"],
+      "drop": []
+    },
+    "feature": {
+      "research": {
+        "research.topic.sources": "standard",
+        "research.topic.resources": "standard",
+        "research.topic.planning-approach": "standard",
+        "research.topic.specialists": "standard",
+        "research.topic.stack": "standard",
+        "research.topic.testing": "standard"
+      },
+      "spec": ["spec.requirements", "spec.testing", "spec.architecture", "spec.code-style", "spec.maintenance", "spec.design", "spec.lint-rules"],
+      "drop": []
+    }
+  },
   "never_skip": {
     "steps": [
       "prepare.preflight",

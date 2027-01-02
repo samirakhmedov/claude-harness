@@ -8,6 +8,7 @@ set -euo pipefail
 #   steps --stage S [--mode M] [--profile P] [--task-dir D] [--capabilities FILE]   step ids of a stage in run order
 #   skip-check <id,id> [--reason R]          refuse never-skip ids and "no" rows (exit 4)
 #   model <step-id>                          print the model tier of a step
+#   class <name>                             print the profile of a task class (fix, change, feature) as JSON; unknown name or bad class data exits 2
 #   check [--strict] [--files <paths...>]    drift check of commands, agents and docs against the ladder
 #   audit --task-dir D (--stage S | --through S) [--mode M] [--profile P] [--capabilities FILE]
 #                                            step ledger audit; --through audits every stage up to S
@@ -37,6 +38,11 @@ ARGS = sys.argv[2:]
 
 LEGACY_ROWS = 32
 PREFLIGHT_MODES = ("inject+hook", "hook+driver", "driver-only")
+CLASS_NAMES = ("fix", "change", "feature")
+CLASS_KEYS = ("research", "spec", "drop")
+DEPTHS = ("light", "standard", "deep")
+CRITIC_AGENTS = ("fl-critic", "wf-critique")
+VERIFIER_AGENT = "wf-verifier"
 COND_KEYS = ("isolation", "driver_usable", "direction")
 STAGE_WORDS = ("prepare", "research", "spec", "decompose", "sweep", "launch", "plan", "build", "release")
 TOKEN_RE = re.compile(
@@ -165,6 +171,142 @@ def plugin_root(opts):
 
 def load_ladder(opts):
     return Ladder(plugin_root(opts))
+
+
+# ---------------------------------------------------------------- task classes
+
+def live_steps(L):
+    """Non-retired steps ordered by stage order, step order and position in the file."""
+    rows = []
+    for idx, s in enumerate(L.steps):
+        if s.get("retired"):
+            continue
+        rows.append((L.stage_order.get(s["stage"], 0), s.get("order", 0), idx, s))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [r[3] for r in rows]
+
+
+def is_topic_step(s):
+    return s["id"].startswith("research.topic.")
+
+
+def is_block_step(s):
+    # a spec block writes only under specs/
+    out = s.get("produces")
+    if s.get("stage") != "spec" or not isinstance(out, list) or not out:
+        return False
+    return all(isinstance(p, str) and p.startswith("specs/") for p in out)
+
+
+def is_critic_gate(s):
+    return s.get("agent") in CRITIC_AGENTS
+
+
+def is_verification(s):
+    return s.get("agent") == VERIFIER_AGENT
+
+
+def is_aspect_check(s):
+    aw = s.get("applies_when")
+    return isinstance(aw, dict) and aw.get("direction") is True
+
+
+def class_protection(L, sid):
+    """Reason why a class may not drop this id, or None."""
+    s = L.by_id.get(sid)
+    if s is None:
+        return "unknown step"
+    if s.get("retired"):
+        return "retired step"
+    if is_critic_gate(s):
+        return "critic gate"
+    if is_verification(s):
+        return "verification"
+    if is_aspect_check(s):
+        return "aspect check"
+    why = L.refusal(sid)
+    if why:
+        return why
+    if not (is_topic_step(s) or is_block_step(s)):
+        return "not a research topic or spec block"
+    return None
+
+
+def string_list(val):
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
+def class_findings(L):
+    """Finding lines of the classes table; types are checked before a value is used."""
+    classes = L.data.get("classes")
+    if not isinstance(classes, dict):
+        return ["DRIFT-CLASS classes: missing or not an object"]
+    out = []
+    for name in CLASS_NAMES:
+        if name not in classes:
+            out.append("DRIFT-CLASS " + name + ": missing class")
+    for name in classes:
+        if name not in CLASS_NAMES:
+            out.append("DRIFT-CLASS " + name + ": unknown class")
+    steps = live_steps(L)
+    topics = [s["id"] for s in steps if is_topic_step(s)]
+    blocks = [s["id"] for s in steps if is_block_step(s)]
+    for name in CLASS_NAMES:
+        if name not in classes:
+            continue
+        entry = classes[name]
+        if not (isinstance(entry, dict) and sorted(entry) == sorted(CLASS_KEYS)
+                and isinstance(entry["research"], dict)
+                and string_list(entry["spec"]) and string_list(entry["drop"])):
+            out.append("DRIFT-CLASS " + name + ": keys must be research (object), spec (list) and drop (list)")
+            continue
+        head = "DRIFT-CLASS " + name + " "
+        research, spec, drop = entry["research"], entry["spec"], entry["drop"]
+        for sid, depth in research.items():
+            if sid not in topics:
+                out.append(head + sid + ": not a research topic step")
+            if depth not in DEPTHS:
+                out.append(head + sid + ": depth must be one of " + ", ".join(DEPTHS))
+        for sid in spec:
+            if sid not in blocks:
+                out.append(head + sid + ": not a spec block step")
+        for sid in drop:
+            why = class_protection(L, sid)
+            if why is not None:
+                out.append(head + sid + ": " + why)
+        run = set(research) | set(spec)
+        for sid in drop:
+            if sid in run:
+                out.append(head + sid + ": both run and dropped")
+        for sid in topics + blocks:
+            if sid not in run and sid not in drop:
+                out.append(head + sid + ": " + (class_protection(L, sid) or "neither run nor dropped"))
+    return out
+
+
+def cmd_class(opts, pos):
+    L = load_ladder(opts)
+    if len(pos) != 1:
+        die(2, "usage: class <name>")
+    name = pos[0]
+    if name not in CLASS_NAMES:
+        die(2, "unknown class " + name + " (one of " + ", ".join(CLASS_NAMES) + ")")
+    # bad class data never yields a profile
+    findings = class_findings(L)
+    if findings:
+        for f in findings:
+            sys.stderr.write(f + "\n")
+        die(2, "invalid class data")
+    entry = L.data["classes"][name]
+    steps = live_steps(L)
+    out = {"class": name}
+    for key in CLASS_KEYS:
+        out[key] = entry[key]
+    out["critic_gates"] = [s["id"] for s in steps if is_critic_gate(s)]
+    out["verification"] = [s["id"] for s in steps if is_verification(s)]
+    out["aspect_checks"] = [s["id"] for s in steps if is_aspect_check(s)]
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
 
 
 # ---------------------------------------------------------------- resolve
@@ -780,6 +922,7 @@ def cmd_check(opts, pos):
             if s["id"] not in blob:
                 findings.append("DRIFT-UNCITED " + s["id"])
     check_legacy(L, findings)
+    findings.extend(class_findings(L))
     for s in L.steps:
         a = s.get("assumption")
         if not isinstance(a, str) or not a.strip():
@@ -801,6 +944,36 @@ def cell(text):
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+def id_list(ids):
+    return ", ".join("`%s`" % x for x in ids) or "none"
+
+
+def class_section(L, classes):
+    out = []
+    out.append("## Task classes")
+    out.append("")
+    out.append("A task class names the research topics with their depth and the spec blocks written; "
+               "every class runs every stage of its profile.")
+    out.append("")
+    out.append("| Class | Research topics (depth) | Spec blocks | Dropped |")
+    out.append("|---|---|---|---|")
+    for name in CLASS_NAMES:
+        # empty defaults only: check, not readme, reports bad data
+        entry = classes.get(name, {})
+        topics = ", ".join("`%s` (%s)" % (sid, depth) for sid, depth in entry.get("research", {}).items())
+        out.append("| `%s` | %s | %s | %s |" % (
+            name, cell(topics or "none"), cell(id_list(entry.get("spec", []))),
+            cell(id_list(entry.get("drop", [])))))
+    out.append("")
+    steps = live_steps(L)
+    out.append("Every class keeps the critic gates (%s), verification (%s) and the aspect checks (%s)." % (
+        id_list(s["id"] for s in steps if is_critic_gate(s)),
+        id_list(s["id"] for s in steps if is_verification(s)),
+        id_list(s["id"] for s in steps if is_aspect_check(s))))
+    out.append("")
+    return out
+
+
 def build_readme(L):
     d = L.data
     out = []
@@ -815,6 +988,9 @@ def build_readme(L):
     for name in sorted(d.get("profiles", {})):
         out.append("- `%s`: %s" % (name, ", ".join(d["profiles"][name]["stages"])))
     out.append("")
+    classes = d.get("classes")
+    if isinstance(classes, dict):
+        out.extend(class_section(L, classes))
     out.append("## Stages and steps")
     out.append("")
     stages = sorted(L.stages, key=lambda x: x.get("order", 0))
@@ -884,6 +1060,7 @@ COMMANDS = {
     "steps": cmd_steps,
     "skip-check": cmd_skip_check,
     "model": cmd_model,
+    "class": cmd_class,
     "check": cmd_check,
     "audit": cmd_audit,
     "readme": cmd_readme,
@@ -892,7 +1069,7 @@ COMMANDS = {
 
 def main():
     if not ARGS or ARGS[0] in ("-h", "--help"):
-        sys.stderr.write("usage: harness-ladder resolve|steps|skip-check|model|check|audit|readme [options]\n")
+        sys.stderr.write("usage: harness-ladder resolve|steps|skip-check|model|class|check|audit|readme [options]\n")
         return 2
     name = ARGS[0]
     fn = COMMANDS.get(name)
