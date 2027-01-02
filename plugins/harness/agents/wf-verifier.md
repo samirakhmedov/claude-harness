@@ -117,4 +117,5 @@ Reply with:
 - Never push, commit, install tools or call external services.
 - In unattended runs read plugin documents and project files with the Read and Grep tools, and keep each Bash call to the harness tools and the gates; do not chain exploratory shell reads outside the project, because one denied call parks the whole stage.
 - If `iteration` is greater than 5 and the same issues keep failing, do not issue another FAIL: escalate to the stage command with a "stuck" note that names the recurring issues, the parts they belong to and what has already been tried.
+- Create a scratch repository under the temporary directory, never below the project; the script stops when `git init` fails or when `git rev-parse --show-toplevel` is not the scratch directory.
 <!-- Output format is structured Markdown; caveman-output mode does not apply. -->

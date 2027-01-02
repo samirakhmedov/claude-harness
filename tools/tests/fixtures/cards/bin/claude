@@ -30,6 +30,10 @@ set -euo pipefail
 # Git words (with merge): viacommit (commit with harness-commit instead of git, as a sandboxed card does), wtswap
 # (after the merge let the file .git of the worktree point at <root>/evil-<ID>, a git directory whose fsmonitor
 # command creates <root>/evil-ran; `git -C <worktree> status` runs it).
+# Stray words (with merge), commits on main that no recorded merge explains, made only when <root> is itself the top of
+# its repository: straybefore (the empty commit `stray commit before the merge` after the worktree commit and before
+# harness-merge) and strayafter (the empty commit `stray commit after the merge` after a successful merge and the
+# write of the status done).
 # Scratch words (act only together with merge, after the merge and after the last update of state.json):
 # scratch (create under <task dir>/execution/scratch/ the files a.bin (two bytes), empty.dat (empty) and
 # sub/deep/b.log (nested), write the sorted list of those relative paths to <root>/scratch-made-<ID>.txt,
@@ -161,6 +165,7 @@ scratch=no scratchlink=no refused=no viacommit=no wtswap=no
 linger=no bglive=no bghang=no
 cut=no cutalways=no resumecost=""
 gatepark=no gateboard=no denyafter=no
+straybefore=no strayafter=no
 for w in $words; do
   case "$w" in
     merge) merge=yes ;;
@@ -208,6 +213,8 @@ for w in $words; do
     viacommit) viacommit=yes ;;
     wtswap) wtswap=yes ;;
     denyafter) denyafter=yes ;;
+    straybefore) straybefore=yes ;;
+    strayafter) strayafter=yes ;;
   esac
 done
 if [ -n "$resume" ] && [ -n "$resumecost" ]; then cost="$resumecost"; fi
@@ -226,6 +233,11 @@ stay_alive() {
 finish() {
   if [ "$linger" = yes ]; then stay_alive; fi
   exit "$1"
+}
+# stray_commit SUBJECT: an empty commit on main of the scratch project, never of a repository around it
+stray_commit() {
+  [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$root" && pwd -P)" ] || { echo "stub: $root is not the scratch repository" >&2; exit 9; }
+  git -C "$root" commit -q --allow-empty -m "$1"
 }
 late_advance() {
   if [ "$lateadvance" != 0 ] && [ -n "${HARNESS_RUN_CLOCK_FILE:-}" ]; then
@@ -407,11 +419,13 @@ if [ "$merge" = yes ]; then
     git -C "$wt" add "card-$id.txt"
     git -C "$wt" commit -q -m "$id: work"
   fi
+  if [ "$straybefore" = yes ]; then stray_commit "stray commit before the merge"; fi
   mrc=0
   "${STUB_PBIN:?}/harness-merge" "$td" >/dev/null 2>&1 || mrc=$?
   if [ "$mrc" = 0 ]; then
     jq '.status = "done"' "$td/state.json" >"$td/state.json.tmp"
     mv "$td/state.json.tmp" "$td/state.json"
+    if [ "$strayafter" = yes ]; then stray_commit "stray commit after the merge"; fi
     if [ "$wtswap" = yes ]; then
       git init -q --bare "$root/evil-$id"
       git --git-dir="$root/evil-$id" config core.bare false

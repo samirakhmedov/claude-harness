@@ -40,6 +40,7 @@ mkcard() {
   P="$work/$1"
   mkdir -p "$P/.tasks/$ID"
   git -C "$P" init -q
+  [ "$(git -C "$P" rev-parse --show-toplevel)" = "$P" ] || { echo "mkcard: $P is not its own repository" >&2; exit 1; }
   git -C "$P" symbolic-ref HEAD refs/heads/main
   printf 'base\n' >"$P/shared.txt"
   printf 'old\n' >"$P/old.txt"
@@ -327,5 +328,142 @@ orphan="$(bash -c '"$1" serve --root "$2" --task "$3" --channel "$4" --night-pid
 n=0
 while kill -0 "$orphan" 2>/dev/null && [ "$n" -lt 100 ]; do /bin/sleep 0.1; n=$((n + 1)); done
 t_assert_exit 1 kill -0 "$orphan"
+
+# ---------------------------------------------------------------- the record of the card loop
+
+REF=refs/harness/loop/main
+record() { git -C "$P" rev-parse --verify --quiet "$REF" || true; }
+set_record() { git -C "$P" update-ref "$REF" "$(git -C "$P" rev-parse main)"; }
+main_tip() { git -C "$P" rev-parse main; }
+named_tip() { git -C "$P" log -1 --format='%h %s' main; }
+stray() { git -C "$P" commit -q --allow-empty -m "$1"; }
+feature() {
+  printf 'f\n' >"$WT/f.txt"
+  git -C "$WT" add f.txt
+  git -C "$WT" commit -q -m feature
+}
+strict() { try env HARNESS_CARD_ROOT="$P" HARNESS_CARD_ID="$ID" "$MERGE" "$TD"; }
+
+mkcard r1
+t_assert_eq main "$(cg_main_branch "$P")" "record: main is the main branch"
+git -C "$P" branch other
+t_assert_eq other "$(HARNESS_MAIN_BRANCH=other cg_main_branch "$P")" "record: an existing HARNESS_MAIN_BRANCH wins"
+t_assert_eq main "$(HARNESS_MAIN_BRANCH=absent cg_main_branch "$P")" "record: a missing HARNESS_MAIN_BRANCH falls back to main"
+T="$work/trunk"
+mkdir -p "$T"
+git -C "$T" init -q
+[ "$(git -C "$T" rev-parse --show-toplevel)" = "$T" ] || { echo "$T is not its own repository" >&2; exit 1; }
+git -C "$T" symbolic-ref HEAD refs/heads/trunk
+git -C "$T" commit -q --allow-empty -m initial
+try cg_main_branch "$T"
+t_assert_eq 1 "$RC" "record: no candidate branch returns 1"
+t_assert_eq "" "$(cg_main_branch "$T" 2>/dev/null || true)" "record: no candidate branch prints nothing"
+
+try cg_record_check "$P" main
+t_assert_eq 2 "$RC" "record: no record returns 2 ($OUT)"
+set_record
+try cg_record_check "$P" main
+t_assert_eq 0 "$RC" "record: main at the record returns 0 ($OUT)"
+left="$(main_tip)"
+stray "stray commit"
+ahead="$(main_tip)"
+try cg_record_check "$P" main
+t_assert_eq 1 "$RC" "record: a stray commit returns 1"
+t_assert_contains "$OUT" "$(named_tip)" "record: the stray commit is named by id and subject"
+git -C "$P" update-ref "$REF" "$ahead"
+git -C "$P" update-ref refs/heads/main "$left"
+try cg_record_check "$P" main
+t_assert_eq 1 "$RC" "record: main behind the record returns 1"
+t_assert_contains "$OUT" "main is at $left, the loop left it at $ahead" "record: both ids are named"
+printf '.\n' >"$P/.git/commondir"
+try cg_record_check "$P" main
+t_assert_eq 1 "$RC" "record: a planted commondir returns 1"
+t_assert_contains "$OUT" "redirected" "record: a planted commondir is named"
+rm "$P/.git/commondir"
+
+set_record
+try cg_record_advance "$P" main "$ahead" "$ahead"
+t_assert_eq no "$(yes_no test "$RC" = 0)" "record: a wrong old value fails"
+t_assert_eq "$left" "$(record)" "record: a wrong old value leaves the record"
+try cg_record_advance "$P" main "$left" "$ahead"
+t_assert_eq 0 "$RC" "record: the right old value moves the record ($OUT)"
+t_assert_eq "$ahead" "$(record)" "record: the record is at the new value"
+
+mkcard r2
+feature
+strict
+t_assert_eq 0 "$RC" "record: a card merges without a record: $OUT"
+t_assert_eq "" "$(record)" "record: a merge without a record creates none"
+
+mkcard r3
+set_record
+before="$(main_tip)"
+feature
+strict
+t_assert_eq 0 "$RC" "record: a card merges with a record at main: $OUT"
+t_assert_eq no "$(yes_no test "$(main_tip)" = "$before")" "record: main moved with the merge"
+t_assert_eq "$(main_tip)" "$(record)" "record: the record follows the merge"
+t_assert_eq "$("$PBIN/harness-state" get "$TD" merge.to)" "$(record)" "record: the record equals merge.to"
+
+mkcard r4
+set_record
+left="$(record)"
+stray "stray commit"
+feature
+before="$(main_tip)"
+card_before="$(tip)"
+strict
+t_assert_eq 4 "$RC" "record: a card merge after a stray commit is refused: $OUT"
+t_assert_contains "$OUT" "main is not where the card loop left it; nothing was merged" "record: the merge refusal says why"
+t_assert_contains "$OUT" "$(named_tip)" "record: the merge refusal names the stray commit"
+t_assert_eq "$before" "$(main_tip)" "record: a refused merge leaves main"
+t_assert_eq "$card_before" "$(tip)" "record: a refused merge leaves the card branch"
+t_assert_eq "$left" "$(record)" "record: a refused merge leaves the record"
+t_assert_eq no "$(yes_no test -e "$P/.git/harness/locks/merge.lock")" "record: a refused merge frees the lock"
+
+mkcard r5
+set_record
+feature
+before="$(main_tip)"
+printf '.\n' >"$P/.git/commondir"
+strict
+t_assert_eq no "$(yes_no test "$RC" = 0)" "record: a card merge with a planted commondir fails"
+t_assert_contains "$OUT" "redirected" "record: the merge names the redirection"
+t_assert_eq "$before" "$(main_tip)" "record: a redirected merge leaves main"
+
+mkcard r6
+REMOTE_DIR="$work/r6-remote.git"
+git init -q --bare "$REMOTE_DIR"
+[ "$(git -C "$REMOTE_DIR" rev-parse --absolute-git-dir)" = "$REMOTE_DIR" ] || { echo "$REMOTE_DIR is not its own repository" >&2; exit 1; }
+remote_tip() { git -C "$REMOTE_DIR" rev-parse refs/heads/main; }
+git -C "$P" remote add origin "$REMOTE_DIR"
+git -C "$P" push -q origin main
+set_record
+before="$(remote_tip)"
+stray "stray commit"
+try "$MERGE" --push-only --root "$P"
+t_assert_eq 4 "$RC" "record: a push after a stray commit is refused: $OUT"
+t_assert_contains "$OUT" "nothing was pushed: main is not where the card loop left it" "record: the push refusal says why"
+t_assert_contains "$OUT" "$(named_tip)" "record: the push refusal names the stray commit"
+t_assert_eq "$before" "$(remote_tip)" "record: a refused push leaves the remote"
+set_record
+try "$MERGE" --push-only --root "$P"
+t_assert_eq 0 "$RC" "record: a record at main is pushed: $OUT"
+t_assert_eq "$(main_tip)" "$(remote_tip)" "record: the remote has the recorded commit"
+git -C "$P" update-ref -d "$REF"
+stray "owner commit"
+try "$MERGE" --push-only --root "$P"
+t_assert_eq 0 "$RC" "record: without a record main is pushed: $OUT"
+t_assert_eq "$(main_tip)" "$(remote_tip)" "record: the remote has main"
+
+mkcard r7
+set_record
+left="$(record)"
+stray "owner commit"
+feature
+try "$MERGE" "$TD"
+t_assert_eq 0 "$RC" "record: an attended merge ignores a record that differs: $OUT"
+t_assert_eq yes "$(yes_no test -f "$P/f.txt")" "record: the attended work is on main"
+t_assert_eq "$left" "$(record)" "record: an attended merge leaves such a record"
 
 t_summary

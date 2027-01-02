@@ -107,6 +107,7 @@ Field rules of a request: at least two options; labels non-empty and distinct; e
 - Stay inside the worktree (or, in in-place mode, inside your `Files touched`). Do not modify the main checkout outside the worktree.
 - Never write secrets or tokens to logs, artifacts or chat. Never echo credentials.
 - Do not modify `state.json`; the state writer owns it. Do not delete the worktree.
+- Create a scratch repository under the temporary directory, never below the project; the script stops when `git init` fails or when `git rev-parse --show-toplevel` is not the scratch directory.
 
 ## Reply format
 
