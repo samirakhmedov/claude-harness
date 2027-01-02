@@ -712,7 +712,7 @@ chmod 755 "$gd/stubs/claude" "$gd/stubs/srt"
 gd_mkpath() {
   local d="$1" t src
   mkdir -p "$d"
-  for t in bash sh env cat dirname basename jq python3 timeout gtimeout; do
+  for t in bash sh env cat dirname basename jq python3 timeout gtimeout uname; do
     src="$(command -v "$t" 2>/dev/null || true)"
     [ -n "$src" ] || continue
     ln -s "$src" "$d/$t"
@@ -1104,6 +1104,102 @@ t_assert_eq 2 "$rc" "rc_launch_args task without a passing guard returns 2"
 t_assert_contains "$GD_OUT" "launch refused: rc_launch_guard has not passed" "rc_launch_args task names the missing guard"
 rc_launch_args task 2>/dev/null || true
 t_assert_eq 0 "${#CMD[@]}" "rc_launch_args task without a passing guard appends nothing"
+
+# ---- git directory denials
+# The scratch projects sit under a physical path, so one spelling is expected unless a case plants a symlink. Both
+# platform rules run on every host: h_os is redefined and restored.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE || true
+gg="$(h_realpath "$gd")/git"
+mkdir -p "$gg/plain/.git" "$gg/nogit"
+gd_h_os="$(declare -f h_os)"
+# gd_darwin, gd_linux: the platform the guard sees until gd_real_os.
+# shellcheck disable=SC2329 # the redefined h_os is called by the guard
+gd_darwin() { h_os() { echo darwin; }; }
+# shellcheck disable=SC2329 # the redefined h_os is called by the guard
+gd_linux() { h_os() { echo linux; }; }
+gd_real_os() { eval "$gd_h_os"; }
+# gd_denies VALUE: the denyWrite entries of VALUE, one per line.
+gd_denies() { printf '%s' "$1" | jq -r '(.sandbox.filesystem.denyWrite // [])[]'; }
+# gd_names DIR NAME...: one DIR/NAME line per name.
+gd_names() {
+  local d="$1" n
+  shift
+  for n in "$@"; do printf '%s/%s\n' "$d" "$n"; done
+}
+gd_all=(HEAD refs logs packed-refs reftable commondir worktrees)
+# gd_keeps_writable VALUE GITDIR: fails when an entry is the git directory or covers a path that must stay writable.
+gd_keeps_writable() {
+  printf '%s' "$1" | jq -e --arg g "$2" '[(.sandbox.filesystem.denyWrite // [])[]
+    | select(. == $g or . == ".git" or test("/(\\.git|harness|objects|info|index|config|hooks)$"))] | length == 0' >/dev/null
+}
+
+gd_darwin
+gd_pass "git denies: a project without .git" "$gd_ok" "$gd_plugin" "$gg/nogit"
+t_assert_eq false "$(printf '%s' "$RC_SETTINGS" | jq -r '.sandbox.filesystem | has("denyWrite")')" "git denies: a project without .git has no denyWrite key"
+gd_allow_nogit="$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.filesystem.allowWrite')"
+
+gd_pass "git denies: a plain git directory on darwin" "$gd_ok" "$gd_plugin" "$gg/plain"
+t_assert_eq "$(gd_names "$gg/plain/.git" "${gd_all[@]}")" "$(gd_denies "$RC_SETTINGS")" "git denies: darwin lists the seven paths in order"
+t_assert_exit 0 gd_keeps_writable "$RC_SETTINGS" "$gg/plain/.git"
+t_assert_exit 1 gd_keeps_writable "$(printf '%s' "$RC_SETTINGS" | jq -c --arg p "$gg/plain/.git/objects" '.sandbox.filesystem.denyWrite += [$p]')" "$gg/plain/.git"
+t_assert_exit 1 gd_keeps_writable "$(printf '%s' "$RC_SETTINGS" | jq -c --arg p "$gg/plain/.git" '.sandbox.filesystem.denyWrite += [$p]')" "$gg/plain/.git"
+t_assert_eq "$gd_allow_nogit" "$(printf '%s' "$RC_SETTINGS" | jq -c '.sandbox.filesystem.allowWrite')" "git denies: allowWrite equals the value without .git"
+
+gd_linux
+gd_pass "git denies: a plain git directory on linux" "$gd_ok" "$gd_plugin" "$gg/plain"
+t_assert_eq "$(gd_names "$gg/plain/.git" HEAD refs logs packed-refs)" "$(gd_denies "$RC_SETTINGS")" "git denies: linux lists only the four ref paths when the others are absent"
+t_assert_exit 0 gd_keeps_writable "$RC_SETTINGS" "$gg/plain/.git"
+mkdir "$gg/plain/.git/worktrees"
+gd_pass "git denies: a git directory with worktrees on linux" "$gd_ok" "$gd_plugin" "$gg/plain"
+t_assert_eq "$(gd_names "$gg/plain/.git" HEAD refs logs packed-refs worktrees)" "$(gd_denies "$RC_SETTINGS")" "git denies: linux adds an existing worktrees directory"
+
+# a project spelled through a symlink: both spellings, and the same list in the launch value
+gd_darwin
+ln -s "$gg/plain" "$gg/link"
+gd_pass "git denies: a symlinked project" "$gd_ok" "$gd_plugin" "$gg/link"
+gd_both="$(gd_names "$gg/link/.git" "${gd_all[@]}"
+  gd_names "$gg/plain/.git" "${gd_all[@]}")"
+t_assert_eq "$gd_both" "$(gd_denies "$RC_SETTINGS")" "git denies: a symlinked project lists both spellings"
+gd_web_call card
+t_assert_eq "$gd_both" "$(gd_denies "$GD_VAL")" "git denies: the card launch value carries the same denyWrite"
+
+# entries the template already has are kept, first, and no path is listed twice
+jq --arg h "$gg/plain/.git/HEAD" '.sandbox.filesystem.denyWrite = ["/planted/keep", $h]' "$gd_plugin/docs/templates/unattended-settings.json" >"$gd_tpl"
+gd_pass "git denies: a template that already denies paths" "$gd_ok" "$gd_plug" "$gg/plain"
+t_assert_eq "$(printf '%s\n' /planted/keep
+  gd_names "$gg/plain/.git" "${gd_all[@]}")" "$(gd_denies "$RC_SETTINGS")" "git denies: existing entries stay first and HEAD is listed once"
+gd_reset_tpl
+
+# a linked worktree: the denials name the git directory of the main repository
+gd_git="$gg/path-git"
+gd_mkpath "$gd_git" yes yes
+for gd_t in git ls; do
+  gd_src="$(command -v "$gd_t")"
+  ln -s "$gd_src" "$gd_git/$gd_t"
+done
+gg_main="$gg/main"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git init -q "$gg_main"
+if [ "$(git -C "$gg_main" rev-parse --show-toplevel)" != "$gg_main" ]; then
+  echo "git denies: $gg_main is not the scratch repository, stopping" >&2
+  exit 1
+fi
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$gg_main" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m first
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$gg_main" worktree add -q -b side "$gg/side"
+t_assert_exit 0 test -f "$gg/side/.git"
+gd_pass "git denies: a linked worktree" "$gd_git" "$gd_plugin" "$gg/side"
+t_assert_eq "$(gd_names "$gg_main/.git" "${gd_all[@]}")" "$(gd_denies "$RC_SETTINGS")" "git denies: a linked worktree lists the main repository paths"
+t_assert_not_contains "$(gd_denies "$RC_SETTINGS")" "$gg/side/" "git denies: nothing under the worktree is listed"
+gd_refuse "git denies: a linked worktree on a PATH without git" "git directory" "$gd_ok" "$gd_plugin" "$gg/side"
+
+mkdir "$gg/broken"
+printf 'gitdir: %s\n' "$gg/nowhere" >"$gg/broken/.git"
+gd_refuse "git denies: a .git file that points nowhere" "git directory" "$gd_git" "$gd_plugin" "$gg/broken"
+rc=0
+PATH="$gd_git" rc_launch_guard "$gd_plugin" "$gg/broken" 2>/dev/null || rc=$?
+hash -r
+t_assert_eq 2 "$rc" "git denies: the refusal in the current shell returns 2"
+t_assert_eq "" "$RC_SETTINGS" "git denies: a refused git directory leaves RC_SETTINGS empty"
+gd_real_os
 
 rd="$gd/read"
 mkdir -p "$rd"

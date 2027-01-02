@@ -51,6 +51,8 @@ mkrepo() {
   P="$work/$1"
   mkdir -p "$P"
   git -C "$P" init -q
+  # every later git -C "$P" must stay in the scratch project, never reach a repository around it
+  [ "$(git -C "$P" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$P" && pwd -P)" ] || { echo "mkrepo: $P is not the scratch repository" >&2; exit 1; }
   git -C "$P" symbolic-ref HEAD refs/heads/main
   printf 'base\n' >"$P/shared.txt"
   git -C "$P" add shared.txt
@@ -1269,9 +1271,16 @@ while IFS= read -r v; do
   n=$((n + 1))
   t_assert_exit 0 jq -e '((.permissions.allow // []) | (index("WebSearch") != null and index("WebFetch") != null))' <<<"$v"
   t_assert_eq "$(jq -c '.permissions.deny' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -c '.permissions.deny' <<<"$v")" "launch $n keeps the deny list of the template"
-  t_assert_eq "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -cS '.sandbox | del(.filesystem.allowWrite)' <<<"$v")" "launch $n keeps the sandbox of the template apart from the write list"
+  t_assert_eq "$(jq -cS '.sandbox | del(.filesystem.allowWrite, .filesystem.denyWrite)' "$PLUG/docs/templates/unattended-settings.json")" "$(jq -cS '.sandbox | del(.filesystem.allowWrite, .filesystem.denyWrite)' <<<"$v")" "launch $n keeps the sandbox of the template apart from the write lists"
   # shellcheck disable=SC2016 # $d is a jq variable, the single quotes keep the filter literal
   t_assert_exit 0 jq -e --arg d "$HARNESS_HOME" '.sandbox.filesystem.allowWrite | index($d) != null' <<<"$v"
+  # every denial is one of the seven paths of the project git directory, and the four ref paths are all denied
+  # shellcheck disable=SC2016 # $s and $g are jq variables, the single quotes keep the filter literal
+  t_assert_exit 0 jq -e --arg s "$P/.git" --arg g "$(h_realpath "$P/.git")" '
+    .sandbox.filesystem.denyWrite as $d
+    | ([$s, $g] | map(. as $r | ["HEAD", "refs", "logs", "packed-refs", "reftable", "commondir", "worktrees"] | map($r + "/" + .)) | add) as $ok
+    | (["HEAD", "refs", "logs", "packed-refs"] | map($g + "/" + .)) as $need
+    | ($d - $ok) == [] and ($need - $d) == []' <<<"$v"
 done < <(all_settings)
 t_assert_eq 2 "$n" "every card value was checked"
 
@@ -2434,6 +2443,214 @@ loop --max-usd 5 --lanes 3
 t_assert_eq 0 "$RC" "wait: the recovery run exit: $OUT"
 t_assert_eq yes "$(above_lanes "$(cat "$P/recovery-wait" 2>/dev/null || true)")" "wait: recovery waits longer than the smoke runs of the other lanes"
 XENV=()
+
+# ---------------------------------------------------------------- unexplained commits on main
+
+# A commit on main that no recorded merge explains: the card is parked (not failed), the commits are reported, nothing
+# more is merged or pushed, every lane stops with exit 1 and main stays where it is. A smoke command or hook that
+# writes git state checks first that it runs in the scratch repository.
+STRAY_SAID="main is not where the loop left it"
+STRAY_ACCEPT="update-ref refs/harness/loop/main refs/heads/main"
+# shellcheck disable=SC2016 # the smoke shell expands the guard, not this one
+STRAY_GUARD='test "$(git rev-parse --show-toplevel)" = "$(pwd -P)" &&'
+stray_refs() { git -C "$P" for-each-ref --format='%(refname)' refs/harness/loop || true; }
+stray_record() { git -C "$P" rev-parse --verify --quiet refs/harness/loop/main || true; }
+stray_remote() { git -C "$work/${P##*/}-remote.git" rev-parse --verify --quiet main || true; }
+stray_short() { git -C "$P" log -1 --format=%h main || true; }
+stray_tip() { git -C "$P" log -1 --format=%s main || true; }
+stray_count() { report | grep -cF -- "$1" || true; }
+stray_status() { cstatus "$1" || true; }
+stray_file() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+# stray_hook: installs the pre-push hook of the scratch project from stdin
+stray_hook() {
+  cat >"$P/.git/hooks/pre-push"
+  chmod +x "$P/.git/hooks/pre-push"
+}
+
+# the session commits on main and then asks for its merge
+newproj stray1 remote
+addcard "$C1" "merge straybefore"
+addcard "$C2"
+stray_start="$(head_of main || true)"
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1)
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray before the merge: exit: $OUT"
+t_assert_eq "stray commit before the merge" "$(stray_tip)" "stray before the merge: main stays at the stray commit"
+t_assert_eq 0 "$(git -C "$P" rev-list --merges --count main || true)" "stray before the merge: no merge commit on main"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray before the merge: the remote is unchanged"
+t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit before the merge" "stray before the merge: id and subject"
+t_assert_contains "$(report)" "$STRAY_SAID" "stray before the merge: the cause"
+t_assert_contains "$(report)" "$STRAY_ACCEPT" "stray before the merge: the accept command"
+t_assert_contains "$(report)" "LANE 1 ended: done=0 failed=0 blocked=1" "stray before the merge: parked, not failed"
+t_assert_eq blocked "$(stray_status "$C1")" "stray before the merge: the card is blocked"
+t_assert_eq no "$(launched "$C2")" "stray before the merge: the second card is not launched"
+t_assert_eq "$stray_start" "$(stray_record)" "stray before the merge: the record stays at the start commit"
+t_assert_eq 1 "$(stray_count "STRAY main: $(stray_short)")" "stray before the merge: the commits are printed once"
+t_assert_contains "$(cat "$(rundir)card-$C1".*.git.log 2>/dev/null || true)" "merge exit=4" "stray before the merge: the merge is refused"
+
+# the next run starts nothing until the owner accepts the commits
+stray_launches="$(launches)"
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray restart: exit while the record differs: $OUT"
+t_assert_eq "$stray_launches" "$(launches)" "stray restart: nothing is launched"
+t_assert_contains "$(report)" "no lane is started" "stray restart: the start is refused"
+git -C "$P" update-ref refs/harness/loop/main refs/heads/main || true
+loop --max-usd 5
+t_assert_eq 0 "$RC" "stray restart: exit after the accept command: $OUT"
+# shellcheck disable=SC1010 # done is a status value, not the keyword
+t_assert_eq done "$(stray_status "$C2")" "stray restart: the second card is done"
+t_assert_eq "$(head_of main || true)" "$(stray_remote)" "stray restart: the remote equals main"
+t_assert_eq "" "$(stray_refs)" "stray restart: no record ref is left"
+
+# the smoke command commits on main and is green
+newproj stray2 remote
+addcard "$C1"
+addcard "$C2"
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=$STRAY_GUARD git commit -q --allow-empty -m 'stray commit before the push'")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray before the push: exit: $OUT"
+t_assert_eq "stray commit before the push" "$(stray_tip)" "stray before the push: main stays at the stray commit"
+t_assert_eq 0 "$(git -C "$P" log --format=%s main | grep -c '^Revert' || true)" "stray before the push: nothing is reverted"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray before the push: the remote is unchanged"
+t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit before the push" "stray before the push: id and subject"
+t_assert_eq blocked "$(stray_status "$C1")" "stray before the push: the card is blocked"
+t_assert_eq no "$(launched "$C2")" "stray before the push: the second card is not launched"
+
+# the session commits on main after its merge: the smoke command must not run it
+newproj stray3 remote
+addcard "$C1" "merge strayafter"
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1 'HARNESS_SMOKE_CMD=printf x >>smoke-count.txt')
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray after the merge: exit: $OUT"
+t_assert_eq no "$(stray_file "$P/smoke-count.txt")" "stray after the merge: no smoke run"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray after the merge: the remote is unchanged"
+t_assert_contains "$(report)" "stray commit after the merge" "stray after the merge: the subject"
+t_assert_eq blocked "$(stray_status "$C1")" "stray after the merge: the card is blocked"
+
+# a record that disappears is a difference, and it is not created again
+newproj stray4 remote
+addcard "$C1"
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=$STRAY_GUARD git update-ref -d refs/harness/loop/main")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray record lost: exit: $OUT"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray record lost: the remote is unchanged"
+t_assert_contains "$(report)" "is missing" "stray record lost: the cause"
+t_assert_eq blocked "$(stray_status "$C1")" "stray record lost: the card is blocked"
+
+# a merged card left unfinished: the recovery smoke run commits on main
+newproj stray5 remote
+addcard "$C1"
+mktask "$C1"
+commit_in "$P/.worktrees/$C1" "card-$C1.txt" one "$C1: work"
+domerge "$C1"
+t_assert_eq 0 "$MRC" "stray in recovery: the fixture merge: $MOUT"
+stray_state="$P/.tasks/$C1/state.json"
+jq '.status = "done"' "$stray_state" >"$stray_state.tmp"
+mv "$stray_state.tmp" "$stray_state"
+for stray_st in planning critique implementation testing; do
+  t_assert_eq 0 "$(HARNESS_PROJECT_ROOT="$P" "$PBIN/harness-board" move "$C1" "$stray_st" >/dev/null 2>&1 && echo 0 || echo 1)" "stray in recovery: the board move to $stray_st"
+done
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=$STRAY_GUARD git commit -q --allow-empty -m 'stray commit in recovery'")
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray in recovery: exit: $OUT"
+t_assert_eq 0 "$(launches)" "stray in recovery: nothing is launched"
+t_assert_eq blocked "$(stray_status "$C1")" "stray in recovery: the card is blocked"
+t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit in recovery" "stray in recovery: id and subject"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray in recovery: the remote is unchanged"
+
+# the revert of a red smoke run moves the record: it is not a stray commit
+newproj stray6
+addcard "$C1" "merge bad"
+XENV=('HARNESS_SMOKE_CMD=test ! -e bad.txt')
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray revert: exit: $OUT"
+t_assert_contains "$(report)" "REVERT $C1: done" "stray revert: the merge is reverted"
+t_assert_eq 0 "$(stray_count "$STRAY_SAID")" "stray revert: the revert is no stray commit"
+t_assert_eq "" "$(stray_refs)" "stray revert: no record ref is left"
+
+# two lanes merge and push without a false finding
+newproj stray7 remote
+addcard "$C1"
+addcard "$C2"
+addcard "$C3"
+addcard "$C4"
+XENV=(HARNESS_PUSH=1 HARNESS_SMOKE_CMD=true)
+loop --max-usd 10 --lanes 2
+t_assert_eq 0 "$RC" "stray two lanes: exit: $OUT"
+t_assert_eq 4 "$(git -C "$P" rev-list --merges --count main || true)" "stray two lanes: four merge commits"
+t_assert_eq "$(head_of main || true)" "$(stray_remote)" "stray two lanes: the remote equals main"
+t_assert_eq 0 "$(stray_count "$STRAY_SAID")" "stray two lanes: no finding"
+t_assert_eq "" "$(stray_refs)" "stray two lanes: no record ref is left"
+t_assert_eq no "$(stray_file "$P/.git/harness/locks/merge.lock")" "stray two lanes: the merge lock is released"
+
+# a clean run pushes while the loop holds the merge lock and leaves no record
+newproj stray8 remote
+addcard "$C1"
+stray_hook <<'HOOK'
+#!/bin/sh
+unset GIT_DIR GIT_WORK_TREE
+if [ -d .git/harness/locks/merge.lock ]; then echo held >>push-lock; else echo free >>push-lock; fi
+HOOK
+XENV=(HARNESS_PUSH=1)
+loop --max-usd 5
+t_assert_eq 0 "$RC" "stray none: exit: $OUT"
+t_assert_eq "$(head_of main || true)" "$(stray_remote)" "stray none: the remote equals main"
+t_assert_eq held "$(cat "$P/push-lock" 2>/dev/null || true)" "stray none: the push holds the merge lock"
+t_assert_eq "" "$(stray_refs)" "stray none: no record ref is left"
+
+# a commit that lands between the second check and the push: the push is refused and the card parked. The scratch
+# prune runs in that window, so a plugin copy commits from its harness-state.
+mkdir -p "$work/stray-plug"
+cp -R "$PLUG/." "$work/stray-plug/"
+cat >"$work/stray-plug/bin/harness-state" <<'STATESTUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = prune ] && [ "$(git -C "${STUB_ROOT:?}" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "${STUB_ROOT:?}" && pwd -P)" ]; then
+  git -C "$STUB_ROOT" commit -q --allow-empty -m "stray commit at the push" || true
+fi
+exec "${STUB_REAL_STATE:?}" "$@"
+STATESTUB
+chmod +x "$work/stray-plug/bin/harness-state"
+newproj stray9 remote
+addcard "$C1"
+addcard "$C2"
+stray_pushed="$(stray_remote)"
+XENV=(HARNESS_PUSH=1 HARNESS_SMOKE_CMD=true "STUB_REAL_STATE=$PBIN/harness-state")
+stray_runcards="$RUNCARDS"
+RUNCARDS="$work/stray-plug/lib/run-cards.sh"
+loop --max-usd 5
+RUNCARDS="$stray_runcards"
+t_assert_eq 1 "$RC" "stray at the push: exit: $OUT"
+t_assert_eq "$stray_pushed" "$(stray_remote)" "stray at the push: the remote is unchanged"
+t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit at the push" "stray at the push: id and subject"
+t_assert_eq blocked "$(stray_status "$C1")" "stray at the push: the card is blocked"
+t_assert_eq 0 "$(stray_count "DONE $C1:")" "stray at the push: the card is not done"
+t_assert_eq 0 "$(stray_count "PUSH $C1:")" "stray at the push: no push line"
+t_assert_eq no "$(launched "$C2")" "stray at the push: the second card is not launched"
+
+# a commit after the last check of the lane: the check at the end of the run finds it and keeps the record
+newproj stray10 remote
+addcard "$C1"
+stray_hook <<'HOOK'
+#!/bin/sh
+unset GIT_DIR GIT_WORK_TREE
+test "$(git rev-parse --show-toplevel)" = "$(pwd -P)" && git commit -q --allow-empty -m "stray commit at the end"
+HOOK
+XENV=(HARNESS_PUSH=1)
+loop --max-usd 5
+t_assert_eq 1 "$RC" "stray at the end: exit: $OUT"
+t_assert_eq "Merge branch '$C1'" "$(git -C "$work/stray10-remote.git" log -1 --format=%s main || true)" "stray at the end: the remote holds the merge only"
+t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit at the end" "stray at the end: id and subject"
+t_assert_contains "$(report)" "$STRAY_SAID" "stray at the end: the cause"
+t_assert_eq "$(stray_remote)" "$(stray_record)" "stray at the end: the record is kept at the pushed merge"
+XENV=()
+
+# ---------------------------------------------------------------- end of the unexplained commits
 
 # ---------------------------------------------------------------- the command file and the sources
 

@@ -52,7 +52,11 @@
 # sandbox.excludedCommands and permissions.allow are concatenated without duplicates). sandbox.network.allowedDomains
 # is exactly the concatenated hosts of the detected packs' network-hosts.json, empty before an approval; that file is
 # {"schema":1,"hosts":[...]} with exact lowercase names or *.domain patterns, read from the plugin root only, and a
-# malformed one is refused. rc_launch_args [KIND] appends, in this order: --settings VALUE, --add-dir DATA_DIR,
+# malformed one is refused. For a project with .git the value also holds sandbox.filesystem.denyWrite with absolute
+# paths of the common git directory: HEAD, refs, logs, packed-refs, reftable, commondir and worktrees (the last three
+# only on darwin or when they exist), under both spellings when the directory is reached through a symlink; harness/,
+# objects/, info/ and index stay writable, and a .git file that git cannot resolve is refused.
+# rc_launch_args [KIND] appends, in this order: --settings VALUE, --add-dir DATA_DIR,
 # --permission-prompts none, --permission-mode dontAsk, and refuses when no guard has passed. KIND is optional: a
 # research stage word of RC_WEB_STAGES or `card` adds the allow rules WebSearch and WebFetch (bare names) to
 # permissions.allow of the --settings value only; no KIND (or an unknown word) adds no web rule, and RC_SETTINGS
@@ -1098,11 +1102,56 @@ rc__guard_approved_hosts() {
   printf '%s\n' "$hosts"
 }
 
+# rc__guard_git_denies PROJECT_ROOT: prints the write denials under the project's common git directory as a compact
+# JSON array of literal absolute paths (no globs), in this order: HEAD, refs, logs, packed-refs, reftable, commondir,
+# worktrees. harness/, objects/, info/ and index are not listed and stay writable. The directory is PROJECT_ROOT/.git,
+# or what git names when .git is a file (a linked worktree); a .git file that git cannot resolve is refused, and a
+# project without .git gives []. The first four names are always listed. The last three are listed on darwin, and
+# elsewhere only when they exist: the placeholder the Linux sandbox makes for an absent commondir breaks git. A
+# directory reached through a symlink is listed under both spellings.
+rc__guard_git_denies() {
+  local root="$1" common="" real os d n
+  if [ -d "$root/.git" ]; then
+    common="$root/.git"
+  elif [ -e "$root/.git" ]; then
+    common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
+    if [ -z "$common" ]; then
+      rc__guard_refuse "the git directory of $root cannot be resolved"
+      return $?
+    fi
+  else
+    printf '[]\n'
+    return 0
+  fi
+  real="$(h_realpath "$common")" || {
+    rc__guard_refuse "the git directory of $root cannot be resolved"
+    return $?
+  }
+  os="$(h_os)"
+  for d in "$common" "$real"; do
+    for n in HEAD refs logs packed-refs reftable commondir worktrees; do
+      case "$n" in
+        reftable | commondir | worktrees) [ "$os" = darwin ] || [ -e "$d/$n" ] || continue ;;
+      esac
+      printf '%s\n' "$d/$n"
+    done
+    [ "$real" != "$common" ] || break
+  done | jq -cRn '[inputs]' || {
+    rc__guard_refuse "the write denials for the git directory of $root cannot be listed"
+    return $?
+  }
+}
+
 # rc__guard_build_settings PLUGIN_ROOT PROJECT_ROOT: builds the --settings value into RC_SETTINGS from the template
 # (unchanged except for the data dir in sandbox.filesystem.allowWrite), the fragment of every detected pack
-# (explicit array merge, first-seen order) and allowedDomains set to the approved hosts of the detected packs.
+# (explicit array merge, first-seen order), sandbox.filesystem.denyWrite and allowedDomains set to the approved hosts
+# of the detected packs. denyWrite keeps its entries and gains, without duplicates, the literal paths of
+# rc__guard_git_denies: HEAD, refs, logs, packed-refs, reftable, commondir and worktrees of the common git directory
+# (the last three only on darwin or when they exist; both spellings of a symlinked directory), so a session cannot
+# move a branch, create one or commit. harness/, objects/, info/ and index stay writable. A project without .git gets
+# no new entry.
 rc__guard_build_settings() {
-  local plugin_root="$1" project_root="$2" tpl s p hosts
+  local plugin_root="$1" project_root="$2" tpl s p hosts denies
   tpl="$plugin_root/docs/templates/unattended-settings.json"
   if [ ! -f "$tpl" ] || ! jq -e 'type == "object"' "$tpl" >/dev/null 2>&1; then
     rc__guard_refuse "the settings template $tpl is missing or not valid JSON"
@@ -1141,6 +1190,16 @@ rc__guard_build_settings() {
       return $?
     }
   done <<<"$(rc__guard_detected_packs "$plugin_root" "$project_root")"
+  denies="$(rc__guard_git_denies "$project_root")" || return 2
+  if [ "$denies" != "[]" ]; then
+    s="$(jq -c --argjson d "$denies" '
+      def uniq: reduce .[] as $x ([]; if (map(. == $x) | any) then . else . + [$x] end);
+      .sandbox.filesystem.denyWrite = (((.sandbox.filesystem.denyWrite // []) + $d) | uniq)
+    ' <<<"$s")" || {
+      rc__guard_refuse "the settings value cannot take the write denials for the git directory"
+      return $?
+    }
+  fi
   hosts="$(rc__guard_approved_hosts "$plugin_root" "$project_root")" || return 2
   s="$(jq -c --argjson h "$hosts" '.sandbox.network.allowedDomains = $h' <<<"$s")"
   # shellcheck disable=SC2034 # consumed by the script that sources this file

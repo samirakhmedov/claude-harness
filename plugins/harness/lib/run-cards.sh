@@ -16,7 +16,8 @@ set -euo pipefail
 # (a lane wrote it for a stop that concerns every lane), smoke-<card>.log and one stream file per card
 # launch, card-<id>.<NNN>.stdout.jsonl, sealed to card-<id>.<NNN>.stdout.jsonl.zst after the card is processed.
 # Rollback of a whole night: the tag night-start-YYYYMMDD, created in the project repository at the start
-# of a real run (never by a dry run), points at main before the first merge.
+# of a real run (never by a dry run), points at main before the first merge. A clean run leaves no record ref of main
+# (see Git of a card).
 # Direction: before the RUN end line the direction sections of an approved direction are appended to report.md
 # (`harness-direction report`), together with the direction-diffs.diff that a direction review left in the run
 # directory; a failing call adds a `NOTE direction:` line and keeps its stderr in direction.err there.
@@ -27,7 +28,9 @@ set -euo pipefail
 # that merge; a main branch that moved past it, with HARNESS_SMOKE_CMD set, reports `SMOKE <id>: skipped (the main
 # branch moved past the recorded merge)`. A red smoke run is handled as after a session. Otherwise the card becomes
 # done, with `DONE <id>: already merged <from>..<to>; finished from the recorded state with no session`; nothing is
-# pushed. Without the lock the card is left as it is, with a NOTE line.
+# pushed. Without the lock the card is left as it is, with a NOTE line. The check of the record of main (see Git of a
+# card) runs before and after a recovery smoke run too, and a start with a record that differs from main starts no
+# lane and launches nothing.
 #
 # Per card: preflight (stage prepare, or stage build when the recorded state is `planned`) BEFORE the launch;
 # a refusal means no launch, the card becomes `blocked`, the cause goes to report.md and the failed-card
@@ -82,8 +85,16 @@ set -euo pipefail
 # first launch and before every card `harness-card-git check` refuses a project in which a card could edit what git
 # runs (exit 2 before the first launch, a stop of every lane later). HARNESS_PRE_VERIFY_CMD is refused for the same
 # reason: it would run project files outside the sandbox before the merge; use HARNESS_SMOKE_CMD.
+# Record of main (git projects with a main branch; the ref that cg_record_ref of lib/card-git.sh names): where the loop
+# left main. It is created at the start of a run (or of a lane), moved only by a recorded merge or the revert of one,
+# and removed by a run that ends with main where it says. Main is compared with it after every session, after every
+# smoke run, after a refused push and at the end of the run; harness-merge compares it before a merge and a push. On a
+# difference the card is parked (blocked, not failed), the commits are reported by id and subject as `STRAY <main>:`
+# lines, every lane stops, nothing is reverted or pushed and the loop never moves main back. After checking the commits
+# the owner accepts them with the `git update-ref` command of the report.
 # Exit codes: 0 finished (window, no ready cards, max cards, STOP), 1 stopped on failure (failed cards,
-# smoke red, USD cap, lane busy), 2 usage, 20 usage limit, 21 authentication expired.
+# smoke red, USD cap, lane busy, unexplained commits on main found by a lane or by the check at the end of the run,
+# the merge lock not obtained for a check), 2 usage, 20 usage limit, 21 authentication expired.
 #
 # Environment: HARNESS_PROJECT_ROOT, HARNESS_SMOKE_CMD (run in the project root after every merge; unset
 # means the smoke run is skipped and the report says so), HARNESS_SMOKE_TIMEOUT_S (1800), HARNESS_PUSH=1 (push
@@ -133,6 +144,8 @@ cards_sod() {
 }
 
 CARD_ID_RE='^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$'
+# the record of main: RECORD_MAIN and MERGE_LOCK stay empty outside its scope (cards_record_scope)
+RECORD_MAIN="" RECORD_DETAIL="" RECORD_READY=no MERGE_LOCK="" CARDS_LOCK_TOOK=no
 
 # ---------------------------------------------------------------- options
 
@@ -412,6 +425,172 @@ EOF
   return 3
 }
 
+# ---------------------------------------------------------------- the record of main
+
+# Every function here does nothing and returns 0 while RECORD_MAIN is empty. The loop runs with errexit off, so each
+# status is checked where it matters.
+
+# cards_record_scope: sets RECORD_MAIN and MERGE_LOCK in a git project with a main branch.
+cards_record_scope() {
+  local main common
+  RECORD_MAIN="" MERGE_LOCK=""
+  git_repo || return 0
+  main="$(cg_main_branch "$ROOT")" || return 0
+  common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)" \
+    || cards_die "the git directory of the project cannot be resolved"
+  RECORD_MAIN="$main"
+  MERGE_LOCK="$common/harness/locks/merge.lock"
+}
+
+# cards_merge_lock: takes the merge lock unless this process holds it already; returns the status of h_lock_acquire.
+cards_merge_lock() {
+  local rc=0
+  CARDS_LOCK_TOOK=no
+  [ -n "$RECORD_MAIN" ] || return 0
+  [ "$(h_lock_holder "$MERGE_LOCK")" != "$$" ] || return 0
+  mkdir -p "${MERGE_LOCK%/*}" || return 1
+  h_lock_acquire "$MERGE_LOCK" "${HARNESS_MERGE_LOCK_TIMEOUT:-1800}" || rc=$?
+  if [ "$rc" = 0 ]; then CARDS_LOCK_TOOK=yes; fi
+  return "$rc"
+}
+
+# cards_merge_release: releases the merge lock only when the last cards_merge_lock took it.
+cards_merge_release() {
+  [ "$CARDS_LOCK_TOOK" = yes ] || return 0
+  h_lock_release "$MERGE_LOCK"
+}
+
+# cards_record_ensure: creates the record at the current main when there is none; 75 without the merge lock.
+cards_record_ensure() {
+  local ref head rc=0
+  [ -n "$RECORD_MAIN" ] || return 0
+  ref="$(cg_record_ref "$RECORD_MAIN")"
+  if git -C "$ROOT" rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
+    RECORD_READY=yes
+    return 0
+  fi
+  cards_merge_lock || return 75
+  if ! git -C "$ROOT" rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
+    head="$(git -C "$ROOT" rev-parse --verify --quiet "refs/heads/$RECORD_MAIN")" || rc=1
+    # the empty old value means: only when the ref is absent
+    if [ "$rc" = 0 ]; then git -C "$ROOT" update-ref "$ref" "$head" "" >/dev/null 2>&1 || rc=1; fi
+  fi
+  cards_merge_release
+  if [ "$rc" = 0 ]; then RECORD_READY=yes; fi
+  return "$rc"
+}
+
+# cards_record_check: the code of cg_record_check (1 differs, 2 no record), its detail lines in RECORD_DETAIL.
+cards_record_check() {
+  local rc=0
+  RECORD_DETAIL=""
+  [ -n "$RECORD_MAIN" ] || return 0
+  RECORD_DETAIL="$(cg_record_check "$ROOT" "$RECORD_MAIN")" || rc=$?
+  if [ "$rc" = 2 ]; then
+    RECORD_DETAIL="the record of the card loop, $(cg_record_ref "$RECORD_MAIN"), is missing"
+  fi
+  return "$rc"
+}
+
+# cards_report_stray: reports RECORD_DETAIL and the accept command, and keeps a copy for the check at the end of the run.
+cards_report_stray() {
+  local line
+  [ -n "$RECORD_MAIN" ] || return 0
+  while IFS= read -r line; do
+    report "STRAY $RECORD_MAIN: $line"
+  done <<EOF
+$RECORD_DETAIL
+EOF
+  report "STRAY $RECORD_MAIN: after checking the commits, accept them with: git -C $ROOT update-ref $(cg_record_ref "$RECORD_MAIN") refs/heads/$RECORD_MAIN"
+  printf '%s\n' "$RECORD_DETAIL" >"$RUN_DIR/stray.txt"
+}
+
+# cards_park_stray ID: parks the card (not failed) and stops every lane. Nothing is smoked, reverted, pushed or removed.
+cards_park_stray() {
+  local id="$1"
+  [ -n "$RECORD_MAIN" ] || return 0
+  if [ "$(board_status "$id")" != blocked ]; then
+    board_block "$id" "night run: main holds commits no recorded merge explains"
+  fi
+  BLOCKED_COUNT=$((BLOCKED_COUNT + 1))
+  report "BLOCKED $id: main is not where the loop left it; nothing more is merged or pushed and the run stops"
+  cards_report_stray
+  rc_notify parked
+  h_lock_release "$MERGE_LOCK" || true
+  STOP_NOW="unexplained commits on $RECORD_MAIN"
+  STOP_RC=1
+  STOP_GLOBAL=yes
+}
+
+# cards_main_guard ID: 0 = main is where the loop left it, 1 = the caller returns at once.
+cards_main_guard() {
+  local id="$1" rc=0
+  [ -n "$RECORD_MAIN" ] || return 0
+  if cards_record_check; then return 0; fi
+  # another lane may be between its merge and its record update: judge again under the merge lock
+  if ! cards_merge_lock; then
+    report "NOTE $id: the merge lock was not obtained; main was not judged and nothing is pushed"
+    STOP_NOW="merge lock not obtained"
+    STOP_RC=1
+    return 1
+  fi
+  cards_record_check || rc=$?
+  cards_merge_release
+  [ "$rc" != 0 ] || return 0
+  cards_park_stray "$id"
+  return 1
+}
+
+# cards_record_start: at the start of a run; returns 1 when no lane may start.
+cards_record_start() {
+  local rc=0
+  [ -n "$RECORD_MAIN" ] || return 0
+  if ! cards_record_ensure; then
+    report "NOTE record: the merge lock was not obtained; the record of main is not created yet"
+    return 0
+  fi
+  if cards_record_check; then return 0; fi
+  if ! cards_merge_lock; then
+    report "NOTE record: the merge lock was not obtained; main was not judged and no lane is started"
+    return 1
+  fi
+  cards_record_check || rc=$?
+  cards_merge_release
+  [ "$rc" != 0 ] || return 0
+  report "STOP: main is not where the loop left it; no lane is started"
+  cards_report_stray
+  return 1
+}
+
+# cards_record_drop: at the end of a run; removes the record when main is where it says, else returns 1 and keeps it.
+cards_record_drop() {
+  local ref old rc=0
+  [ -n "$RECORD_MAIN" ] || return 0
+  ref="$(cg_record_ref "$RECORD_MAIN")"
+  # a run that never had a record has nothing to judge
+  if [ "$RECORD_READY" != yes ] && ! git -C "$ROOT" rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! cards_merge_lock; then
+    report "NOTE record: the merge lock was not obtained; main was not judged and the record is kept"
+    return 0
+  fi
+  cards_record_check || rc=$?
+  if [ "$rc" = 0 ]; then
+    old="$(git -C "$ROOT" rev-parse --verify --quiet "$ref")"
+    if [ -z "$old" ] || ! git -C "$ROOT" update-ref -d "$ref" "$old" >/dev/null 2>&1; then
+      report "NOTE record: the record of main could not be removed; it is kept"
+    fi
+    cards_merge_release
+    return 0
+  fi
+  cards_merge_release
+  report "STOP: main is not where the loop left it"
+  # a lane that reported the same finding already printed the commits
+  if [ "$RECORD_DETAIL" != "$(cat "$RUN_DIR/stray.txt" 2>/dev/null || true)" ]; then cards_report_stray; fi
+  return 1
+}
+
 # ---------------------------------------------------------------- one card
 
 # stop_card ID PGID: stops the process group of a card (TERM, grace, KILL) and reports every survivor.
@@ -666,6 +845,12 @@ smoke_and_revert() {
   fi
   if git -C "$ROOT" revert -m 1 --no-edit "$to" >>"$log" 2>&1; then
     report "REVERT $id: done, main was $to before the revert (the merge started from $from)"
+    # the record follows the revert only when the revert sits directly on the merge
+    if [ -n "$RECORD_MAIN" ] && [ "$(git -C "$ROOT" rev-parse "refs/heads/$RECORD_MAIN^" 2>/dev/null)" = "$to" ]; then
+      head="$(git -C "$ROOT" rev-parse "refs/heads/$RECORD_MAIN" 2>/dev/null)"
+      cg_record_advance "$ROOT" "$RECORD_MAIN" "$to" "$head" \
+        || report "NOTE $id: the record of main was not moved to the revert"
+    fi
   else
     git -C "$ROOT" revert --abort >/dev/null 2>&1 || true
     report "REVERT $id: FAILED, the owner must revert $to by hand (rollback tag: night-start-*)"
@@ -816,6 +1001,10 @@ finish_merged() {
     return 0
   fi
   SMOKE_RESULT=green
+  # a record that still cannot be created is caught by the guard: no record, no smoke run
+  if [ "$RECORD_READY" != yes ]; then cards_record_ensure || true; fi
+  # the smoke command must never execute an unexplained commit
+  if ! cards_main_guard "$id"; then return 0; fi
   head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
   # a smoke run on a later HEAD would judge, and could revert, more than this card
   if [ -n "${HARNESS_SMOKE_CMD:-}" ] && [ "$head" != "$to" ]; then
@@ -827,6 +1016,7 @@ finish_merged() {
       return 0
     fi
   fi
+  if ! cards_main_guard "$id"; then return 0; fi
   remove_card_worktree "$id"
   clean_card_scratch "$id"
   unlock_merge
@@ -856,6 +1046,13 @@ process_card() {
   # an already merged card needs no preflight and no session
   if recorded="$(recorded_merge "$id")"; then
     finish_merged "$id" "${recorded%% *}" "${recorded#* }"
+    return 0
+  fi
+  # no session ever runs without a record; one that was seen once and is gone later is never created again
+  if [ "$RECORD_READY" != yes ] && ! cards_record_ensure; then
+    report "NOTE $id: the record of main could not be created; the card is not launched"
+    STOP_NOW="the record of main could not be created"
+    STOP_RC=1
     return 0
   fi
   st="$(state_get "$id" status)"
@@ -936,6 +1133,7 @@ process_card() {
     CARD_OUT="$lf"
   done
   account_card "$id" "$card_cost"
+  if ! cards_main_guard "$id"; then return 0; fi
 
   if [ "$merged" = yes ]; then
     smoke_and_revert "$id" "$from" "$to"
@@ -943,6 +1141,7 @@ process_card() {
       smoke_red_stop "$id"
       return 0
     fi
+    if ! cards_main_guard "$id"; then return 0; fi
   fi
 
   if [ "$END_REASON" = stop ]; then
@@ -975,14 +1174,16 @@ process_card() {
       if [ "$merged" = yes ]; then
         remove_card_worktree "$id"
         clean_card_scratch "$id"
-        unlock_merge
+        # the push happens under the merge lock, so no other lane merges in between
         if [ "${HARNESS_PUSH:-}" = 1 ]; then
           if "$PBIN/harness-merge" --push-only --root "$ROOT" >/dev/null 2>&1; then
             report "PUSH $id: main pushed after the green smoke run"
           else
+            if ! cards_main_guard "$id"; then return 0; fi
             report "PUSH $id: the push was rejected; main is merged locally only"
           fi
         fi
+        unlock_merge
         board_finish "$id"
         printf '%s\n' "$id" >>"$RUN_DIR/done.txt"
         DONE_COUNT=$((DONE_COUNT + 1))
@@ -1063,6 +1264,8 @@ run_lane() {
   CONSEC=0 FAILED_COUNT=0 DONE_COUNT=0 BLOCKED_COUNT=0 SMOKE_RED=0
   STOP_NOW="" STOP_RC=0 STOP_GLOBAL=no LANE_RC=0 CUR_CARD="" LAUNCH_REFUSED=""
   trap 'if [ -n "$CUR_CARD" ]; then inflight_clear "$CUR_CARD"; fi; card_git_stop; unlock_merge' EXIT
+  # not fatal here: process_card tries again before a session is launched
+  cards_record_ensure || true
   report "LANE $LANE_NO started"
   while true; do
     if [ -e "$RUN_DIR/STOP" ]; then lane_stop "STOP file present" 0 yes; break; fi
@@ -1199,7 +1402,7 @@ EOF
 }
 
 cards_main() {
-  local i day ymd tag rc worst=0 pids=() lanes_rc=()
+  local i day ymd tag rc worst=0 pids=() lanes_rc=() lane_busy=no
   cards_parse "$@"
   resolve_root
   if [ "$OPT_DRY" = yes ]; then
@@ -1212,6 +1415,7 @@ cards_main() {
   # every lane is a separate bash process and runs this line itself; a refusal creates no run directory and starts no card
   rc_launch_guard "$PLUGIN_ROOT" "$ROOT" "$CARD_PLUGIN_DIR" || exit 2
   card_git_check || exit 2
+  cards_record_scope
 
   if [ -n "${HARNESS_CARDS_LANE:-}" ]; then
     # a lane process started by the main run below
@@ -1235,11 +1439,15 @@ cards_main() {
     report "STOP: a STOP file is present in $RUN_DIR, refusing to start"
     return 0
   fi
-  rm -f "$RUN_DIR/STOPPED"
+  rm -f "$RUN_DIR/STOPPED" "$RUN_DIR/stray.txt"
   report "RUN start $(rc_utc_now): lanes=$OPT_LANES lane=${OPT_LANE:-any} until=${OPT_UNTIL:-none} max_cards=${OPT_MAX_CARDS:-unlimited} max_usd=${MAX_USD:-unbudgeted} smoke=$(if [ -n "${HARNESS_SMOKE_CMD:-}" ]; then echo set; else echo none; fi)"
   rc=0
   cards_login_check || rc=$?
   if [ "$rc" != 0 ]; then return "$rc"; fi
+  if ! cards_record_start; then
+    rmdir "$INFLIGHT" "$CLAIMS" 2>/dev/null || true
+    return 1
+  fi
 
   tag="night-start-$ymd"
   if git -C "$ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
@@ -1271,7 +1479,7 @@ cards_main() {
     case "$rc" in
       21) worst=21 ;;
       20) if [ "$worst" != 21 ]; then worst=20; fi ;;
-      75) report "STOP lane $((i + 1)): another runner already holds this lane"; if [ "$worst" = 0 ]; then worst=1; fi ;;
+      75) lane_busy=yes; report "STOP lane $((i + 1)): another runner already holds this lane"; if [ "$worst" = 0 ]; then worst=1; fi ;;
       0) ;;
       *) if [ "$worst" = 0 ]; then worst=1; fi ;;
     esac
@@ -1283,6 +1491,8 @@ cards_main() {
   rmdir "$INFLIGHT" 2>/dev/null || true
   rmdir "$CLAIMS" 2>/dev/null || true
   rm -f "$RUN_DIR/STOPPED"
+  # a lane that did not start belongs to another runner, which still needs the record
+  if [ "$lane_busy" = no ] && ! cards_record_drop && [ "$worst" = 0 ]; then worst=1; fi
   cards_direction_report
   report "RUN end $(rc_utc_now): cards taken=$(if [ -s "$RUN_DIR/cards.txt" ]; then wc -l <"$RUN_DIR/cards.txt" | tr -d ' '; else echo 0; fi) done=$(if [ -s "$RUN_DIR/done.txt" ]; then wc -l <"$RUN_DIR/done.txt" | tr -d ' '; else echo 0; fi) spent_usd=$(spent_total) exit=$worst"
   return "$worst"
