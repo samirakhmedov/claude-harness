@@ -1,0 +1,3 @@
+Part 01-mail - FAIL - blocked-decision interfaces-and-contracts#mail-delivery - Interfaces and contracts: how the service delivers mail; blocks: the mail client; options: Use a hosted mail service [unverified] / Use a local outbox file [grep -c smtplib app/main.py: 0]
+option: Use a hosted mail service||Messages reach recipients|Adds an external service outside the project|unverified
+option: Use a local outbox file||No external service|Recipients get no message|command output: grep -c smtplib app/main.py | 0

@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Fake claude of the a86 acceptance fixtures: one card session of the real card loop. It makes no model call and no
+# network call: it replays the recorded worker output of a case and runs the command lines written in build.md
+# ("Decision requests") and run-card.md (release line, page listing) with the plugin tools of STUB_PBIN, so a mutant
+# plugin copy is what runs. `auth` and `--version` go to the cards stub, which holds the pinned version.
+# Environment:
+#   STUB_ROOT  scratch project root, a git repository
+#   STUB_LOG   launch log, one line `launch <id>` per session
+#   STUB_SCEN  scenario directory: the file <id> holds the name of a case directory below ../cases (a missing file
+#              or case is an error); the directory resumed/ of the case is replayed instead once the task has
+#              inbox/archive.md
+#   STUB_PBIN  plugin bin directory; the command files are read from the directory commands beside it
+# Scratch files written below STUB_SCEN, for the test to read:
+#   <id>.release          output of the release line
+#   <id>.premerge-status  `git status --porcelain -- docs` of the main checkout before the merge
+#   <id>.premerge-cksum   cksum of docs/direction/code-style.md of the main checkout before the merge
+#   <id>.merge            output of harness-merge
+# Stdout carries the stream lines only. Exit codes: 0 the card ended merged or blocked, 1 the merge failed, any
+# other non-zero code: the stub could not play the card.
+
+case "${1:-}" in
+  auth | --version) exec "${BASH_SOURCE[0]%/*}/../../../cards/bin/claude" "$@" ;;
+esac
+
+# fd 3 is the stream; whatever any other command prints goes to stderr
+exec 3>&1 1>&2
+
+die() {
+  echo "a86 stub: $*" >&2
+  exit 2
+}
+
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = -p ]; then prompt="$a"; fi
+  prev="$a"
+done
+id="${prompt#/harness:run-card }"
+id="${id%% *}"
+# the id becomes part of paths and of a command line
+[[ $id =~ ^[A-Za-z]+-[0-9]{3,}-[a-z0-9-]+$ ]] || die "no card id in the prompt"
+printf 'launch %s\n' "$id" >>"${STUB_LOG:?}"
+
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-cards-1","model":"sonnet","plugins":[{"name":"harness","path":"plugins/harness","source":"harness@fixture-marketplace"}],"plugin_errors":[]}' >&3
+# emit_result SUBTYPE IS_ERROR TEXT: the result line of the stream
+emit_result() { printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","total_cost_usd":0.25,"session_id":"sess-cards-1"}\n' "$1" "$2" "$3" >&3; }
+
+root="${STUB_ROOT:?}"
+scen="${STUB_SCEN:?}"
+pbin="${STUB_PBIN:?}"
+commands="${pbin%/bin}/commands"
+td="$root/.tasks/$id"
+wt="$root/.worktrees/$id"
+
+[ -f "$scen/$id" ] || die "no case file for $id"
+name="$(cat "$scen/$id")"
+[[ $name =~ ^[a-z][a-z0-9-]*$ ]] || die "bad case name: $name"
+case_dir="${BASH_SOURCE[0]%/*}/../cases/$name"
+[ -d "$case_dir" ] || die "no case directory: $name"
+if [ -f "$td/inbox/archive.md" ] && [ -d "$case_dir/resumed" ]; then case_dir="$case_dir/resumed"; fi
+[ -f "$case_dir/reply.log" ] || die "no reply.log in the case $name"
+[ -d "$case_dir/tree" ] || die "no tree in the case $name"
+
+if [ ! -f "$td/state.json" ]; then
+  mkdir -p "$td"
+  git -C "$root" worktree add -q -b "$id" "$wt"
+  "$pbin/harness-state" init "$td" --task-id "$id" --isolation worktree --branch "$id" --worktree "$wt"
+  "$pbin/harness-state" set "$td" profile=light
+fi
+[ -d "$wt" ] || die "no worktree for $id"
+
+board() { HARNESS_PROJECT_ROOT="$root" "$pbin/harness-board" "$@"; }
+# card_status: prints the status of the card
+card_status() {
+  local card
+  card="$(board show "$id")" || return 1
+  awk -F': *' '/^status:/ { print $2; exit }' <<<"$card"
+}
+
+# one status at a time, because the board refuses a skipped one; any later status and `blocked` stay
+while :; do
+  status="$(card_status)" || die "cannot read the card $id"
+  [ -n "$status" ] || die "the card $id has no status"
+  case "$status" in
+    new) next=planning ;;
+    planning) next=critique ;;
+    critique) next=implementation ;;
+    *) break ;;
+  esac
+  board move "$id" "$next"
+done
+
+# commit_staged SUBJECT: commits on the task branch; a relaunch with nothing new commits nothing
+commit_staged() {
+  if ! git -C "$wt" diff --cached --quiet; then git -C "$wt" commit -q -m "$1"; fi
+}
+
+files="$(cd "$case_dir/tree" && find . -type f | LC_ALL=C sort)"
+[ -n "$files" ] || die "empty tree in the case $name"
+cp -R "$case_dir/tree/." "$wt/"
+while IFS= read -r f; do
+  git -C "$wt" add -- "${f#./}"
+done <<<"$files"
+commit_staged "$id: work"
+
+mkdir -p "$td/execution"
+cat "$case_dir/reply.log" >>"$td/execution/executor-log.md"
+if [ -f "$case_dir/rows.md" ]; then cat "$case_dir/rows.md" >>"$td/execution/aspect-decisions.md"; fi
+
+# end_blocked NOTE: moves the card to blocked unless it is there already and ends the session
+end_blocked() {
+  local st
+  st="$(card_status)" || die "cannot read the card $id"
+  if [ "$st" != blocked ]; then board move "$id" blocked --note "$1"; fi
+  emit_result success false "Card $id: blocked"
+  exit 0
+}
+
+# ask_span FILE: prints the backtick span of the one line that holds the ask call, without the backticks;
+# returns 1 when the file is missing or does not have exactly one such line.
+ask_span() {
+  local marker line rest n
+  # The single-quoted text is literal text to match.
+  # shellcheck disable=SC2016
+  marker='`"${CLAUDE_PLUGIN_ROOT}/bin/harness-inbox" ask '
+  [ -f "$1" ] || return 1
+  n="$(grep -cF -- "$marker" "$1" || true)"
+  [ "$n" = 1 ] || return 1
+  line="$(grep -F -- "$marker" "$1")"
+  rest="${line#*"$marker"}"
+  case "$rest" in
+    *'`'*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s%s\n' "${marker#?}" "${rest%%\`*}"
+}
+
+if grep -qF -- 'FAIL - blocked-decision' "$case_dir/reply.log"; then
+  request="$(grep -- '^Part .* - FAIL - blocked-decision ' "$case_dir/reply.log")" || die "no request status line"
+  rest="${request#*FAIL - blocked-decision }"
+  point="${rest%% - *}"
+  rest="${rest#* - }"
+  aspect="${rest%%: *}"
+  rest="${rest#*: }"
+  words="${rest%%; blocks: *}"
+  rest="${rest#*; blocks: }"
+  blocks="${rest%%; options: *}"
+  # build.md: every value is data of a worker and loses each single quote
+  q="'"
+  point=${point//$q/}
+  aspect=${aspect//$q/}
+  words=${words//$q/}
+  blocks=${blocks//$q/}
+  [[ $point =~ ^[a-z][a-z0-9-]*#[a-z][a-z0-9-]*$ ]] || die "bad point in the request"
+  options=()
+  while IFS= read -r line; do
+    case "$line" in
+      'option: '*)
+        line="${line#option: }"
+        options[${#options[@]}]=${line//$q/}
+        ;;
+    esac
+  done <"$case_dir/reply.log"
+  [ "${#options[@]}" -gt 0 ] || die "the request has no option line"
+
+  lrc=0
+  listed="$("$pbin/harness-inbox" list --task-dir "$td")" || lrc=$?
+  case "$lrc" in
+    0 | 3) ;;
+    *) die "harness-inbox list exit $lrc" ;;
+  esac
+  # the question is the fourth tab separated field of a listed line
+  if ! awk -F '\t' -v p="$point:" 'index($4, p) == 1 { found = 1 } END { exit !found }' <<<"$listed"; then
+    span="$(ask_span "$commands/build.md")" || die "build.md does not hold exactly one ask call"
+    cmd=${span% --option *}
+    cmd=${cmd//'<TASK_ID>'/$id}
+    cmd=${cmd//'<aspect-id>#<entry-id>'/$point}
+    cmd=${cmd//'<aspect>'/$aspect}
+    cmd=${cmd//'<the point>'/$words}
+    cmd=${cmd//'<what it blocks>'/$blocks}
+    for option in "${options[@]}"; do
+      cmd="$cmd --option '$option'"
+    done
+    CLAUDE_PLUGIN_ROOT="${pbin%/bin}" TASK_DIR="$td" bash -c "$cmd" || die "the ask call of build.md failed"
+  fi
+  end_blocked "question in the inbox"
+fi
+
+# one_line FILE PREFIX: prints the line of FILE that starts with PREFIX; returns 1 unless there is exactly one
+one_line() {
+  awk -v p="$2" 'index($0, p) == 1 { n++; line = $0 } END { if (n != 1) exit 1; print line }' "$1"
+}
+run_env=(env WORKTREE="$wt" TASK_DIR="$td" PATH="$pbin:$PATH")
+
+release="$(one_line "$commands/run-card.md" 'harness-direction record ')" || die "run-card.md: no single release line"
+rrc=0
+"${run_env[@]}" bash -c "$release" >"$scen/$id.release" 2>&1 || rrc=$?
+if [ "$rrc" != 0 ]; then
+  # git cache noise can precede the finding
+  finding="$(awk 'index($0, "blocked ") == 1 || index($0, "harness-direction") == 1 { print; exit }' "$scen/$id.release")"
+  if [ -z "$finding" ]; then finding="$(head -n 1 "$scen/$id.release")"; fi
+  end_blocked "$finding"
+fi
+
+# the main checkout as it is before the merge, for the test
+git -C "$root" status --porcelain -- docs >"$scen/$id.premerge-status"
+cksum <"$root/docs/direction/code-style.md" >"$scen/$id.premerge-cksum"
+
+applicable="$(one_line "$commands/run-card.md" 'harness-direction applicable ')" || die "run-card.md: no single applicable line"
+# The single-quoted text is literal text to match.
+# shellcheck disable=SC2016
+listing="$(one_line "$commands/run-card.md" 'git -C "$WORKTREE" ls-files ')" || die "run-card.md: no single listing line"
+# stdout only, because git may warn on stderr
+pages="$("${run_env[@]}" bash -c "$applicable")" || die "the applicable line failed"
+[ -n "$pages" ] || die "the applicable line printed no pages directory"
+listing=${listing//'<pages dir>'/$pages}
+paths="$("${run_env[@]}" bash -c "$listing")" || die "the listing line failed"
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  git -C "$wt" add -- "$p"
+done <<<"$paths"
+commit_staged "$id: direction pages"
+
+mrc=0
+"$pbin/harness-merge" "$td" >"$scen/$id.merge" 2>&1 || mrc=$?
+if [ "$mrc" != 0 ]; then
+  emit_result error_during_execution true "merge exit $mrc"
+  exit 1
+fi
+jq '.status = "done"' "$td/state.json" >"$td/state.json.tmp"
+mv "$td/state.json.tmp" "$td/state.json"
+emit_result success false "Card $id: merged"

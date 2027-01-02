@@ -1,0 +1,3 @@
+Part 01-naming - FAIL - blocked-decision code-style#plain-names - Code style: whether parser names copy the short keys of the payload; blocks: the payload parser; options: Keep full words [unverified] / Copy the short keys [unverified]
+option: Keep full words||Names follow the direction statement|The parser maps each key to a name|unverified
+option: Copy the short keys||No mapping table|Contradicts the statement code-style#plain-names|unverified
