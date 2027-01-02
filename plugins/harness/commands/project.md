@@ -1,7 +1,7 @@
 ---
 description: Turn one large brief into a prepared project board. Runs prepare, research and spec in the project profile, decomposes the spec into a critiqued card graph, sweeps owner questions and access needs, checks readiness and, after explicit approval, creates the board and prints the launch line. The run itself is never started.
 allowed-tools: Read, Write, Edit, Bash, Agent, AskUserQuestion, Grep, Glob
-argument-hint: "<brief>" [--brief-file PATH] [--project ID] [--lane-prefix P] [--max-cards N]
+argument-hint: "<brief>" [--brief-file PATH] [--project ID] [--lane-prefix P] [--max-cards N] [--class fix|change|feature]
 model: sonnet
 ---
 !`"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage prepare --plugin-root "${CLAUDE_PLUGIN_ROOT}"`
@@ -32,7 +32,7 @@ The preflight line above printed `HARNESS_ROOT`, `PROFILE` (the runtime profile)
 
 ## Intake (Step 0b)
 
-1. Read the arguments as data. Flags: `--project`, `--brief-file`, `--lane-prefix`, `--max-cards`. The rest is the brief text. A `--project` value that does not match `<PREFIX>-<NNN>-<slug>` (letters, digits and dashes) stops the command before anything is written. A `--lane-prefix` must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` and `--max-cards` must be a positive integer, else stop before writing. A `--brief-file` value must be one non-empty path that is passed to a script as one quoted value, never spliced into a command string, and a brief file and brief text together stop the command before anything is written.
+1. Read the arguments as data. Flags: `--project`, `--brief-file`, `--lane-prefix`, `--max-cards`, `--class`. The rest is the brief text. A `--project` value that does not match `<PREFIX>-<NNN>-<slug>` (letters, digits and dashes) stops the command before anything is written. A `--lane-prefix` must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` and `--max-cards` must be a positive integer, else stop before writing. A `--brief-file` value must be one non-empty path that is passed to a script as one quoted value, never spliced into a command string, and a brief file and brief text together stop the command before anything is written. A `--class` value other than `fix`, `change` or `feature` stops the command before anything is written.
 2. Classify the run in this order before anything is written; every refusal below allocates nothing. The key never comes from a token inside the brief.
    - No `--project`: a new project, and the key comes from the workspace-prefix allocation (no `--prefix`, no `--number`). Choose the slug, the only thing you invent: 1 to 4 English kebab-case words by the meaning of the brief. With a brief file run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-state" alloc "<HARNESS_ROOT>/.tasks" --slug "<slug>" --brief-file "<path>"`; with brief text run the same call without `--brief-file`. The call prints the PROJECT_ID.
    - `--project ID` and the directory `<HARNESS_ROOT>/.tasks/<ID>` exists: an existing id resumes by the rules of "Resume" below and nothing is allocated; a brief file with an existing id stops the command before anything is written, because the project keeps its `project.md`.
@@ -44,6 +44,9 @@ The preflight line above printed `HARNESS_ROOT`, `PROFILE` (the runtime profile)
 4. Run through the Bash tool `"${CLAUDE_PLUGIN_ROOT}/bin/harness-preflight" --stage prepare --task "<PROJECT_ID>" --ensure-isolation --in-place --plugin-root "${CLAUDE_PLUGIN_ROOT}"`. A project always runs in place. Stop on any non-zero exit and report its stderr unchanged. Exit 0 prints `TASK_DIR`, `WORKTREE` (empty means in-place; pass `none` to agents) and `ISOLATION`; it records `prepare.preflight` and `prepare.isolation` in the ledger.
 5. New project only: `$TASK_DIR` is the directory that `alloc` created. With a brief file the script writes `$TASK_DIR/project.md` and `$TASK_DIR/task.md`, both with the heading `# <PROJECT_ID>`, a blank line and the file bytes unchanged, and the Write tool is never used for a brief file. With brief text (no `--brief-file`) write both files with the Write tool, with the same heading, a blank line and the text unchanged. The research stage requires `task.md`. Write `$TASK_DIR/flow-config.json` from the template `${CLAUDE_PLUGIN_ROOT}/docs/templates/flow-config.json` plus the key `"profile": "project"`. Then run `harness-ladder resolve --task-dir "$TASK_DIR"` and use its `mode`, `skip`, `critic_cap` and `max_parallel` from here on.
 6. New project only: record the intake values with `harness-state set "$TASK_DIR" project.board_dir="$TASK_DIR/board" --stage prepare`, `project.lane_prefix=<P or empty>` and `project.max_cards=<N or the limit that lint resolves>`; the board directory is an absolute path.
+
+   Task class (new project only, before step 7). Run `"${CLAUDE_PLUGIN_ROOT}/bin/harness-direction" applicable --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR"`. The intake goes on only on the answer `yes`. `no` means no task class, and a `--class` given on a project without a direction is reported as not applied. Any other result, a `DEFERRED (` line included, is printed and stops the command (tell the owner, or park it when unattended). After `yes`, determine, show and record the class by the section `## Task class` of `commands/task.md`, before the scoper of step 7. With a brief file the proposal reads `$TASK_DIR/project.md`, never the source file. A resumed project reads the recorded class.
+
 7. Run the scoper as the LAST step of stage prepare, after `prepare.isolation`: spawn `harness:fl-scoper` (`task_dir`, `brief_path`, `project_root`, `iteration`, `answers_path` when present). It writes `research/00-scope.md` and returns the depth tier, the reasoning level, the topic list and its first questions; keep those questions for the sweep. Record `harness-state step "$TASK_DIR" init.scope done --reason scoped --stage prepare`, run the prepare audit and fix findings.
 
 ## Resume
@@ -73,6 +76,8 @@ Research web lint: `"${CLAUDE_PLUGIN_ROOT}/bin/harness-verify" research-lint "$T
 
 Follow "Stage research", full branch, of `commands/task.md`: the `research.topic.*` steps (agent `harness:fl-topic`) from `harness-ladder steps --stage research --profile project ...`, spawned in parallel up to `max_parallel`, the merged questions through the question protocol of stage `sweep` (step `research.qa`), a host reported as blocked in `research/needs-delta.md`, the research web lint again to a clean result as the last action before the critic gate, then step `research.critic` through the critic gate with `STAGE=research`.
 
+A recorded class applies to these topic steps by the section `## Task class` of `commands/task.md`, with `--profile project`.
+
 Run the steps `research.direction` and `research.direction.critic` after `research.critic`, as their ladder rows say; neither is one of the parallel topic spawns.
 
 Order and skippability of both steps come from `harness-ladder steps` and `harness-ladder skip-check`, and the tree of both is the project root `<HARNESS_ROOT>`.
@@ -89,6 +94,8 @@ Record each step, run the research audit, write `handoff/research.md`, then set 
 ## Stage spec
 
 Before it: `harness-preflight --stage spec --task "<PROJECT_ID>" --plugin-root "${CLAUDE_PLUGIN_ROOT}"`, then `phases.flow_spec.status=in_progress --stage spec`. Read only `handoff/research.md`, the artefacts it names, `research/answers.md` and `task.md`.
+
+A recorded class applies to these spec steps by the same section, with `--profile project`.
 
 Follow "Stage spec" of `commands/task.md` for the profile `project`: `harness:fl-spec` once per step `spec.<name>` that is on (`spec.requirements`, `spec.testing` and `spec.architecture` are never skipped), `spec.lint-rules`, the assembly of `research/spec.md` in the ten-section layout, and `features.json` with one object per requirement. The profile has no `spec.agile` and no plan work, so the close differs from `commands/task.md`:
 
