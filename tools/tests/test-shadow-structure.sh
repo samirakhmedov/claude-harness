@@ -73,6 +73,7 @@ if grep -nE 'env[^|;&]*h_timeout' "$S" >/dev/null; then t_assert_eq clean found 
 # the driver and the direct claude call run without the caller's ambient WORKTREE and TASK_DIR
 t_assert_eq 2 "$(grep -cE 'env -u WORKTREE -u TASK_DIR HARNESS_HOME=.*HARNESS_RUN_STAGE_TIMEOUT_S' "$S" || true)" "the driver (live run and resume) is started with WORKTREE and TASK_DIR removed"
 has "resume mode flag" '--live-resume)' "$S"
+has "the doctor check does not depend on the host disk" 'rn px HARNESS_FAKE_FREE_BYTES=100000000000 harness-doctor check' "$S"
 has "resume stages" '--stages build,release' "$S"
 has "resume marker" 'LIVE-RESUME-USED' "$S"
 has "resume labels" 'driver-run-light-resume-build' "$S"
