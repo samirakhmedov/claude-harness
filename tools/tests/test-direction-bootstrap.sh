@@ -384,4 +384,68 @@ reports 'withheld .tasks/edge/research/answers.md:1' "case 11 shortened secret: 
 absent "case 11 shortened secret: part of the value" "${secret:0:10}"
 absent "case 11 shortened secret: the path in the answer" 'lib/secrets'
 
+# case 12: a census value with a secret is left out, and the clean values of its field are kept
+# plant_secret_dir: a new project without past tasks whose index holds a top-level directory named like a secret, which
+# is set in secret.
+plant_secret_dir() {
+  local blob
+  setup_project notasks
+  secret="$(kit_secret)"
+  blob="$(printf 'CANARY-BLOB\n' | git -C "$KIT_REPO" hash-object -w --stdin)"
+  git -C "$KIT_REPO" update-index --add --cacheinfo "100644,$blob,$secret/tool.txt"
+}
+plant_secret_dir
+boot
+t_assert_eq 0 "$RC" "case 12: exit"
+entry_has "$pages/architecture-and-stack.md" top-level-directories '- value: ["src", "tests", "web"]' \
+  "case 12: the clean values are kept"
+reports 'withheld census top_level_dirs' "case 12: the withheld field is named"
+absent "case 12: the directory named like a secret" "$secret"
+
+# case 13: --project-dir reaches page write, so the pages land in the configured pages directory
+# boot_configured: a bootstrap of a new project without past tasks whose flow-config.json names design/pages. Sets
+# pages to that directory.
+boot_configured() {
+  local proj
+  setup_project notasks
+  proj="$(t_tmpdir)"
+  printf '{"pages_dir": "design/pages"}\n' >"$proj/flow-config.json"
+  mkdir -p "$KIT_REPO/design/pages"
+  pages="$KIT_REPO/design/pages"
+  capture "$BASH" "$entry" bootstrap --tree "$KIT_REPO" --project-dir "$proj"
+}
+boot_configured
+t_assert_eq 0 "$RC" "case 13: exit"
+t_assert_eq "architecture-and-stack build-release-and-operations quality-and-testing " "$(page_names)" \
+  "case 13: the pages of the configured directory"
+t_assert_exit 1 test -e "$KIT_REPO/docs/direction"
+reports 'written design/pages/architecture-and-stack.md' "case 13: the configured directory is reported"
+
+# Mutant controls of cases 12 and 13: each runs a scratch copy of the plugin with one line of the module changed.
+mdir="$(t_tmpdir)"
+cp -R "$root/plugins/harness" "$mdir/harness"
+lib="$root/plugins/harness/lib/direction-bootstrap.sh"
+entry="$mdir/harness/bin/harness-direction"
+
+# control 12: without the filter of single values the whole entry is withheld
+sed 's/kept = \[member for member in members if not withheld(entry(\[member]))]/kept = list(members)/' "$lib" \
+  >"$mdir/harness/lib/direction-bootstrap.sh"
+t_assert_exit 1 cmp -s "$lib" "$mdir/harness/lib/direction-bootstrap.sh"
+plant_secret_dir
+boot
+t_assert_eq 0 "$RC" "control 12: exit"
+t_assert_eq 1 "$(count_line "$pages/architecture-and-stack.md" 'approval: draft')" "control 12: the page is written"
+t_assert_eq 0 "$(count_line "$pages/architecture-and-stack.md" '### top-level-directories')" \
+  "control 12: the mutant drops the entry"
+
+# control 13: without --project-dir the pages land in the default directory
+# shellcheck disable=SC2016
+sed 's/extra=(--project-dir "\$project")/extra=()/' "$lib" >"$mdir/harness/lib/direction-bootstrap.sh"
+t_assert_exit 1 cmp -s "$lib" "$mdir/harness/lib/direction-bootstrap.sh"
+boot_configured
+t_assert_eq 0 "$RC" "control 13: exit"
+t_assert_eq "" "$(page_names)" "control 13: the configured directory holds no page"
+t_assert_exit 0 test -d "$KIT_REPO/docs/direction"
+entry="$root/plugins/harness/bin/harness-direction"
+
 t_summary

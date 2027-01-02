@@ -75,6 +75,7 @@ Core plugin `harness`:
 | `/harness:doctor` | Read-only: print the capability file as JSON. |
 | `/harness:task "<brief>"` | Prepare, research, spec, plan and critique a task. Profiles `light` (default) and `full`; `--profile light\|full`, `--mode full\|lean`, `--skip ids`, `--unattended`, `--critic-cap N`, `--in-place`, `--task ID` to resume. |
 | `/harness:project "<brief>"` | Turn one large brief into a prepared board: research, spec, a critiqued card graph, owner questions, access sweep and a readiness check; after your approval it creates the board and prints the launch line. Flags `--project ID` (resume), `--lane-prefix P`, `--max-cards N`. It prepares a board and never starts the run. |
+| `/harness:direction <bootstrap\|check\|report> [--project ID]` | Owner command for the project direction: `bootstrap` drafts pages and runs one approval sweep, `check` compares the whole tree with the approved pages, `report` prints the report text. It commits nothing. |
 | `/harness:build <TASK_ID>` | Run the approved plan wave by wave through executors, with pre-verify, optional device test, verifiers and owner checks. Resumable (`--from-wave N`). |
 | `/harness:release <TASK_ID>` | End-to-end checks, acceptance testing, retrospective and the closing sequence. This is the only place a task becomes done. |
 | `/harness:run <TASK_ID>` | Start the unattended driver: one fresh `claude` process per stage, with status files, a spending cap (`--max-usd N`), park and auth handling. A dry run is always shown first. |
@@ -158,6 +159,12 @@ Owner steps for the first real pass: run `harness-retro` from the main working t
 Every subcommand except `applicable` needs python3 3.11 or later: an older one exits 2, and an absent one prints a DEFERRED line and exits 1. Exit codes are 0 for clean, 1 for findings or refusal, and 2 for usage or missing input.
 
 The usage text lists further subcommands that are not built yet; they exit 1.
+
+- `/harness:direction bootstrap` drafts pages from the history of the project and asks you to approve each draft page, change it or mark it as not applying.
+- `/harness:direction check` compares the whole tree with the approved pages and fixes nothing.
+- `/harness:direction report` prints the report text of `harness-direction report`.
+
+`--project ID` selects that project's pages directory and answers, and the command commits nothing.
 
 ## Testing plugin: pool and drivers
 
