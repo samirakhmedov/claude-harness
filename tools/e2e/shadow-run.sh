@@ -469,7 +469,8 @@ chk_core_alone() {
   c_eq "doctor write without the testing plugin" 0 "$RC"
   rn px harness-doctor --json
   c_eq "drivers map without the testing plugin" "{}" "$(printf '%s' "$OUT" | jq -c '.drivers' 2>/dev/null || echo bad)"
-  rn px harness-doctor check
+  # the free-space hook is pinned: this check is about the missing plugin, not about the host disk
+  rn px HARNESS_FAKE_FREE_BYTES=100000000000 harness-doctor check
   c_eq "doctor check without the testing plugin" 0 "$RC"
   rn px harness-preflight --stage build --plugin-root "$P" --cwd "$PROJ"
   c_eq "preflight without the testing plugin" 0 "$RC"

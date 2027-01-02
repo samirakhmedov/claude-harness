@@ -47,10 +47,11 @@ newenv() {
 }
 
 # hs <args...>: runs harness-setup in a clean harness environment with the fake HOME and PATH.
+# The free-space hook is pinned to a healthy value so no case depends on the host disk.
 hs() {
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u HARNESS_FAKE_UNAME_S -u HARNESS_MIN_CLAUDE -u ASSUME_YES \
-    HOME="$H" PATH="$fakebin:$PATH" "$BASH_BIN" "$SETUP" "$@"
+    HOME="$H" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 "$BASH_BIN" "$SETUP" "$@"
 }
 # hsx VAR=val ... -- <args...>: the same with extra environment assignments.
 hsx() {
@@ -62,7 +63,7 @@ hsx() {
   shift
   env -u IS_SANDBOX -u SANDBOX_NAME -u HARNESS_HOME -u HARNESS_PROFILE -u CLAUDE_PLUGIN_DATA \
     -u HARNESS_DRIVER_DIRS -u HARNESS_FAKE_NOW -u ASSUME_YES \
-    HOME="$H" PATH="$fakebin:$PATH" "${envs[@]}" "$BASH_BIN" "$SETUP" "$@"
+    HOME="$H" PATH="$fakebin:$PATH" HARNESS_FAKE_FREE_BYTES=100000000000 "${envs[@]}" "$BASH_BIN" "$SETUP" "$@"
 }
 
 # ---- usage errors
