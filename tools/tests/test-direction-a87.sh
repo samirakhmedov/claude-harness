@@ -2,8 +2,9 @@
 # Acceptance test of A87: worktree tasks with planted structure changes go through build.direction-check,
 # release.direction-promote, the close line and the merge, with the command lines read from the command files. Each
 # condition has assertions and a control (a removed plant, or one guard switched off in a copy of the plugin).
+# The new-module and second-language plants are checked untracked, then staged: the direction check counts untracked
+# files that git does not ignore, while a tracked file removed from disk counts until the removal is staged.
 # Not proven:
-#   - the new-module and second-language plants are staged first, because the census reads indexed paths only;
 #   - the build.direction-check record is tied to a check result only by the text of build.md;
 #   - no model call and no card loop run.
 # It writes only in scratch and needs no network.
@@ -185,7 +186,7 @@ unplant() {
   done < <(find "$dir" -type f)
 }
 
-# stage: C3 and C4 only. The census reads indexed paths, so a planted or removed file counts only once staged.
+# stage: C3 and C4 only. A tracked plant removed from disk still counts until the removal is staged.
 stage() {
   if [ "$STAGED" = yes ]; then git -C "$WT" add -A -- .; fi
 }
@@ -354,6 +355,11 @@ for cid in C1 C2 C3 C4; do
   every=("${!ENTRY[@]}")
 
   plant "$PLANT"
+  if [ "$STAGED" = yes ]; then
+    line "$BUILD_CHECK"
+    t_assert_eq 1 "$RC" "$cid untracked: build check exit [$ERR]"
+    t_assert_eq "$(expected blocked ask)" "$FOUND" "$cid untracked: build check lines"
+  fi
   stage
   line "$BUILD_CHECK"
   t_assert_eq 1 "$RC" "$cid blocked: build check exit [$ERR]"
