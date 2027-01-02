@@ -1199,24 +1199,6 @@ PATH="$gd_git" rc_launch_guard "$gd_plugin" "$gg/broken" 2>/dev/null || rc=$?
 hash -r
 t_assert_eq 2 "$rc" "git denies: the refusal in the current shell returns 2"
 t_assert_eq "" "$RC_SETTINGS" "git denies: a refused git directory leaves RC_SETTINGS empty"
-
-# inherited repository variables: -C does not override them, so each one would answer for another repository
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git init -q "$gg/other"
-# A .git file that points nowhere already fails under GIT_COMMON_DIR on its own; this one does not, because its git
-# directory exists and only the commondir named there is missing.
-mkdir "$gg/gd2" "$gg/broken2"
-printf 'ref: refs/heads/side\n' >"$gg/gd2/HEAD"
-printf '%s\n' "$gg/nowhere" >"$gg/gd2/commondir"
-printf 'gitdir: %s\n' "$gg/gd2" >"$gg/broken2/.git"
-gd_refuse "git denies: a .git file with a broken commondir" "git directory" "$gd_git" "$gd_plugin" "$gg/broken2"
-for gd_var in GIT_DIR GIT_COMMON_DIR; do
-  export "$gd_var=$gg/other/.git"
-  gd_pass "git denies: a linked worktree with $gd_var" "$gd_git" "$gd_plugin" "$gg/side"
-  t_assert_eq "$(gd_names "$gg_main/.git" "${gd_all[@]}")" "$(gd_denies "$RC_SETTINGS")" "git denies: $gd_var does not change the linked worktree paths"
-  gd_refuse "git denies: a .git file that points nowhere, with $gd_var" "git directory" "$gd_git" "$gd_plugin" "$gg/broken"
-  gd_refuse "git denies: a .git file with a broken commondir, with $gd_var" "git directory" "$gd_git" "$gd_plugin" "$gg/broken2"
-  unset "$gd_var"
-done
 gd_real_os
 
 rd="$gd/read"

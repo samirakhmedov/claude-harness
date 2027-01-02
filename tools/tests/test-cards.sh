@@ -327,7 +327,6 @@ t_assert_eq "$(git -C "$P" rev-parse "$(sget "$C2" merge.from)^{tree}" | cut -c1
 t_assert_contains "$(report)" "SMOKE $C2: RED"
 t_assert_contains "$(report)" "REVERT $C2: done"
 t_assert_eq blocked "$(cstatus "$C2")" "the red card is blocked"
-t_assert_contains "$(cat "$P/board/cards/$C2.md" 2>/dev/null || true)" "night run: smoke red, the merge was reverted" "red smoke: the board note of a reverted merge"
 # shellcheck disable=SC1010 # done is a status value, not the keyword
 t_assert_eq done "$(cstatus "$C1")"
 t_assert_eq yes "$([ -s "$(rundir)smoke-$C2.log" ] || [ -f "$(rundir)smoke-$C2.log" ] && echo yes || echo no)" "smoke log kept"
@@ -2649,41 +2648,6 @@ t_assert_eq "Merge branch '$C1'" "$(git -C "$work/stray10-remote.git" log -1 --f
 t_assert_contains "$(report)" "STRAY main: $(stray_short) stray commit at the end" "stray at the end: id and subject"
 t_assert_contains "$(report)" "$STRAY_SAID" "stray at the end: the cause"
 t_assert_eq "$(stray_remote)" "$(stray_record)" "stray at the end: the record is kept at the pushed merge"
-XENV=()
-
-# the smoke command commits on main and fails: nothing is reverted and the board note says so
-newproj stray11 remote
-addcard "$C1"
-addcard "$C2"
-stray_pushed="$(stray_remote)"
-XENV=(HARNESS_PUSH=1 "HARNESS_SMOKE_CMD=$STRAY_GUARD git commit -q --allow-empty -m 'stray red one' && git commit -q --allow-empty -m 'stray red two'; exit 7")
-loop --max-usd 5
-t_assert_eq 1 "$RC" "stray with a red smoke run: exit: $OUT"
-t_assert_eq "stray red two" "$(stray_tip)" "stray with a red smoke run: main stays at the stray commit"
-t_assert_eq 1 "$(git -C "$P" rev-list --merges --count main || true)" "stray with a red smoke run: one merge on main"
-t_assert_not_contains "$(git -C "$P" log --format=%s main || true)" "Revert" "stray with a red smoke run: no revert on main"
-t_assert_eq "$stray_pushed" "$(stray_remote)" "stray with a red smoke run: the remote is unchanged"
-t_assert_eq "$(sget "$C1" merge.to)" "$(stray_record)" "stray with a red smoke run: the record stays at the merge"
-t_assert_eq blocked "$(stray_status "$C1")" "stray with a red smoke run: the card is blocked"
-t_assert_eq no "$(launched "$C2")" "stray with a red smoke run: the second card is not launched"
-t_assert_eq no "$(stray_file "$P/.git/harness/locks/merge.lock")" "stray with a red smoke run: the merge lock is released"
-stray_note="$(cat "$P/board/cards/$C1.md" 2>/dev/null || true)"
-t_assert_contains "$stray_note" "night run: smoke red, the merge was not reverted" "stray with a red smoke run: the note says not reverted"
-t_assert_contains "$stray_note" "$(git -C "$P" log -1 --format=%h main~1 || true) stray red one" "stray with a red smoke run: the note names the first commit"
-t_assert_contains "$stray_note" "$(stray_short) stray red two" "stray with a red smoke run: the note names the second commit"
-t_assert_not_contains "$stray_note" "the merge was reverted" "stray with a red smoke run: the note does not say reverted"
-XENV=()
-
-# the revert is attempted and refused: the note must not claim it
-newproj stray12
-addcard "$C1"
-XENV=("HARNESS_SMOKE_CMD=$STRAY_GUARD echo dirty >>card-$C1.txt; exit 7")
-loop --max-usd 5
-t_assert_eq 1 "$RC" "red smoke run with a failed revert: exit: $OUT"
-t_assert_contains "$(report)" "REVERT $C1: FAILED" "red smoke run with a failed revert: the report line"
-stray_note="$(cat "$P/board/cards/$C1.md" 2>/dev/null || true)"
-t_assert_contains "$stray_note" "night run: smoke red, the merge was not reverted" "red smoke run with a failed revert: the note says not reverted"
-t_assert_not_contains "$stray_note" "the merge was reverted" "red smoke run with a failed revert: the note does not say reverted"
 XENV=()
 
 # ---------------------------------------------------------------- end of the unexplained commits

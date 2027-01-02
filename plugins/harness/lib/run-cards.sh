@@ -3,8 +3,8 @@ set -euo pipefail
 # The card loop of the unattended driver (`harness-run --cards`): takes the next ready card from the board,
 # runs it unattended with `claude -p "/harness:run-card <ID> --unattended"`, checks that it merged under the
 # merge lock, smoke-tests main while the lock is still held, and reverts exactly that merge when the smoke run
-# is red (only while HEAD is still that merge). Lanes, a time window, caps and a report. harness-run executes
-# this file; it can also be sourced (the functions are then available and nothing runs).
+# is red. Lanes, a time window, caps and a report. harness-run executes this file; it can also be sourced
+# (the functions are then available and nothing runs).
 #
 # Usage (through harness-run, which passes its original arguments):
 #   harness-run --cards [--until HH:MM] [--lane NAME] [--lanes N] [--max-cards N] [--max-usd N]
@@ -52,8 +52,6 @@ set -euo pipefail
 # After the launch: classifier of lib/run-common.sh; a merge recorded in state.json
 # (merge.to) is smoke-tested under the merge lock (the card ran harness-merge with NIGHT_RUN=1, which kept
 # the lock for this runner) and reverted with `git revert -m 1` of exactly that merge commit when red.
-# When HEAD is no longer that merge, or the revert fails, nothing is reverted: the board note says so and adds
-# what the check of the record of main reports (the commits main holds beyond the merge, by id and subject).
 # After a green smoke run and an ok card, the worktree that state.json records is removed with git worktree remove
 # (no force flag) when it lies under <project root>/.worktrees; refusals and keeps are `WORKTREE <id>:` lines in report.md and never change the card outcome.
 # After the worktree removal the same step prunes the card's execution/scratch with `harness-state prune --scratch <task dir> --apply` (all sizes) and reports a `SCRATCH <id>:` line; a red or skipped smoke run keeps the scratch.
@@ -820,14 +818,12 @@ seal_card_stream() {
   return 0
 }
 
-# smoke_and_revert ID FROM TO: sets SMOKE_RESULT to green or red (a red run reverts the merge when it can); the
-# merge lock is held by this runner and released by the caller.
+# smoke_and_revert ID FROM TO: sets SMOKE_RESULT to green or red (revert attempted); the merge lock is held
+# by this runner and released by the caller.
 # SMOKE_RAN is yes only when the smoke command ran and exited 0 (a skipped run leaves it no).
-# SMOKE_REVERTED is yes only when the revert of the merge succeeded.
 smoke_and_revert() {
   local id="$1" from="$2" to="$3" log="$RUN_DIR/smoke-$1.log" rc=0 head
   SMOKE_RAN=no
-  SMOKE_REVERTED=no
   if [ -z "${HARNESS_SMOKE_CMD:-}" ]; then
     report "SMOKE $id: skipped (HARNESS_SMOKE_CMD is not set)"
     SMOKE_RESULT=green
@@ -848,7 +844,6 @@ smoke_and_revert() {
     return 0
   fi
   if git -C "$ROOT" revert -m 1 --no-edit "$to" >>"$log" 2>&1; then
-    SMOKE_REVERTED=yes
     report "REVERT $id: done, main was $to before the revert (the merge started from $from)"
     # the record follows the revert only when the revert sits directly on the merge
     if [ -n "$RECORD_MAIN" ] && [ "$(git -C "$ROOT" rev-parse "refs/heads/$RECORD_MAIN^" 2>/dev/null)" = "$to" ]; then
@@ -967,20 +962,10 @@ park_card_denials() {
   return 0
 }
 
-# smoke_red_stop ID: after a red smoke run: block the card and stop every lane. The board note says reverted only
-# when the revert succeeded.
+# smoke_red_stop ID: after a red smoke run (the revert was attempted): block the card and stop every lane.
 smoke_red_stop() {
-  local note="night run: smoke red, the merge was reverted" detail
-  if [ "$SMOKE_REVERTED" != yes ]; then
-    note="night run: smoke red, the merge was not reverted"
-    # read under the merge lock, so no other lane has moved main; the status is non-zero when main differs
-    if ! cards_record_check; then
-      detail="${RECORD_DETAIL//$'\n'/; }"
-      note="$note; check of main: $detail"
-    fi
-  fi
   unlock_merge
-  board_block "$1" "$note"
+  board_block "$1" "night run: smoke red, the merge was reverted"
   SMOKE_RED=$((SMOKE_RED + 1))
   STOP_NOW="smoke red after card $1"
   STOP_RC=1

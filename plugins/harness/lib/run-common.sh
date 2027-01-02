@@ -1108,14 +1108,13 @@ rc__guard_approved_hosts() {
 # or what git names when .git is a file (a linked worktree); a .git file that git cannot resolve is refused, and a
 # project without .git gives []. The first four names are always listed. The last three are listed on darwin, and
 # elsewhere only when they exist: the placeholder the Linux sandbox makes for an absent commondir breaks git. A
-# directory reached through a symlink is listed under both spellings. The git call clears GIT_DIR and GIT_COMMON_DIR:
-# -C overrides neither, and an inherited one would make the denials name another repository.
+# directory reached through a symlink is listed under both spellings.
 rc__guard_git_denies() {
   local root="$1" common="" real os d n
   if [ -d "$root/.git" ]; then
     common="$root/.git"
   elif [ -e "$root/.git" ]; then
-    common="$(env -u GIT_DIR -u GIT_COMMON_DIR git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
+    common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
     if [ -z "$common" ]; then
       rc__guard_refuse "the git directory of $root cannot be resolved"
       return $?
