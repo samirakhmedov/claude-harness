@@ -4,12 +4,14 @@
 #
 # Usage: harness-direction census --tree DIR
 #   Prints one JSON object with the keys languages, top_level_dirs, dependencies, frameworks, modules,
-#   build_plugins, build_settings, platform_targets, tests and ci. The git index gives the file list; the
-#   tracked manifests are read from the working tree, with no build tool and no network access.
+#   build_plugins, build_settings, platform_targets, tests and ci. census lists the git index; only check adds the
+#   untracked files that git does not ignore, through direction_census_run. The listed manifests are read from the
+#   working tree, with no build tool and no network access.
 # Exit codes: 0 clean; 1 a manifest is unreadable (the whole JSON is still printed, one line per manifest on
 #   stderr) or git is absent (a DEFERRED line on stdout); 2 usage or not a git checkout.
 # Contract: the caller provides direction_bad_usage, h_have and HARNESS_DIRECTION_SELF_ROOT.
-#   direction_census_files_py prints the shared definitions; sourcing only defines the two functions.
+#   direction_census_files_py prints the shared definitions, with both listings (tracked_paths and scan_files);
+#   sourcing only defines the three functions.
 
 # Prints the file list, extension map and glob definitions shared with the check module.
 # Place the text after retro_common_py (which retro_py adds) and before the caller's program.
@@ -98,6 +100,31 @@ def tracked_paths(tree):
     return seen
 
 
+def scan_files(tree):
+    """The sorted regular files of the tree: tracked, or untracked and not ignored; secret paths dropped."""
+    paths = set(tracked_paths(tree))
+    shown = census_git(tree, "rev-parse", "--show-prefix")
+    others = census_git(tree, "ls-files", "-z", "--others", "--exclude-standard")
+    if shown.returncode != 0 or others.returncode != 0:
+        refuse("harness-direction: census: cannot list files: ", tree)
+    prefix = shown.stdout.decode("utf-8", errors="replace").removesuffix("\n")
+    for path in others.stdout.decode("utf-8", errors="replace").split("\0"):
+        if path and not secret_path(prefix + path):
+            paths.add(path)
+    root = os.path.realpath(tree)
+    kept = []
+    for path in sorted(paths):
+        full = os.path.join(tree, path)
+        try:
+            mode = os.lstat(full).st_mode
+        except OSError:
+            continue
+        # A link on the way, also a linked directory, would lead the read away from the listed path.
+        if stat.S_ISREG(mode) and os.path.realpath(full) == os.path.join(root, path):
+            kept.append(path)
+    return kept
+
+
 def extension(path):
     return posixpath.splitext(path)[1][1:]
 
@@ -130,6 +157,13 @@ direction_census() {
     printf '\n'
     return 1
   fi
+  direction_census_run "$3"
+}
+
+# direction_census_run <tree> [untracked]: prints the census of the tree. The caller has checked the arguments and
+# git. With the second argument the untracked files that git does not ignore are counted too: the new files of a
+# task stay untracked until they are staged, and check has to see them. census itself stays on the git index.
+direction_census_run() {
   # shellcheck source=/dev/null
   . "$HARNESS_DIRECTION_SELF_ROOT/lib/retro-common.sh"
   local py=""
@@ -2583,12 +2617,16 @@ def census(tree, paths):
     return doc, unreadable
 
 
-doc, failed = census(sys.argv[1], tracked_paths(sys.argv[1]))
+tree = sys.argv[1]
+paths = tracked_paths(tree)
+if sys.argv[2:]:
+    paths |= set(scan_files(tree))
+doc, failed = census(tree, paths)
 sys.stdout.write(json.dumps(doc, indent=2) + "\n")
 sys.stdout.flush()
 for path in failed:
     sys.stderr.write("harness-direction: census: unreadable manifest: %s\n" % clean(path))
 sys.exit(1 if failed else 0)
 PYEOF
-  retro_py "$(direction_census_files_py)"$'\n'"$py" "$3"
+  retro_py "$(direction_census_files_py)"$'\n'"$py" "$@"
 }
