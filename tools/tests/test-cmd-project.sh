@@ -386,4 +386,84 @@ t_assert_exit 1 readiness_ok "$pd/swapped-pass.md"
 { cat "$F"; printf '%s\n' 'A `LINT` line means exit 1: return to the stage `decompose`.'; } >"$pd/old-return.md"
 t_assert_exit 1 readiness_ok "$pd/old-return.md"
 
+# ---- class intake of a new project: the flag, the determination before the scoper, the use in research and spec
+hint_pin='[--class fix|change|feature]'
+# shellcheck disable=SC2016 # literal sentences with backticks
+class_intake_pins=(
+  'A `--class` value other than `fix`, `change` or `feature` stops the command before anything is written.'
+  'Task class (new project only, before step 7).'
+  'harness-direction" applicable --tree "<HARNESS_ROOT>" --project-dir "$TASK_DIR"`'
+  'The intake goes on only on the answer `yes`.'
+  'determine, show and record the class by the section `## Task class` of `commands/task.md`'
+  'With a brief file the proposal reads `$TASK_DIR/project.md`, never the source file.'
+  'A resumed project reads the recorded class.'
+)
+# shellcheck disable=SC2016 # literal sentence with backticks
+research_class_pin='A recorded class applies to these topic steps by the section `## Task class` of `commands/task.md`, with `--profile project`.'
+# shellcheck disable=SC2016 # literal sentence with backticks
+spec_class_pin='A recorded class applies to these spec steps by the same section, with `--profile project`.'
+scoper_step='Run the scoper as the LAST step of stage prepare'
+# the step ids that a class names are read from the ladder, never listed here
+class_ids="$(for n in fix change feature; do
+  "$P/bin/harness-ladder" class "$n" | jq -r '(.research | keys[]), .spec[], .drop[]' || exit 1
+done | sort -u)"
+
+# project_class_ok <file>: succeeds only when every pin stands in its section, the intake names no step id of a
+# class and makes no context call, and the applicable call comes before the scoper step.
+# shellcheck disable=SC2329 # invoked through t_assert_exit
+project_class_ok() {
+  local f="$1" hint intake research spec p id a s
+  [ -n "$class_ids" ] || return 1
+  hint="$(grep '^argument-hint:' "$f" || true)"
+  case "$hint" in
+    *"$hint_pin"*) ;;
+    *) return 1 ;;
+  esac
+  intake="$(awk '/^## / { on = ($0 == "## Intake (Step 0b)") } on' "$f")"
+  research="$(awk '/^## / { on = ($0 == "## Stage research") } on' "$f")"
+  spec="$(awk '/^## / { on = ($0 == "## Stage spec") } on' "$f")"
+  for p in "${class_intake_pins[@]}"; do
+    case "$intake" in
+      *"$p"*) ;;
+      *) return 1 ;;
+    esac
+  done
+  for id in $class_ids; do
+    case "$intake" in
+      *"$id"*) return 1 ;;
+    esac
+  done
+  case "$research" in
+    *"$research_class_pin"*) ;;
+    *) return 1 ;;
+  esac
+  case "$spec" in
+    *"$spec_class_pin"*) ;;
+    *) return 1 ;;
+  esac
+  case "$intake" in
+    *'harness-direction" context'*) return 1 ;;
+  esac
+  if grep -qF -- '## Direction context' "$f"; then return 1; fi
+  a="$(printf '%s\n' "$intake" | grep -nF -- "${class_intake_pins[2]}" | head -n 1 | cut -d: -f1 || true)"
+  s="$(printf '%s\n' "$intake" | grep -nF -- "$scoper_step" | head -n 1 | cut -d: -f1 || true)"
+  if [ -z "$a" ] || [ -z "$s" ] || [ "$a" -ge "$s" ]; then return 1; fi
+  return 0
+}
+
+t_assert_exit 0 project_class_ok "$F"
+i=0
+for p in "$hint_pin" "${class_intake_pins[@]}" "$research_class_pin" "$spec_class_pin"; do
+  i=$((i + 1))
+  t_assert_eq 1 "$(grep -cF -- "$p" "$F")" "class intake pin is on exactly one line: $p"
+  grep -vF -e "$p" "$F" >"$pd/cut-class-$i.md" || true
+  t_assert_exit 1 project_class_ok "$pd/cut-class-$i.md"
+done
+
+# Planted copies: the applicable call moved behind the scoper step, and a context call inside the intake.
+awk -v a="${class_intake_pins[2]}" -v b="$scoper_step" 'index($0, a) { held = $0; next } { print } index($0, b) { print held }' "$F" >"$pd/late-intake.md"
+t_assert_exit 1 project_class_ok "$pd/late-intake.md"
+awk '{ print } $0 == "## Intake (Step 0b)" { print "harness-direction\" context" }' "$F" >"$pd/with-context.md"
+t_assert_exit 1 project_class_ok "$pd/with-context.md"
+
 t_summary
