@@ -23,8 +23,8 @@
 #   2. Base: direction_has_commit, direction_base_revision and direction_base_approved give the revision that the
 #      branch started from and the pages that were approved there. No checkout, commit, main branch or common
 #      ancestor means no base.
-#   3. Aspect data through direction_aspects_load; the census through direction_census, only when the tree holds an
-#      approved page.
+#   3. Aspect data through direction_aspects_load; the census through direction_census_run, over the tracked files
+#      and the untracked ones that git does not ignore, only when the tree holds an approved page.
 #   4. page_lint on every page directly in the pages directory, with the base copy as the previous page.
 #   5. A page that was approved at the base and is not approved in the tree is a removal.
 #   6. Structure diff of dependencies, modules, top_level_dirs, languages, build_plugins and platform_targets against
@@ -45,7 +45,7 @@
 #   9. Native scan, only when an approved page declares a layer: the layers entries of each aspect are merged by
 #      layer name, and the imports of the files inside a layer are read as text. An import is a finding when some
 #      layer of the importing file is not a layer of the imported file and may import none of its layers. The files
-#      are the tracked ones and the untracked ones that git does not ignore. Nothing of the tree is built or run.
+#      are those of scan_files: tracked, or untracked and not ignored by git. Nothing of the tree is built or run.
 #      The languages that a rule tool decides for an aspect are left out of its scan.
 #  10. Documentation lint, only when documentation.md is approved, parses and has a non-empty governs list, with or
 #      without a rules entry. Documents are the listed files outside the pages directory that a governs glob matches,
@@ -132,9 +132,9 @@
 # import() inside ${...} of a template string, importlib, and a require or import( written right after a spread. A
 # JavaScript regex literal that holds a comment mark or a backtick can hide what follows, and so can /* in JSX text
 # and a quote nested in a Kotlin string template; a regex literal that holds a quote can hide a require on the rest
-# of its line. Workspace names come from tracked manifests only and pnpm-workspace.yaml is not read, so a bare
-# import between packages that only that file declares is not seen. A tracked file whose name is not UTF-8 is not
-# read.
+# of its line. Workspace names come from the manifests that the census of check reads (tracked, or untracked and not
+# ignored by git) and pnpm-workspace.yaml is not read, so a bare import between packages that only that file declares
+# is not seen. A tracked file whose name is not UTF-8 is not read.
 #
 # Documentation lint: no CommonMark conformance is claimed. Indented code blocks are read as text. It does not check:
 # a code span or link over several lines, HTML href and src, a bare file name without /, and a named path whose first
@@ -165,9 +165,10 @@
 # HARNESS_FAKE_NOW is read by h_epoch_now and fixes the date of the findings record.
 # Contract: lib/portable.sh is sourced first; the caller provides HARNESS_DIRECTION_SELF_ROOT, h_have and the lookup
 # functions of bin/harness-direction. Python runs through retro_py and reads base pages with git_run, both from
-# lib/retro-common.sh; the file list, the extension map and the glob matcher are the text of
-# direction_census_files_py in lib/direction-census.sh. The row file is parsed and judged by direction_page_rows_py
-# of lib/direction-page.sh and an owner answer is proved by direction_context_py of lib/direction-context.sh.
+# lib/retro-common.sh; both file listings (tracked_paths and scan_files), the extension map and the glob matcher are
+# the text of direction_census_files_py in lib/direction-census.sh, and the census runs through direction_census_run
+# of that module. The row file is parsed and judged by direction_page_rows_py of lib/direction-page.sh and an owner
+# answer is proved by direction_context_py of lib/direction-context.sh.
 
 # direction_check check <args...>: see the header. A plain call, so errexit is on in this body.
 direction_check() {
@@ -267,7 +268,7 @@ direction_check() {
   if [ -n "$approved" ]; then
     h_have git || direction_tool_absent git "${orig[@]}"
     rc=0
-    census="$(direction_census census --tree "$tree")" || rc=$?
+    census="$(direction_census_run "$tree" untracked)" || rc=$?
     # Status 1 with a document is an unreadable manifest; without one the census failed.
     case "$rc" in
       0 | 1) ;;
@@ -561,31 +562,6 @@ def fact_lines(census, held, aspects):
                     detail = literal % (field, "=".join(masked(part) for part in member))
                     found.append(((stem, entry["line"], kind, member), check_line(ident, stem, level, detail)))
     return [text for _, text in sorted(found)], skipped
-
-
-def scan_files(tree):
-    """The sorted regular files of the tree: tracked, or untracked and not ignored; secret paths dropped."""
-    paths = set(tracked_paths(tree))
-    shown = census_git(tree, "rev-parse", "--show-prefix")
-    others = census_git(tree, "ls-files", "-z", "--others", "--exclude-standard")
-    if shown.returncode != 0 or others.returncode != 0:
-        raise PageInputError("cannot list files")
-    prefix = shown.stdout.decode("utf-8", errors="replace").removesuffix("\n")
-    for path in others.stdout.decode("utf-8", errors="replace").split("\0"):
-        if path and not secret_path(prefix + path):
-            paths.add(path)
-    root = os.path.realpath(tree)
-    kept = []
-    for path in sorted(paths):
-        full = os.path.join(tree, path)
-        try:
-            mode = os.lstat(full).st_mode
-        except OSError:
-            continue
-        # A link on the way, also a linked directory, would lead the read away from the listed path.
-        if stat.S_ISREG(mode) and os.path.realpath(full) == os.path.join(root, path):
-            kept.append(path)
-    return kept
 
 
 def read_source(tree, path):

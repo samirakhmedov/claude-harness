@@ -2,6 +2,8 @@
 # Test of `harness-direction check`: the page lint, the report of removed pages and the structure diff against a page
 # filled from the shipped architecture and stack template; the merge base and a task in place; refusals, usage and
 # unreadable input; no write and no model or network call. All work is on scratch repositories.
+# Untracked files that git does not ignore are compared, filtered paths stay out, and a control on a plugin copy leaves
+# the untracked files out.
 set -euo pipefail
 
 here="${BASH_SOURCE[0]%/*}"
@@ -55,6 +57,12 @@ put() {
   case "$1" in */*) mkdir -p "$c/${1%/*}" ;; esac
   printf '%s\n' "$2" >"$c/$1"
   git -C "$c" add -- "$1"
+}
+
+# write <path> <content>: writes a file of the case and leaves it untracked.
+write() {
+  case "$1" in */*) mkdir -p "$c/${1%/*}" ;; esac
+  printf '%s\n' "$2" >"$c/$1"
 }
 
 # web_deps <members of the dependencies object>
@@ -322,6 +330,95 @@ before="$(snapshot)"
 run_check --tree "$c"
 check_line "nothing written: the run has findings" 1 "$right_pad"$'\n'"$report"
 t_assert_eq "$before" "$(snapshot)" "nothing written"
+
+# ---- Untracked files that git does not ignore
+# check_both <label> <finding lines>: the plain and the pending run of the case both end with these findings.
+check_both() {
+  run_check --tree "$c"
+  check_line "$1" 1 "$2"$'\n'"$report"
+  mkdir -p "$c/$task"
+  run_check --tree "$c" --task-dir "$c/$task" --pending
+  check_line "$1, pending" 1 "$2"$'\n'"$report"
+}
+
+# untracked_case <label> <path> <content> <finding lines>: the same findings while the file is untracked and once added.
+untracked_case() {
+  new_case
+  write "$2" "$3"
+  check_both "$1" "$4"
+  git -C "$c" add -- "$2"
+  check_both "$1, added" "$4"
+}
+
+untracked_case "untracked new module" api/go.mod 'module api' \
+  "blocked $P#modules $A new module: api (api)"$'\n'"blocked $P#top-level-directories $A new top-level directory: api"
+untracked_case "untracked second language" packages/web/tool.py 'VALUE = 1' "$python_line"
+untracked_case "untracked new dependency" packages/web/requirements.txt 'right-pad==1.0' \
+  "blocked $P#dependencies $A new direct dependency: right-pad (packages/web/requirements.txt)"
+
+# check_filtered <label>: the last run reports nothing of the planted paths and names no secret path.
+check_filtered() {
+  check_line "$1" 0 "$report"
+  t_assert_eq "" "$ERR" "$1: stderr"
+  t_assert_not_contains "$OUT" secrets "$1: stdout names no secret path"
+  t_assert_not_contains "$ERR" secrets "$1: stderr names no secret path"
+}
+
+# Every plant alone would give a finding if it were compared.
+new_case
+printf 'ignored/\n' >>"$c/.git/info/exclude"
+write ignored/tool.py 'VALUE = 1'
+write secrets/package.json '{' # reading it would give exit 2
+write secrets/tool.py 'VALUE = 1'
+ln -s index.js "$c/packages/web/link.py"
+mkdir -p "$w/outside"
+printf 'VALUE = 1\n' >"$w/outside/tool.py"
+ln -s "$w/outside" "$c/linked.py" # symlinked directory, named like a file of a second language
+mkdir -p "$c/nested"
+git -C "$c/nested" init -q # nested repository
+printf 'VALUE = 1\n' >"$c/nested/tool.py"
+run_check --tree "$c"
+check_filtered "untracked, filtered"
+mkdir -p "$c/$task"
+run_check --tree "$c" --task-dir "$c/$task" --pending
+check_filtered "untracked, filtered, pending"
+
+# The census must keep the tracked file that is gone from disk; a list of existing files alone would pass here.
+new_case
+rm "$c/packages/web/package.json"
+run_check --tree "$c"
+t_assert_eq 2 "$RC" "deleted manifest, not staged: exit (stderr: $ERR)"
+t_assert_contains "$ERR" "unreadable manifest, dependencies not compared: packages/web/package.json" \
+  "deleted manifest, not staged: stderr"
+
+# plant_untracked: the files of the three untracked cases in one case directory.
+plant_untracked() {
+  write api/go.mod 'module api'
+  write packages/web/tool.py 'VALUE = 1'
+  write packages/web/requirements.txt 'right-pad==1.0'
+}
+
+new_case
+before="$("$BASH" "$entry" census --tree "$c")"
+plant_untracked
+after="$("$BASH" "$entry" census --tree "$c")"
+t_assert_contains "$before" left-pad "census unchanged: the baseline is not empty"
+t_assert_eq "$before" "$after" "census unchanged"
+
+# Control: a plugin copy whose check runs the census of the index only reports none of the untracked files.
+copy="$(t_tmpdir)/plugin"
+cp -R "$root/plugins/harness" "$copy"
+# shellcheck disable=SC2016 # the dollar name is the literal source text of the module
+sed 's/direction_census_run "\$tree" untracked/direction_census_run "$tree"/' \
+  "$root/plugins/harness/lib/direction-check.sh" >"$copy/lib/direction-check.sh"
+t_assert_exit 1 cmp -s "$root/plugins/harness/lib/direction-check.sh" "$copy/lib/direction-check.sh"
+new_case
+plant_untracked
+saved="$entry"
+entry="$copy/bin/harness-direction"
+run_check --tree "$c"
+entry="$saved"
+check_line "control: census without the untracked files" 0 "$report"
 
 # ---- No model and no network call
 for n in claude curl wget; do
