@@ -121,7 +121,8 @@ script_empty="$(section_empty_new "Script mapping")"
 [ -z "$script_empty" ] || problem "script mapping rows without a new name: $script_empty"
 
 has_name() { # has_name <list> <name>
-  printf '%s\n' "$1" | grep -qxF -- "$2"
+  # no pipe: grep -q leaves at the first match, and a writer that is cut off fails the pipeline under pipefail
+  grep -qxF -- "$2" <<<"$1"
 }
 
 if [ "$no_legacy" -eq 0 ]; then

@@ -167,6 +167,17 @@ OUT="$("${BASH:-bash}" "$CHK" --legacy-root "$work/legacy" 2>&1)" || RC=$?
 t_assert_eq 1 "$RC" "an unmapped legacy script fails"
 t_assert_contains "$OUT" "legacy script ghost-script.sh is not in the Script mapping table" "unmapped script is named"
 
+# ---- a name on the first line of a list that is longer than a pipe buffer is found
+sed -n '/^has_name() {/,/^}/p' "$CHK" >"$work/has-name.sh"
+RC=0
+# shellcheck disable=SC2016 # expanded by the inner shell
+OUT="$("${BASH:-bash}" -c 'set -euo pipefail; . "$1"; list="first-name$(printf "\nname-%s" {1..40000})"; has_name "$list" first-name' _ "$work/has-name.sh" 2>&1)" || RC=$?
+t_assert_eq 0 "$RC" "the first name of a long list is found"
+RC=0
+# shellcheck disable=SC2016 # expanded by the inner shell
+OUT="$("${BASH:-bash}" -c 'set -euo pipefail; . "$1"; list="first-name$(printf "\nname-%s" {1..40000})"; has_name "$list" absent-name' _ "$work/has-name.sh" 2>&1)" || RC=$?
+t_assert_eq 1 "$RC" "an absent name of a long list is not found"
+
 # ---- the legacy tree is required unless --no-legacy is given
 RC=0
 OUT="$("${BASH:-bash}" "$CHK" --legacy-root "$work/absent-legacy" 2>&1)" || RC=$?
