@@ -140,16 +140,20 @@ Owner steps for the first real pass: run `harness-retro` from the main working t
 
 ## Project direction: harness-direction
 
-`plugins/harness/bin/harness-direction` handles the direction pages of a project, one page per aspect (architecture, testing and so on) in `docs/direction/`, or in the directory named by the key `pages_dir` in the `flow-config.json` of the project directory; only `page write` writes pages.
+`plugins/harness/bin/harness-direction` handles the direction pages of a project, one page per aspect (architecture, testing and so on) in `docs/direction/`, or in the directory named by the key `pages_dir` in the `flow-config.json` of the project directory; `page write`, `record` and `merge-page` write pages, and `record` also writes the decision records; no other subcommand writes either. The step `release.direction-promote` runs `record`, and `harness-merge` runs `merge-page`.
 
 | Subcommand | What it does |
 |---|---|
 | `harness-direction applicable --tree DIR (--task-dir DIR \| --project-dir DIR) [--drafts \| --uncommitted \| --pages-dir]` | prints `yes` or `no`, whether the tree has a direction (an approved page, now or at the merge base); a flag instead lists draft pages, uncommitted approved pages or the pages directory; needs bash, jq and git, no python3 |
 | `harness-direction page write --tree DIR [--task-dir DIR \| --project-dir DIR] <candidate>...` | lints every candidate and writes the pages; any finding leaves every page unchanged; silent on success |
+| `harness-direction record --tree DIR --task-dir DIR` | writes the choices of a task (rows of `execution/aspect-decisions.md` and owner answers of the inbox archives) into the pages of the tree, with one decision record each below `<pages dir>/decisions/`; a choice that needs an owner answer and has none, a secret or a lint finding leaves every file unchanged and exits 1; silent on success |
+| `harness-direction merge-page <base> <main> <card>` | three-way merge of one page by entry, which `harness-merge` passes to git as the merge driver; `<main>` is replaced only on exit 0; a conflict exits 1 |
+| `harness-direction report --tree DIR [--task-dir DIR \| --project-dir DIR] [--diffs FILE]` | prints the direction block of a night report: agent decisions, waiting decision requests, rules with no check and the diffs file; writes no file and prints nothing when the tree holds no approved page |
 | `harness-direction aspects` | prints the merged core and pack aspect data as JSON |
 | `harness-direction census --tree DIR` | prints one JSON object describing the tracked files and manifests of a git checkout; runs no build tool and makes no network request |
 | `harness-direction context --tree DIR (--task-dir DIR \| --project-dir DIR) <path>...` | prints the approved pages that govern the paths (`**` selects all), without superseded entries |
 | `harness-direction cite-check --tree DIR (--task-dir DIR \| --project-dir DIR) [--open-points] <file>...` | checks the `<aspect-id>#<entry-id>` citations of plan parts and decomposition files; findings are `cite` and `open-point` lines and the exit code is 1 |
+| `harness-direction check --tree DIR [--task-dir DIR [--pending] \| --project-dir DIR]` | compares the tree with the approved pages (page lint, removed pages, structure, recorded facts, rule tools and imports, governed documents); writes no page; with `--task-dir` appends its findings to `execution/direction-findings.jsonl`; `--pending` needs `--task-dir` and lists covered findings as `pending`; a `blocked` finding exits 1; runs no project build code |
 
 Every subcommand except `applicable` needs python3 3.11 or later: an older one exits 2, and an absent one prints a DEFERRED line and exits 1. Exit codes are 0 for clean, 1 for findings or refusal, and 2 for usage or missing input.
 

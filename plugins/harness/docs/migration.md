@@ -200,3 +200,32 @@ For the owner:
 - Before E1 counts as closed: the Linux leg `bash tools/docker-leg.sh`, the two role evals `bash tools/e2e/role-evals.sh --milestone e1-research` and `bash tools/e2e/role-evals.sh --milestone e1-plan` (run by the owner with consent), and the owner sign-off `uat-1`.
 
 Rollback: E1 is one merge commit per card, so revert each of them as a "merge commit" of the shared paragraph, in this order: first the merge of the change that added this note, then the card merges newest first with `git revert -m 1`, then the single-parent commit `612126c` with `git revert`; the card merges are the output of `git log --first-parent --merges --format='%h %s' 7c654b6..c09ff0f` without `7ff6f0f`, `7fe24b0`, `959aa65` (patch releases), `161681c` (a clock-test fix) and `dade78d`, `3b82f6c`, `23a373f` (already reverted); these reverts were not tried; left behind are direction pages committed in target repositories, `research/direction/` candidates, ledger records and `## Direction context` text in task directories, and a `pages_dir` key must be deleted by hand; then run `bash tools/sync-shared.sh --check`; the shared paragraph above applies.
+
+### E2 Decision requests, visible decisions and aspect checks
+
+What changed:
+
+- `harness-direction` gains `check`, `record`, `merge-page` and `report`.
+- The executor stops on an open owner choice with `FAIL - blocked-decision <aspect-id>#<entry-id>`; the stage files an inbox question and blocks the card. Choices at the level `decide-and-report` are appended to `execution/aspect-decisions.md` (`docs/conventions.md` section 16), and the handoff template gains `## Aspect decisions`.
+- The ladder has two new steps, only for a tree with a direction, neither skippable, both in the `light` and `full` profiles: `build.direction-check` (runs `check --pending`) and `release.direction-promote` (runs `record`, then `check`).
+- The release stage now requires the verification phase to be `pass` or `pass_with_deferred`; this holds for every task, with or without a direction.
+- `harness-merge` refuses uncommitted or untracked page files, merges pages by entry and runs `check` on the rebased tree; without an approved page it prints `direction-check: not applicable (no approved page)`.
+- A card commits changed page files with its work, and the night report gains direction sections.
+- The checks of `check` are named `structure diff`, `import rules` and `document lint` in the core aspect data, and `ArchUnit, else native scan` in the android pack.
+- An archived owner answer proves a point only when the chosen option states the value the entry will hold.
+- Research drafts no longer ask about a choice that the existing code already made.
+- In every project, card sessions cannot write the git `HEAD`, refs, logs or `packed-refs` of the project. The card loop keeps the record `refs/harness/loop/<main>` and, on a commit on main that it did not merge, parks the card and stops with a `STRAY` report.
+- A card lane no longer ends early; with a smoke command and no `HARNESS_MERGE_LOCK_TIMEOUT` the loop sets the merge-lock wait itself.
+- There is one new role-eval set, `plugins/harness/evals/e2` (two executor cases).
+
+For the owner:
+
+- There is nothing to migrate or install now. E2 reaches an installed plugin only with a release, and neither plugin version changed.
+- `check`, `record`, `merge-page` and `report` need python3 3.11 or later.
+- Answer a decision request in the inbox beginning with one option label.
+- An answer archived earlier whose option states no value is now refused for a point whose entry holds a value.
+- A project with an ArchUnit test needs current test results produced by its own gates (`./gradlew test --rerun-tasks --continue`); the check never runs that test.
+- After a `STRAY` report, check the commits, then accept them with `git -C <root> update-ref refs/harness/loop/<main> refs/heads/<main>`. This protection applies only once the installed plugin carries the change, and its check in a real sandbox has not run.
+- Before E2 counts as closed: the Linux leg `bash tools/docker-leg.sh`, the role eval `bash tools/e2e/role-evals.sh --milestone e2` (run by the owner with consent) and the owner sign-off `uat-2`. The live behaviour of the changed executor text is not verified until that eval runs.
+
+Rollback: E2 is one merge commit per card, so revert each of them as a "merge commit" of the shared paragraph, in this order: first the merge of the change that added this note, then the card merges newest first with `git revert -m 1`; the card merges are the output of `git log --first-parent --merges --format='%h %s' d007b08..5b7c7e2` (20 merges, no exclusions; one of them is an E1 fix merged after the E1 note); any later merge that touches the same files is reverted before them, and E2 is reverted before E1; these reverts were not tried; left behind are page entries and `decisions/` records committed in target repositories, pages that name the new check values, `execution/aspect-decisions.md`, `execution/direction-findings.jsonl`, `execution/merge-attributes` and the ledger records of `build.direction-check` and `release.direction-promote` in task directories, and a `refs/harness/loop/<main>` ref left by an unclean run, which is deleted by hand; then run `bash tools/sync-shared.sh --check`; the shared paragraph above applies.
